@@ -8,7 +8,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 from cutlass import cute
 from cutlass.utils import SmemAllocator
-from enjade.aot.declarations import kernel_exports, tensor_arguments, variants
+from enjade.aot.declarations import kernel_exports, kernel_launcher, tensor_arguments, variants
 from enjade.common.fields import Field
 from enjade.common.math import sym_index
 from enjade.common.views import leading_slice, local_arrays
@@ -477,29 +477,12 @@ def _joint_state(column: cutlass.Constexpr, public: Optional[cute.Tensor], mode:
 
 
 @variants((0, 12), (1, 6), (1, 12), (2, 6), (2, 12), (3, 6), (3, 12), (4, 6), (4, 12))
+@kernel_launcher(_joint_state, omit=('column', 'public'))
 @cute.jit
-def joint_state(
-    mode: cutlass.Constexpr,
-    body_dofs: cutlass.Constexpr,
-    pose: cute.Tensor,
-    diagnostic: cute.Tensor,
-    ids: cute.Tensor,
-    joint_frames: cute.Tensor,
-    params: cute.Tensor,
-    values: cute.Tensor,
-    integers: cute.Tensor,
-    scalars: cute.Tensor,
-    status: cute.Tensor,
-    error: cute.Tensor,
-    multiplier: cute.Tensor,
-    control: cute.Tensor,
-    response: cute.Tensor,
-    partial: cute.Tensor,
-    cross: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(ids, mode=[0]) > 0 and cute.size(pose, mode=[0]) > 0:
-        _joint_state(-1, None, mode, body_dofs, pose, diagnostic, ids, joint_frames, params, values, integers, scalars, status, error, multiplier, control, response, partial, cross).launch(grid=[cute.size(ids, mode=[0]), cute.size(pose, mode=[0]), 1], block=[128, 1, 1], stream=stream)
+def joint_state(*args):
+    a = joint_state.arguments(*args)
+    if cute.size(a.ids, mode=[0]) > 0 and cute.size(a.pose, mode=[0]) > 0:
+        _joint_state(-1, None, *args[:-1]).launch(grid=[cute.size(a.ids, mode=[0]), cute.size(a.pose, mode=[0]), 1], block=[128, 1, 1], stream=a.stream)
 
 
 @variants(*[(col, phase, dofs) for col in (0, 2) for phase in (2, 4) for dofs in (6, 12)])

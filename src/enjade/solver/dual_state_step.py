@@ -5,6 +5,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import cuda.bindings.driver as cuda
+from typing_extensions import disjoint_base
 
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
@@ -14,7 +15,6 @@ from enjade.contact.runtime_dat import DATRefinementAlgo
 from enjade.model.body_model import BodyMode
 from enjade.model.data import TransitionPhase
 from enjade.model.joints import JointKind
-from enjade.model.primitive import PrimitiveKind
 from enjade.solver._schedule.assembly import AssemblyPlan
 from enjade.solver._schedule.outer import OuterSchedule
 from enjade.solver.refinement import Refinement
@@ -37,9 +37,10 @@ if TYPE_CHECKING:
     from enjade.model.mpm_step import MPMAssemblyAlgo
     from enjade.model.rigid import RigidBodySystemAlgo
     from enjade.model.rigid_data import RigidBodyStateData
+    from enjade.solver._schedule.contracts import LinearSolve
     from enjade.solver.data import AssemblyData, IntegrationData
     from enjade.solver.episode import InitialMotion
-    from enjade.solver.pcg_step import PCGAlgo
+    from enjade.solver.mpm_grid import GridLimits
 
 
 GAUSS = [
@@ -80,7 +81,7 @@ class TrialLineSearchAlgo:
 
     def __init__(self, model, assembly, direction, mesh_contacts=False,
                  integration=None, history=None, inputs=None, plane=None, body=None,
-                 joints=None, local=None, dt=None, contact_compliance=None, contact_tangent_compliance=None, contact_area_weight=None, integral=False, concurrent_batches=1):
+                 joints=None, local=None, dt=None, contact_compliance=None, contact_tangent_compliance=None, contact_area_weight=None, integral=False, budget=None):
         if integration is None:
             raise ValueError("TrialLineSearchAlgo requires integration positions")
         if plane is None:
@@ -114,7 +115,7 @@ class TrialLineSearchAlgo:
         )
         self.stats = gpu.zeros((self.integration.positions.shape[0], 8), dtype=self.dtype)
         if model.soft_vertex_count or self.affine or pure_rigid_mesh:
-            self._local(model, local, dt, pure_rigid_mesh, integral, concurrent_batches)
+            self._local(model, local, dt, pure_rigid_mesh, integral, budget)
         else:
             self._rigid()
 
@@ -135,7 +136,7 @@ class TrialLineSearchAlgo:
             plane.state.as_cute(3), plane.table.as_cute(2), plane.tangent_compliance.as_cute(3),
         )
 
-    def _local(self, model, local, dt, pure_rigid_mesh, integral, concurrent_batches):
+    def _local(self, model, local, dt, pure_rigid_mesh, integral, budget):
         if (self.history is None or self.inputs is None
                 or self.contact_compliance is None or self.contact_tangent_compliance is None
                 or self.contact_area_weight is None or local is None):
@@ -149,7 +150,7 @@ class TrialLineSearchAlgo:
             if self.affine
             else nodes
         )
-        from ._schedule.policy import MeshBudget, TRIAL_CONTACT_TILES
+        from ._schedule.policy import TRIAL_CONTACT_TILES
 
         contact_blocks = TRIAL_CONTACT_TILES
         vectors = (vector_tasks + 127) // 128
@@ -157,7 +158,6 @@ class TrialLineSearchAlgo:
         blocks = vectors + plane_blocks + contact_blocks
         # Share the device with concurrent worlds. Splitting trades repeated
         # row loads for more parallel evaluation of independent trial lengths.
-        budget = MeshBudget.device(gpu.device_properties(self.direction.device), concurrent_batches)
         split = not mixed and not integral and 3 * contact_blocks <= budget.share
         self.work = gpu.empty((blocks, 19 if integral else 10), dtype=self.dtype)
         if integral:
@@ -214,7 +214,7 @@ class TrialLineSearchAlgo:
         # Only concurrent endpoint graphs used the live row count. Keep full
         # logical reductions for eager, serial and quadrature evaluations.
         full = bind(False)
-        if integral or concurrent_batches == 1:
+        if integral or budget.concurrent == 1:
             self.call_finish = full
         else:
             adaptive = bind(True)
@@ -252,17 +252,11 @@ class TrialLineSearchAlgo:
             or model.contact.reference_area
             or any(b.mode != BodyMode.DYNAMIC for b in model.bodies)
             or any(
-                len(b.collision_surface)
-                or b.convex_parts
+                b.has_nonround_geometry
                 or b.slot_count != sum(s.plane_samples() for s in b.primitives)
                 for b in model.bodies
             )
             or any(j.kind != JointKind.REVOLUTE or j.parent < 0 for j in model.joints)
-            or any(
-                s.kind not in (PrimitiveKind.SPHERE, PrimitiveKind.CAPSULE)
-                for b in model.bodies
-                for s in b.primitives
-            )
         ):
             return (
                 "Rigid line search requires floating bodies with revolute joints, at most "
@@ -408,6 +402,7 @@ def _compact_affine(model, threads):
     return model.analytic_collision and threads <= 256
 
 
+@disjoint_base
 class DualStateSolve(BindingOwner):
     _fused_anchor: bool = False
     initial_motion: InitialMotion
@@ -415,9 +410,11 @@ class DualStateSolve(BindingOwner):
     plane_table: gpu.Tensor
     plane_count: int
     body_transition: RigidBodySystemAlgo | None
-    pcg: PCGAlgo
+    pcg: LinearSolve
     assembly: AssemblyAlgo | MPMAssemblyAlgo
     _mpm: MPMAssemblyAlgo | None = None
+    grid_limits: GridLimits | None = None
+    local_grid_accept: tuple[Callable[[], None], ...] = ()
     local: CompactLocalAlgo
     plane: PlaneStoreAlgo
     contact: ContactAlgo
@@ -435,6 +432,9 @@ class DualStateSolve(BindingOwner):
     before_outer: tuple[Callable[[], object], ...]
     dual_calls: tuple[Callable[[], object], ...]
     finalizers: tuple[Callable[[], object], ...]
+    section_accept: Callable[[bool], object] | None = None
+    plastic_step: Callable[[], object] | None = None
+    plastic_reset: tuple[tuple[gpu.Tensor, gpu.Tensor], ...] = ()
 
     def validate_bindings(self) -> None:
         if self.pcg.assembly is not self.assembly.data or self.contact.integration is not self.integration:
@@ -445,7 +445,7 @@ class DualStateSolve(BindingOwner):
     def __init__(
         self,
         integration,
-        pcg,
+        pcg: LinearSolve,
         assembly=None,
         joint=None,
         local=None,
@@ -457,6 +457,7 @@ class DualStateSolve(BindingOwner):
         dat_max_passes,
         point_dat=False,
         hybrid_dat=False,
+        mixed_grid_dat=False,
         refinement=False,
         fb_kernels=None,
     ):
@@ -484,8 +485,12 @@ class DualStateSolve(BindingOwner):
         self.iterations = OuterSchedule()
 
         world = contact.search_pages.world
+        if joint_dat and not world.model.soft_vertex_count:
+            point_dat = False
         spatial_points = hybrid_dat and not joint_dat
         self._bind_transitions(world, point_dat or spatial_points, joint_dat)
+        # Rigid meshes already own a complete curved coverage buffer.
+        spatial_points |= mixed_grid_dat and not world.model.bodies
         self._bind_contact(world, dat_max_passes, joint_dat, point_dat, spatial_points, fb_kernels)
         self._bind_finish(world, fb_kernels)
         self._bind_dat_constraints(world, dat_max_passes, joint_dat, point_dat, hybrid_dat)
@@ -543,9 +548,9 @@ class DualStateSolve(BindingOwner):
         self.point_publish: tuple[gpu.BoundLaunch, ...] = ()
         if project_points:
             moving = any(b.mode != "static" for b in w.model.bodies)
-            if not w.model.soft_vertex_count or w.model.mpm is not None or (moving and not joint_dat):
+            if not w.model.soft_vertex_count or (moving and not joint_dat):
                 raise ValueError("Point DAT requires mesh points with independent motion or articulated affine bodies")
-            if (w.model.analytic_collision and not joint_dat) or w.model.data.dat_group is not None:
+            if (w.model.analytic_collision and not joint_dat) or (w.model.data.dat_group is not None and w.model.mpm is None):
                 raise ValueError("Point DAT requires ungrouped mesh points")
             # Point projection and the final spatial LP both apply the plane cap.
             self.point_publish = (gpu.BoundLaunch(
@@ -730,24 +735,23 @@ class DualStateSolve(BindingOwner):
         if joint_dat:
             from enjade.model.joint_dat import JointBlockStep
 
-            if body is None or body.joint_data is None:
-                raise ValueError("Joint DAT requires rigid bodies with joints")
+            if body is None:
+                raise ValueError("Joint DAT requires rigid bodies")
             final_rows = 0
-            if hybrid_dat and not w.model.analytic_collision:
+            if hybrid_dat and contact.mesh_contacts and not w.model.analytic_collision:
                 from ._hybrid_dat.spatial import final_row_capacity
                 final_rows = final_row_capacity(w.model, self.dat.search_data.capacity)
             self.joint_acceptance = JointBlockStep(
                 w.model,
                 self.integration,
                 body.data,
-                body.joint_data.frames,
                 self.dat.candidates,
                 self.dat.search_data,
                 self.dat.iteration,
                 plane.data.table,
                 contact.mesh_contacts,
                 dat_max_passes,
-                final_rows=final_rows, defer_binding=hybrid_dat,
+                budget=w.mesh_budget, final_rows=final_rows, defer_binding=hybrid_dat,
             )
             if not hybrid_dat:
                 from ._hybrid_dat import bind_local_jacobi
@@ -801,16 +805,6 @@ class DualStateSolve(BindingOwner):
         if first and self.contact.plane_flags is not None:
             self.contact.plane_flags.zero_()
 
-    def solve_direction(self):
-        self._reset_predictor(False)
-        self.pcg.solve()
-        if self._mpm is not None:
-            self._mpm.finish_solve()
-
-    def solve_outer(self, accept=None):
-        self.solve_direction()
-        self.finish_outer(accept)
-
     def bind_anchor_search(self, reset, *, paged_only=False):
         """Search from the accepted anchor without advancing it to the inertial trial."""
         for stage in self.transitions[TransitionPhase.ANCHOR_BIND]:
@@ -839,11 +833,20 @@ class DualStateSolve(BindingOwner):
             self.bind_anchor_search(True)
 
     def _prepare_frame(self):
+        w = self.contact.search_pages.world
+        if w.bonds is not None:
+            layer = w.bonds
+            span = w._command_span("fem")
+            layer._previous.copy_(w.force[span])
+            layer._device.evaluate(layer.law, w.position_data[span], w.force[span], status=w.count)
+        if w.rod is not None:
+            w.rod._run(0)
         self._reset_predictor(True)
         if self._mpm is not None:
             for stage in self._mpm.transfer_in:
                 stage()
-        self.pcg.history.zero_()
+        if self.pcg.history is not None:
+            self.pcg.history.zero_()
         self.integration.anchor.copy_(self.integration.positions)
         if self.body_transition is not None:
             self.assembly.data.diagnostic.zero_()
@@ -861,17 +864,7 @@ class DualStateSolve(BindingOwner):
             self.complete.prediction_complete()
         self.integration.trial.copy_(self.integration.positions)
 
-    def begin_cloth_training_frame(self, *, search=True):
-        """Initialize the cloth frame, optionally building VT/EE coverage."""
-        if (self.assembly.data.is_mpm or self.body_transition is not None
-                or self.joint is not None or self.refinement is not None
-                or self.final_accept is not None or self.linesearch is not None):
-            raise ValueError("Direct cloth training requires the cloth-only solver with line search disabled")
-        self._prepare_frame()
-        if search:
-            self.bind_anchor_search(True)
-
-    def advance(self, sweeps):
+    def advance(self, sweeps: int) -> None:
         self.iterations.run(self, sweeps)
 
     def commit_frame(self):
@@ -884,6 +877,16 @@ class DualStateSolve(BindingOwner):
         if self._mpm is not None:
             for stage in self._mpm.transfer_out:
                 stage()
+        if self.plastic_step is not None:
+            self.plastic_step()
+        w = self.contact.search_pages.world
+        if w.rod is not None:
+            w.rod._run(1)
+        if w.bonds is not None:
+            layer = w.bonds
+            span = w._command_span("fem")
+            w.force[span].copy_(layer._previous)
+            layer._device.evaluate(layer.law, w.position_data[span], status=w.count)
 
     def _publish_motion(self, reset, transitions):
         if self.point_calls and not reset:
@@ -901,7 +904,7 @@ class DualStateSolve(BindingOwner):
         assert rigid.points is not None
         programs().solver.dual_state_local_pcg.joint_anchor(publish)(
             joint.Rows.as_cute(0), rigid.trial.as_cute(2), rigid.factor.as_cute(1),
-            joint.JointPrevious.as_cute(1), joint.Path.as_cute(3),
+            joint.JointPrevious.as_cute(1),
             joint._body_columns.as_cute(0), rigid.anchor.as_cute(2),
             rigid.points.as_cute(2), rigid.motion.as_cute(2), rigid.curve.as_cute(2),
             *self._state_args(), gpu.current_stream().native_handle,
@@ -912,13 +915,15 @@ class DualStateSolve(BindingOwner):
         # Resolve this method on the receiving instance, never on the source.
         if self._ccd_accept is not None:
             return self._ccd_accept(reset)
+        if self.section_accept is not None and not reset:
+            return self.section_accept(False)
         if self.joint_acceptance is not None:
             joint = self.joint_acceptance
-            fused = (joint.round_pairs or joint.mixed) and self._fused_anchor
+            fused = (joint.round_pairs or joint.candidate_rows) and self._fused_anchor
             if fused:
                 self._joint_anchor(joint, False)
             else:
-                bind = self.transitions if joint.round_pairs or joint.mixed else self.states
+                bind = self.transitions if joint.round_pairs or joint.candidate_rows else self.states
                 for stage in bind[TransitionPhase.ANCHOR_BIND]:
                     stage()
                 joint.call_path()
@@ -948,7 +953,14 @@ class DualStateSolve(BindingOwner):
         )
         for stage in before:
             stage()
-        self.dat.advance(reset)
+        if self.local_grid_accept and not reset:
+            for stage in self.local_grid_accept:
+                stage()
+            return
+        if self.grid_limits is None:
+            self.dat.advance(reset)
+        else:
+            self.grid_limits.advance(self.dat, reset)
         self._publish_motion(reset, self.transitions)
         if self.refinement is not None:
             self.refinement.restart_trial()

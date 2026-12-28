@@ -15,6 +15,10 @@ from enjade.common import prepare as device
 from enjade.common import runtime as gpu
 
 
+class NonmanifoldEdge(ValueError):
+    """More than two incident faces would share a surface edge."""
+
+
 class SurfaceTopologyAlgo:
     positions: gpu.Tensor
     triangles: gpu.Tensor
@@ -106,10 +110,12 @@ class MeshGeometryAlgo(Generic[MeshTensor]):
             # mesh_edge_publish already leaves the second opposite vertex unset
             # for an ambiguous hinge. The triangles and collision edge remain.
             status &= ~1
+        if status & 1:
+            raise NonmanifoldEdge("Nonmanifold surface edge")
+        if status & 4:
+            raise ValueError("Degenerate rest triangle")
         for bit, message in (
-            (1, "Nonmanifold surface edge"),
             (2, "Surface winding must be consistent"),
-            (4, "Degenerate rest triangle"),
             (8, "Tetrahedra require positive nonzero rest volume"),
         ):
             if status & bit:

@@ -1,10 +1,11 @@
 """Simulation and solver settings, defaults and model compatibility checks."""
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from typing import Literal
+
+import warnings
 
 import numpy as np
 
@@ -82,7 +83,7 @@ class SolverSettings(_SettingsBinding):
     #: Predict sliding from the previous outer iteration's unprojected friction.
     pdas: bool = False
     pd_cloth: bool = False
-    #: Automatic Hybrid DAT for cloth, explicit unit or mm objectives, or None for local DAT.
+    #: Automatic Hybrid DAT for cloth and solid grids, explicit unit or mm, or None for local DAT.
     hybrid_dat_coordinates: Literal["auto", "unit", "mm"] | None = "auto"
     #: Share one final LP fraction across XYZ per cloth vertex, or truncate each axis independently.
     cloth_final_lp: Literal["scalar", "component"] = "scalar"
@@ -201,8 +202,15 @@ class SimulationCfg:
 
 
 def _auto_coordinates(model, options):
-    if (options.comparison.global_ccd or options.refinement or model.mpm is not None
-            or not model.soft_vertex_count or model.analytic_collision or model.joints
+    if getattr(model, "strands", None):
+        return "unit"
+    if options.comparison.global_ccd or options.refinement:
+        return None
+    if model.mpm is not None:
+        from ._schedule.policy import MeshBudget
+
+        return "unit" if MeshBudget.requires_local_grid_contact(model) and options.affine_bodies == options.joint_dat else None
+    if (not model.soft_vertex_count or model.analytic_collision or model.joints
             or not model.contact.self_contact or not len(model.data.tri_indices)
             or model.data.dat_group is not None or any(b.mode != "static" for b in model.bodies)):
         return None
@@ -217,12 +225,12 @@ def effective_settings(worlds, requested):
         modes = {_auto_coordinates(w.model, requested) for w in worlds}
         if len(modes) == 1:
             requested = replace(requested, hybrid_dat_coordinates=modes.pop())
-    if requested.residual_forwarding and any(w.model.mpm is not None for w in worlds):
-        warnings.warn("MPM disables residual forwarding. See effective_pcg_options for per-batch settings.",
-                      RuntimeWarning, stacklevel=4)
-        if all(w.model.mpm is not None for w in worlds):
-            requested = replace(requested, residual_forwarding=False)
     return requested
+
+
+def requires_section_lp(model):
+    return (getattr(model, "rod_sections", None) is not None and model.mpm is None
+            and (model.analytic_collision or any(b.mode != "static" for b in model.bodies)))
 
 
 def world_settings(world, common):
@@ -230,25 +238,26 @@ def world_settings(world, common):
     coordinates = common.hybrid_dat_coordinates
     if coordinates == "auto":
         coordinates = _auto_coordinates(model, common)
-    forwarding = common.residual_forwarding and model.mpm is None
     search = common.linesearch
-    if search:
+    if not world.has_solid or model.mpm is not None or getattr(model, "rod_sections", None):
+        search = False
+    elif search:
         from .dual_state_step import TrialLineSearchAlgo
 
-        mesh = (not common.affine_bodies and model.mpm is None and not model.soft_vertex_count
+        mesh = (not common.affine_bodies and not model.soft_vertex_count
                 and not model.joints and world.has_mesh_contact_pairs())
         reason = TrialLineSearchAlgo.unsupported_reason(model, common.affine_bodies, mesh)
         if reason:
             warnings.warn(f"{reason}. Disabling line search for this world.", RuntimeWarning, stacklevel=3)
             search = False
-    if (coordinates == common.hybrid_dat_coordinates and forwarding == common.residual_forwarding
+    if (coordinates == common.hybrid_dat_coordinates
             and search == common.linesearch):
         return common
-    return replace(common, hybrid_dat_coordinates=coordinates, residual_forwarding=forwarding, linesearch=search)
+    return replace(common, hybrid_dat_coordinates=coordinates, linesearch=search)
 
 
-def validate_contact_binding(contact, options):
-    if options.cloth_only_fb_offset:
+def validate_contact_binding(contact, cloth_only_fb_offset: bool):
+    if cloth_only_fb_offset:
         if contact.normal_form == "minmap":
             raise ValueError("Cloth-only FB offset requires FB contact")
         if abs(contact.radius - 0.0005) >= 1e-10:
@@ -258,7 +267,46 @@ def validate_contact_binding(contact, options):
 def validate_solver_configuration(models, options):
     models = tuple(models)
     for model in models:
-        validate_contact_binding(model.contact, options)
+        validate_contact_binding(model.contact, options.cloth_only_fb_offset)
+        if requires_section_lp(model) and not (
+            options.affine_bodies and options.joint_dat and options.point_dat
+            and options.hybrid_dat_coordinates in ("auto", "unit")
+        ):
+            raise ValueError("Rod sections with analytic or moving obstacles require SolverSettings.mesh_hybrid()")
+        if getattr(model, "rod_sections", None) and (options.pcg_radius or options.coarse_modes):
+            raise ValueError("Rod sections use chain preconditioning")
+        if model.mpm is not None:
+            from ._schedule.policy import MeshBudget
+
+            # The topology determines the required route independently of
+            # user switches. A disabled route must never change eligibility.
+            coordinates = options.hybrid_dat_coordinates
+            if coordinates == "auto":
+                coordinates = _auto_coordinates(model, options)
+            if MeshBudget.requires_local_grid_contact(model) and (
+                not model.mpm.settings.local_dat or coordinates != "unit"
+            ):
+                raise ValueError(
+                    "MPM mesh contact requires local grid DAT "
+                    "(Stable Neo-Hookean, local_dat=True and hybrid_dat_coordinates='auto' or 'unit')"
+                )
+            if options.pcg_radius:
+                raise ValueError("Matrix-free MPM requires block Jacobi PCG")
+            if options.point_dat and not options.joint_dat:
+                raise ValueError("Independent Point DAT is incompatible with MPM embeddings")
+            if options.hybrid_dat_coordinates in ("unit", "mm") and (
+                options.hybrid_dat_coordinates != "unit" or ((len(model.planes) or model.bodies) and not model.mpm.settings.local_dat)
+            ):
+                raise ValueError("MPM Hybrid DAT requires a solid unit coordinates and local grid support for planes and bodies")
+        if getattr(model, "plasticity", None) is not None:
+            if model.plasticity.fiber_yield is not None and len(model.data.tet_indices):
+                raise ValueError("Directional yield requires a shell")
+            if model.plasticity.yield_stress is not None and not len(model.data.tet_indices):
+                raise ValueError("J2 plasticity requires tetrahedral elements")
+            if not len(model.data.tri_indices):
+                raise ValueError("Plasticity requires shell or tetrahedral elements")
+            if options.pd_cloth or options.coarse_modes:
+                raise ValueError("Plastic reference updates require native FEM without a fixed coarse basis")
     if options.refinement:
         for model in models:
             if (model.mpm is not None or model.analytic_collision or model.joints or options.joint_dat
@@ -272,5 +320,3 @@ def validate_solver_configuration(models, options):
                 raise ValueError("Cloth PD and coarse modes require a triangle shell")
             if options.coarse_modes > model.soft_vertex_count:
                 raise ValueError("coarse_modes exceeds the cloth vertex count")
-    if options.affine_bodies and any(model.mpm is not None for model in models):
-        raise ValueError("MPM currently requires 6D rigid bodies")

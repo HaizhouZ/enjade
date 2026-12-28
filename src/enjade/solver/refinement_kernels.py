@@ -5,12 +5,13 @@ from cutlass import cute
 from cutlass.runtime import make_fake_stream
 import cuda.bindings.driver as cuda
 
-from enjade.aot.declarations import variants
+from enjade.aot.declarations import kernel_exports, linear_kernel, variants
 from enjade.assembly.bsr.runtime import element_factors
 
 
 @cute.kernel
 def _forces(
+    reinforced: cutlass.Constexpr,
     forces: cute.Tensor,
     elements: cute.Tensor,
     aligned: cute.Tensor,
@@ -27,6 +28,7 @@ def _forces(
         cute.make_layout((1, 32), stride=(0, 1)), cutlass.Float32
     )
     element_factors(
+        reinforced,
         scratch,
         forces,
         elements,
@@ -42,35 +44,7 @@ def _forces(
     )
 
 
-@variants(())
-@cute.jit
-def forces(
-    force: cute.Tensor,
-    elements: cute.Tensor,
-    aligned: cute.Tensor,
-    prior0: cute.Tensor,
-    prior1: cute.Tensor,
-    integers: cute.Tensor,
-    scalars: cute.Tensor,
-    tri_count: cutlass.Int32,
-    tetrahedral: cutlass.Boolean,
-    stream: cuda.CUstream,
-):
-    _forces(
-        force,
-        elements,
-        aligned,
-        prior0,
-        prior1,
-        integers,
-        scalars,
-        tri_count,
-        tetrahedral,
-    ).launch(
-        grid=(cute.ceil_div(cute.size(elements, mode=[0]), 128), 1, 1),
-        block=(128, 1, 1),
-        stream=stream,
-    )
+forces = linear_kernel(_forces, "elements", (False,), (True,))
 
 
 @cute.kernel
@@ -146,8 +120,7 @@ def body_load(
 
 
 def aot_exports():
-    yield forces, (), "refinement_forces"
-    yield body_load, (), "refinement_body_load"
+    return kernel_exports("refinement", forces, body_load)
 
 
 def aot_arguments(function, choices):
@@ -166,4 +139,4 @@ def aot_arguments(function, choices):
         for t, rank in signature
     ]
     scalars = (i(1), cutlass.Boolean(False)) if function is forces else (f(1),)
-    return (*args, *scalars, make_fake_stream())
+    return (*choices, *args, *scalars, make_fake_stream())

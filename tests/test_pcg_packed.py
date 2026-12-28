@@ -5,6 +5,7 @@ import pytest
 
 from solver_helpers import box
 
+from enjade.solver._schedule.policy import MeshBudget
 from enjade.common import runtime as gpu
 from enjade.model.scene import cloth
 from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
@@ -95,7 +96,7 @@ def test_rigid_contact_packing_matches_grid(adaptive):
     data.diagnostic = gpu.zeros((1, 3), dtype=gpu.int32)
     sms = gpu.device_properties(data.residual.device).multi_processor_count
     batches = max(3, sms // 4)
-    pcg = PCGAlgo(data, inner=10, concurrent_batches=batches)
+    pcg = PCGAlgo(data, inner=10, budget=MeshBudget.device(gpu.device_properties(), batches))
     assert _mesh_launch(data, n, 1)[2] == 0
     assert _mesh_launch(data, n, sms)[2] == 0
     data.support_bound = data.static_work

@@ -116,7 +116,10 @@ and ``step()`` as above. A run created with ``capture_run()`` owns the
 simulation until a full rebuild or successful world replacement. Changing a step
 budget or material directly invalidates replay. You can still read the
 last result before resetting. To change budgets while keeping the run,
-call ``run.set_iteration_budget(outer=5, inner=10)`` on a supported mesh solver.
+call ``run.set_iteration_budget(outer=5, inner=10)`` between successful windows.
+This updates the solid sweeps and PCG iterations, including coupled rods and
+MPM. Refinement must be off. ST-FLIP pressure and coupling iterations retain
+their own settings. A failed recapture leaves the previous graph usable.
 
 Simulation and world snapshot methods, including ``dat_report()``, wait
 on the last stream using the shared buffers. A snapshot on a new stream

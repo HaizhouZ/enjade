@@ -167,7 +167,7 @@ def bind_sweeps(ints, scalars, pos, delta, queue, sizes, planes, alpha, factors,
             start()
         status = native(data, gpu.current_stream().cuda_stream)
         if status:
-            raise RuntimeError(f"ACCD launch failed with CUDA status {status}")
+            gpu.raise_cuda_error("ACCD launch", status)
         finish()
 
     return launch

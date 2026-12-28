@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import tarfile
+import tomllib
 import unittest
 import zipfile
 
@@ -38,9 +39,7 @@ class BuildContract(unittest.TestCase):
                             entry.get(key), local["kernels"][name].get(key)
                         )
                 expected = {prefix + "manifest.json"}
-                entries = list(manifest["kernels"].values()) + manifest.get(
-                    "runtime_libraries", []
-                )
+                entries = list(manifest["kernels"].values())
                 if kind == "artifacts":
                     entries.append(manifest["bindings"])
                     expected.add(prefix + "hybrid_dat_manifest.json")
@@ -56,7 +55,8 @@ class BuildContract(unittest.TestCase):
                 )
             self.assertFalse(
                 any(
-                    Path(name).name in {"kernel_api.py", "inventory.py"}
+                    Path(name).suffix in {".cu", ".cuh", ".cc", ".h"}
+                    or Path(name).name in {"kernel_api.py", "inventory.py"}
                     for name in archive.namelist()
                 )
             )
@@ -67,7 +67,9 @@ class BuildContract(unittest.TestCase):
             project_metadata = archive.read(
                 metadata.removesuffix("WHEEL") + "METADATA"
             ).decode()
-            self.assertIn("License-Expression: Apache-2.0", project_metadata)
+            license_id = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["license"]
+            self.assertIn(f"SPDX-License-Identifier: {license_id}", (ROOT / "LICENSE").read_text().splitlines())
+            self.assertIn(f"License-Expression: {license_id}", project_metadata.splitlines())
             for path in [
                 ROOT / "LICENSE",
                 ROOT / "THIRD_PARTY.md",
@@ -94,10 +96,11 @@ class BuildContract(unittest.TestCase):
             }
         required = {
             str(path.relative_to(ROOT))
-            for directory in ("src/enjade", "experiments/robot/fixtures")
+            for directory in ("src/enjade", "tests/typing", "experiments/robot/fixtures")
             for path in (ROOT / directory).rglob("*")
             if path.is_file() and "__pycache__" not in path.parts
         }
+        required.update({"tests/contact_matrix.py", "tests/architecture/test_architecture.py"})
         self.assertFalse(required - files, sorted(required - files))
         self.assertFalse(
             any(

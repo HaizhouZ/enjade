@@ -107,22 +107,24 @@ class ShapeStateData:
     vertices: cute.Tensor | None = None
     radii: cute.Tensor | None = None
 
+    packed: tuple | None = None
+
     def with_pose(self, pose):
         return replace(self, pose=pose)
 
     @classmethod
-    def from_packed(cls, I, F, pose, *, positions=None, motion=None):
+    def from_packed(cls, I, F, pose, *, positions=None, motion=None, extended=True):
         """Pair distances need triangle connectivity, swept bounds need support vertices."""
         meta = I[Field.shape_geometry]
         count = I[meta + S.count]
         shapes = view(I, (count, S.shape_stride), offset=I[meta + S.shapes], dtype=cutlass.Int32)
         data = view(F, (count, S.data_stride), offset=I[meta + S.data])
+        vertices = view(F, (I[meta + S.vertices], 3), offset=I[meta + S.points])
         if motion is not None:
-            vertices = view(F, (I[meta + S.vertices], 3), offset=I[meta + S.points])
             radii = view(F, (count,), offset=I[meta + S.radii])
             return cls(pose, shapes, data, motion=motion, vertices=vertices, radii=radii)
         triangles = view(I, (I[meta + S.triangles], 3), offset=I[Field.surface_tri_indices], dtype=cutlass.Int32)
-        return cls(pose, shapes, data, positions=positions, triangles=triangles)
+        return cls(pose, shapes, data, positions=positions, triangles=triangles, vertices=vertices, packed=(I, F) if extended else None)
 
 
 @dataclass(frozen=True)
@@ -267,7 +269,21 @@ def _geometry_support(world, kind, left, right, support, *, source_integers: cut
 
 
 @cute.jit
-def _primitive_distance(w, a, b, result_geometry, feature=None, *, mesh_support=True, source_integers: cute.Tensor, source_scalars: cute.Tensor, source_positions: cute.Tensor, source_pose: cute.Tensor):
+def canonical_distance(state, result, flags, row, a, b, normals, canonical):
+    from enjade.contact.geometry import pair_distance
+
+    # Recompute the witness on each reduced carrier so hash insertion order
+    # cannot select the normal or material point. Dimension only decreases.
+    key, ids = canonical[2], canonical[3]
+    refine = cutlass.Boolean(True)
+    while refine:
+        carrier = cutlass.Int32(key[1])
+        pair_distance(state, result, flags, row, 0, a, b, normals, ids, canonical)
+        refine = b < 0 and flags[row, 0, 0] == 1 and key[1] < carrier
+
+
+@cute.jit
+def _primitive_distance(w, a, b, result_geometry, feature=None, *, mesh_support=True, extended=True, source_integers: cute.Tensor, source_scalars: cute.Tensor, source_positions: cute.Tensor, source_pose: cute.Tensor):
     from enjade.common.views import leading_slice, local_arrays
     from enjade.contact.geometry import mesh_weights, pair_distance
     from enjade.model.body_math import pose_matrix, inverse_frame
@@ -284,7 +300,7 @@ def _primitive_distance(w, a, b, result_geometry, feature=None, *, mesh_support=
     Q = leading_slice(source_positions, w)
     Pose = world_block(source_pose, w)
     Positions = view(Q, (1, cute.size(Q, mode=[0]), 3), dtype=cutlass.Float32)
-    shape_state = ShapeStateData.from_packed(I, F, Pose, positions=Positions)
+    shape_state = ShapeStateData.from_packed(I, F, Pose, positions=Positions, extended=extended)
     Shapes, Triangles = shape_state.shapes, shape_state.triangles
     result = cute.make_rmem_tensor(cute.make_layout((1, 1, 7)), cutlass.Float32)
     flags = cute.make_rmem_tensor(cute.make_layout((1, 1, 2)), cutlass.Int32)
@@ -292,15 +308,8 @@ def _primitive_distance(w, a, b, result_geometry, feature=None, *, mesh_support=
     if cutlass.const_expr(key is not None and feature is None):
         _geometry_support(w, 2, a, b, key, source_integers=source_integers)
     if cutlass.const_expr(key is not None and mesh_support):
-        # Adjacent carriers can reduce to one feature. Re-evaluate its witness
-        # from canonical vertices so the hash insertion winner cannot select
-        # the normal or the material point. Dimension only falls: face, edge, vertex.
-        refine = cutlass.Boolean(True)
-        while refine:
-            carrier = cutlass.Int32(key[1])
-            pair_distance(shape_state, result, flags, 0, 0, a, b, normals, ids,
-                          (source_integers, w, key, ids, weights), mesh_support)
-            refine = b < 0 and flags[0, 0, 0] == 1 and key[1] < carrier
+        canonical_distance(shape_state, result, flags, 0, a, b, normals,
+                           (source_integers, w, key, ids, weights))
     else:
         pair_distance(shape_state, result, flags, 0, 0, a, b, normals, feature,
                       None if key is None else (source_integers, w, key, ids, weights),
@@ -357,6 +366,23 @@ def mesh_eligible(integers, kind, ids, ownership):
     pair_ownership(integers, ids, ownership)
     a, b, c, d = ids[0], ids[1], ids[2], ids[3]
     valid = ownership[0] == 0 and a != c and a != d
+    mask = integers[Field.collision_vertex_mask]
+    if mask != 0:
+        for k in cutlass.range_constexpr(4):
+            valid = valid and integers[mask + ids[k]] != 0
+    # All vertices of one rigid section share an endpoint. Do not
+    # constrain a cap against itself or an edge attached to that cap.
+    width = integers[Field.section_width]
+    if width > 0:
+        start, end = integers[Field.section_start], integers[Field.section_end]
+        if a >= start and a < end and c >= start and c < end:
+            ra, rc = (a - start) // width, (c - start) // width
+            rb, rd = (b - start) // width, (d - start) // width
+            if kind == 0:
+                valid = valid and not (ra == rb and ra == rc and ra == rd)
+            else:
+                valid = valid and not ((ra == rb and (ra == rc or ra == rd))
+                                       or (rc == rd and (rc == ra or rc == rb)))
     if kind == 0:
         valid = valid and a != b
     else:

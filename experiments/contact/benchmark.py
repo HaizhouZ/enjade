@@ -86,11 +86,16 @@ def g1_cases(out, previous, joint_io, linesearch):
                "--inner-rtol", "1e-4", "--outer-speed", ".01", "--g1-primitive-motion",
                "--g1-window", window, "--check-replicas", *(["--joint-io"] if joint_io else []))
         execution = read(path / "execution.json")
+        # Only the batch allocation varies. Keep the full on-disk signature.
+        for report in execution:
+            del report["share"], report["concurrent"]
         status = read(path / "status.json")
         clocks = status.get("worlds", [status])
         if len(clocks) != n or any(c["completed"] != 100 or c["error"] or c["remaining"] for c in clocks):
             raise RuntimeError(f"{name}: incomplete clocks")
         dat = read(path / "dat.json")
+        if len(execution) != n:
+            raise RuntimeError(f"{name}: missing world reports")
         if n == 1:
             single = execution
             single_dat = dat

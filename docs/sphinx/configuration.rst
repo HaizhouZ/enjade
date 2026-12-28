@@ -14,8 +14,9 @@ True
 10
 
 Trial line search defaults to on. Use ``cfg.solver.linesearch = False``
-to disable it. Unsupported configurations such as MPM, reference-area
-soft contact and some 6D rigid models issue a warning and run without it.
+to disable it. Worlds containing MPM or rods and fluid-only worlds skip
+the search. Reference-area soft contact and some 6D rigid models issue
+a warning and run without it.
 Check ``sim.effective_pcg_options`` for the settings applied to each world.
 
 For mesh contacts, the default ``"endpoint"`` search accepts the largest

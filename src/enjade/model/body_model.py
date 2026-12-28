@@ -38,6 +38,13 @@ def rotation(quaternion):
     )
 
 
+def pose_axes(poses):
+    """Accepted rigid rotations or the full affine maps, without orthogonalization."""
+    if poses.shape[1] == 12:
+        return poses[:, 3:].reshape(-1, 3, 3).transpose(0, 2, 1)
+    return np.stack([rotation(p[3:]) for p in poses])
+
+
 @dataclass
 class BodyModel:
     points: np.ndarray
@@ -95,9 +102,7 @@ class BodyModel:
         self.validate()
 
     def validate(self):
-        for part in self.primitives:
-            part.validate()
-        for part in self.convex_parts:
+        for part in self.collision_shapes:
             part.validate()
         if isinstance(self.collision_faces, np.ndarray) and (
             np.any(self.collision_faces < 0)
@@ -106,7 +111,7 @@ class BodyModel:
             raise ValueError("Collision face index out of bounds")
         if self.mode not in (BodyMode.DYNAMIC, BodyMode.KINEMATIC, BodyMode.STATIC):
             raise ValueError("Body mode must be dynamic, kinematic or static")
-        if not (self.primitives or self.convex_parts) and (
+        if not self.collision_shapes and (
             bool(len(self.points)) != bool(len(self.triangles))
         ):
             raise ValueError(
@@ -150,12 +155,17 @@ class BodyModel:
             )
 
     @property
+    def collision_shapes(self):
+        """Analytic proxy order shared by preparation, contact and DAT."""
+        return (*self.primitives, *self.convex_parts)
+
+    @property
     def collision_surface(self):
         if isinstance(self.collision_faces, np.ndarray):
             return self.triangles[self.collision_faces]
         return (
             self.triangles[:0]
-            if self.primitives or self.convex_parts
+            if self.collision_shapes
             else self.triangles
         )
 
@@ -163,6 +173,14 @@ class BodyModel:
         return (self.points @ rotation(self.quaternion).T + self.translation).astype(
             np.float32
         )
+
+    @property
+    def has_nonround_geometry(self):
+        """Mesh, convex or non-round primitive routes rule out sphere/capsule kernels."""
+        from enjade.model.primitive import ROUND_PRIMITIVES
+
+        return bool(self.convex_parts or len(self.collision_surface) or
+                    any(shape.kind not in ROUND_PRIMITIVES for shape in self.primitives))
 
     @property
     def analytic_only(self):
@@ -205,7 +223,7 @@ class BodyModel:
         from enjade.model.mesh import tensor
 
         count = sum(
-            shape.plane_samples() for shape in (*self.primitives, *self.convex_parts)
+            shape.plane_samples() for shape in self.collision_shapes
         )
         mask = gpu.ones(len(self.points), dtype=gpu.int32)
         triangles = tensor(self.collision_surface, gpu.int32)

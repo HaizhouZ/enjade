@@ -16,7 +16,7 @@ from enjade.model.body_model import BodyModel
 from enjade.model.materials import ShellMaterial
 from enjade.model.scene import ContactSettings
 from enjade.model.particles import MPMAlgo, MPMSand, MPMSettings
-from mpm_scene import make_mpm_scene
+from mpm_scene import fill_sack, make_mpm_scene
 
 
 def sack_mesh(nx=25, ny=17):
@@ -86,10 +86,7 @@ def make_contents():
         ),
         -1,
     ).reshape(-1, 3)
-    q = q[mesh.contains(q)]
-    _, distance, _ = trimesh.proximity.closest_point(mesh, q)
-    q = q[distance > 0.004]
-    volumes = np.full(len(q), mesh.volume * 0.94 / len(q))
+    q, volumes = fill_sack(mesh, q, mesh.volume * 0.94, shell, contact)
     return bag, faces, seam, top, mesh, contact, shell, fem, q, volumes, dx
 
 

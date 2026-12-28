@@ -1,4 +1,8 @@
 # Python 3.13 environment used for offline CuTe DSL compilation.
 nvidia-cutlass-dsl==4.6.1
+typing-extensions>=4.16
 numpy>=1.23.5
 cuda-bindings>=13,<14
+mypy==2.5.0
+crosshair-tool==0.0.118
+import-linter==2.18

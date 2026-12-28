@@ -16,13 +16,12 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 from franka_pour import fk, smooth
 import franka_cloth as fixture
-from mpm_liquid_bag import revolved_surface
 from enjade.model.robot import load_urdf
 from enjade.model.body_model import BodyModel
 from enjade.model.materials import ShellMaterial
 from enjade.model.scene import ContactSettings
 from enjade.model.particles import MPMAlgo, MPMSand, MPMSettings
-from mpm_scene import make_mpm_scene, save_scene_inputs
+from mpm_scene import fill_sack, make_mpm_scene, save_scene_inputs
 
 
 def motion(t):
@@ -30,6 +29,42 @@ def motion(t):
     slide = 0.20 * smooth((t - 1.9) / 1.3)
     lower = 0.11 * smooth((t - 3.2) / 1.1)
     return np.array([slide, 0, lift - lower])
+
+
+def revolved_surface(profile, sectors=24, center=(0.3, 0.3)):
+    """Outward wound connected surface of revolution, with optional pole ends."""
+    points, rings, faces = [], [], []
+    for radius, z in profile:
+        ids = []
+        for angle in [0.0] if radius == 0 else np.arange(sectors) * 2 * np.pi / sectors:
+            ids.append(len(points))
+            points.append(
+                [
+                    center[0] + radius * np.cos(angle),
+                    center[1] + radius * np.sin(angle),
+                    z,
+                ]
+            )
+        rings.append(ids)
+    for lower, upper in zip(rings[:-1], rings[1:]):
+        for k in range(sectors):
+            nxt = (k + 1) % sectors
+            if len(lower) == 1:
+                faces.append((lower[0], upper[nxt], upper[k]))
+            elif len(upper) == 1:
+                faces.append((lower[k], lower[nxt], upper[0]))
+            else:
+                faces.extend(
+                    [
+                        (lower[k], lower[nxt], upper[nxt]),
+                        (lower[k], upper[nxt], upper[k]),
+                    ]
+                )
+    return (
+        np.asarray(points, np.float32),
+        np.asarray(faces, np.int32),
+        np.asarray(rings[-1], np.int32),
+    )
 
 
 def make_scene(frames):
@@ -47,7 +82,7 @@ def make_scene(frames):
     ]
     bag, faces, rim = revolved_surface(profile, 24, center=(0.31, 0.30))
     cap = np.array([(rim[0], rim[k], rim[k + 1]) for k in range(1, len(rim) - 1)])
-    cavity = trimesh.Trimesh(bag, np.concatenate([faces, cap]), process=False).volume
+    mesh = trimesh.Trimesh(bag, np.concatenate([faces, cap]), process=False)
     contact = ContactSettings(
         radius=0.0005,
         margin=0.004,
@@ -154,9 +189,11 @@ def make_scene(frames):
     ).reshape(-1, 3)
     q = q[np.linalg.norm(q[:, :2], axis=1) < 0.046]
     q[:, :2] += [0.31, 0.30]
+    fill = len(q) * dx**3
+    q, volumes = fill_sack(mesh, q, fill, shell, contact)
     sim = MPMAlgo(
         q,
-        dx**3,
+        volumes,
         material=MPMSand(),
         settings=MPMSettings(nodes=19, spacing=0.05, dt=1 / 240, sweeps=20, boundary=1),
     )
@@ -171,7 +208,7 @@ def make_scene(frames):
         shell=asdict(shell),
         particles=len(q),
         particle_spacing=dx,
-        initial_volume_ml=len(q) * dx**3 * 1e6,
+        initial_volume_ml=fill * 1e6,
         sand_mass_kg=float(sim.mass.numpy().sum()),
         fem_vertices=len(bag),
         inner=5,
@@ -179,8 +216,8 @@ def make_scene(frames):
         shelf_top=0.245,
         release_s=4.5,
         finger_closing_effort_N=12.0,
-        rest_cavity_ml=float(cavity * 1e6),
-        initial_fill_fraction=float(len(q) * dx**3 / cavity),
+        rest_cavity_ml=float(mesh.volume * 1e6),
+        initial_fill_fraction=float(fill / mesh.volume),
     )
     return sim, bridge, bodies, fem, rim, np.array(refs), meta
 

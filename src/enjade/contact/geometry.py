@@ -80,7 +80,12 @@ def closest_triangle(a, b, c, p, out, dtype=cutlass.Float32, bary=None):
         inv = dtype(1.0 / (va + vb + vc))
         if cutlass.const_expr(bary is not None):
             assert bary is not None
-            bary[0], bary[1], bary[2] = 1.0 - vb * inv - vc * inv, vb * inv, vc * inv
+            # Keep the partition of unity in the same arithmetic as the
+            # affine witness below. If cancellation reverses the sign of
+            # the remainder, recover that coordinate from its subarea.
+            remainder = 1.0 - vb * inv - vc * inv
+            bary[0] = va * inv if remainder < 0.0 else remainder
+            bary[1], bary[2] = vb * inv, vc * inv
         for k in cutlass.range_constexpr(3):
             out[k] = a[k] + ab[k] * (vb * inv) + ac[k] * (vc * inv)
 
@@ -262,6 +267,23 @@ def robust_normal(a, b, c, d, out):
 
 
 @cute.jit
+def _project_pair(I, F, ids, normal, a, b, thickness):
+    u, v = ids[a], ids[b]
+    distance = cutlass.Float32(0)
+    if cutlass.const_expr(thickness):
+        offset = I[Field.collision_thickness]
+        distance = -F[offset + u] - F[offset + v]
+    scale = F[I[Field.length_scale]]
+    for k in cutlass.range_constexpr(3):
+        x = F[I[Field.reference] + 3 * u + k]
+        y = F[I[Field.reference] + 3 * v + k]
+        scale = max(scale, max(abs(x), abs(y)))
+        distance = cute.math.fma(normal[k], x, distance, rounding=cute.math.RoundingMode.DOWN)
+        distance = cute.math.fma(-normal[k], y, distance, rounding=cute.math.RoundingMode.DOWN)
+    return distance, scale
+
+
+@cute.jit
 def mesh_ids(I, kind, left, right, ids):
     if kind == 0:
         ids[0] = left
@@ -333,7 +355,7 @@ def projected_gap(kind, values):
 
 
 @cute.jit
-def rigid_support(state, w, shape, d, origin, out):
+def rigid_support(state, w, shape, d, origin, out, *, centered: cutlass.Constexpr = False):
     Shapes, Data, Vertices = (state.shapes, state.data, state.vertices)
     Pose = state.pose
     body = Shapes[shape, 1]
@@ -350,16 +372,17 @@ def rigid_support(state, w, shape, d, origin, out):
         for j in cutlass.range_constexpr(3):
             local_d[k] += Data[shape, 3 + 3 * j + k] * body_d[j]
     if kind == 4:
-        best = cutlass.Float32(-3.402823466e38)
-        for j in cutlass.range(Shapes[shape, 3]):
-            vertex = Shapes[shape, 2] + j
-            value = cutlass.Float32(0)
-            for k in cutlass.range_constexpr(3):
-                value += Vertices[vertex, k] * local_d[k]
-            if value > best:
-                best = value
+        if cutlass.const_expr(Vertices is not None):
+            best = cutlass.Float32(-3.402823466e38)
+            for j in cutlass.range(Shapes[shape, 3]):
+                vertex = Shapes[shape, 2] + j
+                value = cutlass.Float32(0)
                 for k in cutlass.range_constexpr(3):
-                    point[k] = Vertices[vertex, k]
+                    value += Vertices[vertex, k] * local_d[k]
+                if value > best:
+                    best = value
+                    for k in cutlass.range_constexpr(3):
+                        point[k] = Vertices[vertex, k]
     elif kind == 1:
         for k in cutlass.range_constexpr(3):
             point[k] = (Data[shape, 12 + k] if local_d[k] >= 0 else -Data[shape, 12 + k])
@@ -367,7 +390,7 @@ def rigid_support(state, w, shape, d, origin, out):
         length = cute.math.sqrt(local_d[0] * local_d[0] + local_d[1] * local_d[1])
         for k in cutlass.range_constexpr(2):
             point[k] = (Data[shape, 12] * local_d[k] / max(length, 1e-30) if length > 0 else 0.0)
-        point[2] = (Data[shape, 13] if local_d[2] >= 0 else -Data[shape, 13])
+        point[2] = 0. if cutlass.const_expr(centered) else (Data[shape, 13] if local_d[2] >= 0 else -Data[shape, 13])
     else:
         spherical_length = cute.math.sqrt(dot(local_d, local_d))
         for k in cutlass.range_constexpr(3):
@@ -713,6 +736,297 @@ def _box_mesh_distance(state, Result, Status, w, row, shape, target, Normals, fe
 
 
 @cute.jit
+def triangle_simplex(face, tri, count, left, right):
+    """Boundary witnesses. The caller certifies separation on the full features."""
+    x, y, axis = local_arrays(3)
+    best = cutlass.Float32(3.402823466e38)
+    for edge in cutlass.range(6 if count == 3 else 1):
+        if edge < 3:
+            segment_triangle(leading_slice(tri, edge), leading_slice(tri, (edge+1)%3),
+                             leading_slice(face, 0), leading_slice(face, 1), leading_slice(face, 2), y, x)
+        else:
+            segment_triangle(leading_slice(face, edge-3), leading_slice(face, (edge+1)%3),
+                             leading_slice(tri, 0), leading_slice(tri, 1), leading_slice(tri, 2), x, y)
+        axis.store(x.load() - y.load())
+        gap = norm(axis)
+        if gap < best:
+            best = gap
+            left.store(x.load())
+            right.store(y.load())
+    return best
+
+
+@cute.jit
+def _face_count(state, shape):
+    I, F = state.packed
+    count = cutlass.Int32(1)
+    if shape >= 0:
+        count = I[I[I[Field.shape_geometry] + S.ranges] + 2 * shape + 1]
+    return count
+
+
+@cute.jit
+def _face_fan(state, shape, face):
+    I, F = state.packed
+    first, count = cutlass.Int32(0), cutlass.Int32(1)
+    if shape >= 0:
+        meta = I[Field.shape_geometry]
+        base = I[meta + S.faces] + 2 * (I[I[meta + S.ranges] + 2 * shape] + face)
+        first, count = I[meta + S.corners] + I[base], I[base + 1] - 2
+    return first, count
+
+
+@cute.jit
+def _polygon_triangle(state, w, shape, first, fan, origin, tri):
+    I, F = state.packed
+    body = state.shapes[shape, 1]
+    frame, = local_arrays(1, (3, 3))
+    pose_matrix(state.pose, w, body, frame)
+    for h in cutlass.range_constexpr(3):
+        v = I[first + (0 if h == 0 else fan + h)]
+        base = I[I[Field.shape_geometry] + S.polygon_points] + 3 * v
+        for k in cutlass.range_constexpr(3):
+            value = state.pose[w, body, k] - origin[k]
+            for j in cutlass.range_constexpr(3):
+                value += frame[k, j] * F[base + j]
+            tri[h, k] = value
+
+
+@cute.jit
+def _plane_gap(state, w, poly, other, direction, origin, tri, sa, sb):
+    reverse, = local_arrays(1)
+    for k in cutlass.range_constexpr(3):
+        reverse[k] = -direction[k]
+    rigid_support(state, w, poly, reverse, origin, sa)
+    lower = dot(sa, direction)
+    if other >= 0:
+        rigid_support(state, w, other, direction, origin, sb)
+        lower -= dot(sb, direction)
+    else:
+        lower -= max(dot(direction, leading_slice(tri, 0)),
+                     max(dot(direction, leading_slice(tri, 1)), dot(direction, leading_slice(tri, 2))))
+    return lower
+
+
+@cute.jit
+def _polygon_distance(state, Result, Status, w, row, a_id, b_id, Normals, feature, canonical):
+    """Finite face/edge enumeration using the same polygon table as plane contacts."""
+    from enjade.contact.affine_geometry import pair_distance as affine_distance
+
+    swap = state.shapes[a_id, 0] != 1 and state.shapes[a_id, 0] != 4
+    poly = b_id if swap else a_id
+    other = a_id if swap else b_id
+    curved = cutlass.Boolean(False)
+    if other >= 0:
+        curved = state.shapes[other, 0] != 1 and state.shapes[other, 0] != 4
+    base = other if curved else poly
+    origin, left, right, x, y, axis, sa, sb, p, q = local_arrays(10)
+    face, tri = local_arrays(2, (3, 3))
+    for k in cutlass.range_constexpr(3):
+        origin[k] = state.pose[w, state.shapes[base, 1], k]
+    count = cutlass.Int32(3)
+    if other < 0:
+        count = mesh_simplex(state, w, other, feature, origin, tri)
+    best = cutlass.Float32(3.402823466e38)
+    left.fill(0.)
+    right.fill(0.)
+    unresolved = cutlass.Boolean(False)
+    second = -1 if curved else other
+    # At small gaps the difference of two FP32 witnesses can be a poor
+    # normal. Compare its support bound with both solids' face normals.
+    # Always project the full solids, including for containment.
+    direction, u, v = local_arrays(3)
+    gap = cutlass.Float32(0)
+    axis.fill(0.)
+    exterior = cutlass.Boolean(False)
+    if curved:
+        shape_axis(state, w, other, origin, p, q)
+    first_count = _face_count(state, poly)
+    total = first_count
+    if second >= 0:
+        total += _face_count(state, second)
+    for f in cutlass.range(total):
+        shape = poly if f < first_count else second
+        index = f if f < first_count else f - first_count
+        start, fans = _face_fan(state, shape, index)
+        _polygon_triangle(state, w, shape, start, 0, origin, face)
+        for k in cutlass.range_constexpr(3):
+            u[k] = face[1, k] - face[0, k]
+            v[k] = face[2, k] - face[0, k]
+        cross(u, v, direction)
+        size = norm(direction)
+        if size > 0:
+            sign = -1. if f < first_count else 1.
+            for k in cutlass.range_constexpr(3):
+                direction[k] *= sign / size
+            if curved:
+                exterior = exterior or dot(direction, p) < dot(direction, leading_slice(face, 0))
+            lower = _plane_gap(state, w, poly, other, direction, origin, tri, sa, sb)
+            if lower > gap:
+                gap = lower
+                axis.store(direction.load())
+                # A support vertex projecting onto this face attains the
+                # lower bound. No edge pair can improve that distance.
+                generator = cutlass.Boolean(False)
+                if curved and state.pose.shape[2] == 12:
+                    generator = state.shapes[other, 0] == 3
+                if second >= 0 or generator:
+                    # Try the generator midpoint. The distance bound still
+                    # uses the complete cylinder, including both cap rims.
+                    if generator:
+                        rigid_support(state, w, other, direction, origin, sb, centered=True)
+                    for fi in cutlass.range(fans):
+                        _polygon_triangle(state, w, shape, start, fi, origin, face)
+                        for k in cutlass.range_constexpr(3):
+                            x[k] = sb[k] if f < first_count else sa[k]
+                        closest_triangle(leading_slice(face, 0), leading_slice(face, 1),
+                                         leading_slice(face, 2), x, y)
+                        u.store(x.load() - y.load())
+                        distance = norm(u)
+                        if distance < best:
+                            best = distance
+                            for k in cutlass.range_constexpr(3):
+                                left[k] = y[k] if f < first_count else x[k]
+                                right[k] = x[k] if f < first_count else y[k]
+    if curved:
+        _shape_segment(state, w, other, origin, sa, sb, p, q)
+    candidate = cutlass.Float32(0)
+    certified = gap > 0 and best <= gap + 4 * 2**-23 * max(norm(left), norm(right))
+    for f in cutlass.range(0 if certified else first_count):
+        start, fans = _face_fan(state, poly, f)
+        for fi in cutlass.range(0 if certified else fans):
+            _polygon_triangle(state, w, poly, start, fi, origin, face)
+            if curved:
+                if state.pose.shape[2] == 12:
+                    Status[w, row, 0] = 3
+                    affine_distance(state, Result, Status, w, row, other, cutlass.Int32(-1), Normals, face=face)
+                    candidate = Result[w, row, 0]
+                    if Status[w, row, 0] == 3:
+                        unresolved = True
+                        candidate = cutlass.Float32(3.402823466e38)
+                    for k in cutlass.range_constexpr(3):
+                        x[k] = Result[w, row, 4+k] - origin[k]
+                        y[k] = Result[w, row, 1+k] - origin[k]
+                else:
+                    segment_triangle(p, q, leading_slice(face, 0), leading_slice(face, 1),
+                                     leading_slice(face, 2), y, x)
+                    direction.store(x.load() - y.load())
+                    length = norm(direction)
+                    radius = state.data[other, 12]
+                    candidate = max(0., length - radius)
+                    for k in cutlass.range_constexpr(3):
+                        y[k] += radius * direction[k] / max(length, 1.e-30)
+                # Adjacent faces can attain the same separation along a
+                # cylinder generator. Prefer the smaller moment arm only
+                # when both distances match the whole-solid certificate.
+                take = candidate < best
+                if state.shapes[other, 0] == 3 and gap > 0 and min(candidate, best) > 0:
+                    u.store(y.load() - sa.load())
+                    v.store(right.load() - sa.load())
+                    if max(candidate, best) <= gap + 8 * 2**-23 * max(norm(u), norm(v)):
+                        take = dot(u, u) < dot(v, v)
+                if take:
+                    best = candidate
+                    left.store(x.load())
+                    right.store(y.load())
+                if cutlass.const_expr(Normals is not None):
+                    # Adjacent faces may share the same closest vertex but
+                    # only one dual direction may separate the full solids.
+                    scale = max(norm(left), norm(right))
+                    if (state.pose.shape[2] == 12 and candidate > 0 and best > gap
+                            and candidate <= best + 64 * 2**-23 * scale and Status[w, row, 0] == 1):
+                        for k in cutlass.range_constexpr(3):
+                            direction[k] = -Normals[w, row, k]
+                        lower = _plane_gap(state, w, poly, other, direction, origin, tri, u, v)
+                        if lower > gap:
+                            gap = lower
+                            axis.store(direction.load())
+                    # A matching support bound proves optimal distance.
+                    # On a generator, also require the shortest possible
+                    # moment arm: no component tangent to the support plane.
+                    if state.pose.shape[2] == 12 and gap > 0 and best <= gap + 4 * 2**-23 * scale:
+                        certified = cutlass.Boolean(True)
+                        if state.shapes[other, 0] == 3:
+                            u.store(right.load() - sa.load())
+                            cross(u, axis, v)
+                            certified = norm(v) <= 8 * 2**-23 * norm(u)
+            else:
+                for g in cutlass.range(_face_count(state, second)):
+                    offset, pieces = _face_fan(state, second, g)
+                    for gi in cutlass.range(pieces):
+                        if second >= 0:
+                            _polygon_triangle(state, w, second, offset, gi, origin, tri)
+                        # A disjoint coordinate interval bounds every point pair.
+                        # Retain ties and an FP32 margin for the exact feature solve.
+                        bound = cutlass.Float32(0)
+                        for k in cutlass.range_constexpr(3):
+                            lo = min(face[0, k], min(face[1, k], face[2, k]))
+                            hi = max(face[0, k], max(face[1, k], face[2, k]))
+                            low = min(tri[0, k], min(tri[1, k], tri[2, k]))
+                            high = max(tri[0, k], max(tri[1, k], tri[2, k]))
+                            bound = max(bound, max(lo - high, low - hi))
+                        if bound <= best * (1 + 8 * 2**-23):
+                            candidate = triangle_simplex(face, tri, count, x, y)
+                            if candidate < best:
+                                best = candidate
+                                left.store(x.load())
+                                right.store(y.load())
+    direction.store(left.load() - right.load())
+    size = norm(direction)
+    if size > 0:
+        for k in cutlass.range_constexpr(3):
+            direction[k] /= size
+        lower = _plane_gap(state, w, poly, other, direction, origin, tri, sa, sb)
+        if lower > gap:
+            gap = lower
+            axis.store(direction.load())
+    # Recover a separating direction from the active feature when
+    # cancellation in the rounded witnesses obscures a small gap.
+    if gap <= 0 and size > 0 and other < 0:
+        certificate, = local_arrays(1)
+        certificate.store(left.load() - right.load())
+        a, b, c = leading_slice(tri, 0), leading_slice(tri, 1), leading_slice(tri, 2)
+        if count == 3:
+            closest_triangle(a, b, c, left, x, bary=v)
+            triangle_projection(left, a, b, c, v, certificate)
+        elif count == 2:
+            segment_witness(left, left, a, b, x, y, separation=certificate)
+        length = norm(certificate)
+        if length > 0:
+            for k in cutlass.range_constexpr(3):
+                certificate[k] /= length
+            lower = _plane_gap(state, w, poly, other, certificate, origin, tri, sa, sb)
+            if lower > gap:
+                gap = lower
+                axis.store(certificate.load())
+    # When every boundary triangle is certified disjoint, a curved
+    # solid with its center outside the polytope cannot be contained.
+    separated = gap > 0 or (exterior and best > 0 and not unresolved)
+    if separated and gap <= 0:
+        axis.store(direction.load())
+    # A separating plane excludes containment. Only the witness pair
+    # determines the distance. An unsolved face may still improve it.
+    if unresolved and best > gap + 64 * 2**-23 * max(norm(left), norm(right)):
+        Result[w, row, 0] = 0.
+        Status[w, row, 0], Status[w, row, 1] = 3, 0
+    else:
+        Result[w, row, 0] = size if separated else 0.
+        Status[w, row, 0], Status[w, row, 1] = (1 if separated else 2), 1
+    for k in cutlass.range_constexpr(3):
+        Result[w, row, 1+k] = origin[k] + (right[k] if swap else left[k])
+        Result[w, row, 4+k] = origin[k] + (left[k] if swap else right[k])
+        if cutlass.const_expr(Normals is not None):
+            Normals[w, row, k] = (-axis[k] if swap else axis[k])
+    if cutlass.const_expr(canonical is not None):
+        ids, weights = canonical[3], canonical[4]
+        weights[0], weights[1], weights[2], weights[3] = 1., -1., 0., 0.
+        if b_id < 0:
+            mesh_weights(state.positions, w, ids, weights, right, origin)
+            canonical_mesh_feature(canonical)
+            canonical_edge_weights(state.positions, w, ids, weights, origin, right)
+
+
+@cute.jit
 def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None, feature=None, canonical=None, mesh_support=True):
     Status[w, row, 0], Status[w, row, 1] = 3, 0
     for k in cutlass.range_constexpr(7):
@@ -721,8 +1035,19 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None, featu
         assert Normals is not None
         for k in cutlass.range_constexpr(3):
             Normals[w, row, k] = 0.0
-    if a_id >= 0 and b_id < 0 and state.shapes[a_id, 0] == 1:
+    kind = state.shapes[a_id, 0]
+    other = cutlass.Int32(-1)
+    if b_id >= 0:
+        other = state.shapes[b_id, 0]
+    if state.pose.shape[2] != 12 and (kind == 3 or other == 3):
+        if cutlass.const_expr(state.packed is not None):
+            from enjade.contact.cylinder import pair_distance as cylinder_distance
+            cylinder_distance(state, Result, Status, w, row, a_id, b_id, Normals, feature, canonical)
+    elif kind == 1 and b_id < 0:
         _box_mesh_distance(state, Result, Status, w, row, a_id, b_id, Normals, feature, canonical, mesh_support)
+    elif kind == 1 or kind == 4 or other == 1 or other == 4:
+        if cutlass.const_expr(state.packed is not None):
+            _polygon_distance(state, Result, Status, w, row, a_id, b_id, Normals, feature, canonical)
     elif state.pose.shape[2] == 12:
         from enjade.contact.affine_geometry import pair_distance as affine_distance
         affine_distance(state, Result, Status, w, row, a_id, b_id, Normals, feature, canonical, mesh_support)
@@ -736,8 +1061,6 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None, featu
                     valid = True
                 else:
                     valid = Shapes[b_id, 0] == 0 or Shapes[b_id, 0] == 2
-            elif Shapes[a_id, 0] == 3 and b_id < 0:
-                valid = ((-1 - b_id >= Triangles.shape[0]) if feature is None else (feature[2] < 0))
         if valid:
             origin, p0, p1, center, axis, left, right = local_arrays(7, (3,), cutlass.Float32)
             for k in cutlass.range_constexpr(3):
@@ -751,8 +1074,7 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None, featu
                 if count == 1:
                     for k in cutlass.range_constexpr(3):
                         right[k] = a[k]
-                    if Shapes[a_id, 0] != 3:
-                        segment_witness(p0, p1, right, right, left, right)
+                    segment_witness(p0, p1, right, right, left, right)
                 elif count == 2:
                     segment_witness(p0, p1, a, b, left, right)
                 elif Shapes[a_id, 0] == 0:
@@ -775,51 +1097,25 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None, featu
                 if b_id < 0:
                     mesh_weights(Q, w, contact_ids, contact_weights, right, origin)
                     canonical_mesh_feature(canonical)
-                    if contact_ids[3] < 0 and Shapes[a_id, 0] != 3:
+                    if contact_ids[3] < 0:
                         q0, q1 = local_arrays(2)
                         for k in cutlass.range_constexpr(3):
                             q0[k] = Q[w, contact_ids[1], k] - origin[k]
                             other = contact_ids[2] if contact_ids[2] >= 0 else contact_ids[1]
                             q1[k] = Q[w, other, k] - origin[k]
                         segment_witness(p0, p1, q0, q1, left, right)
-            gap = cutlass.Float32(0)
-            if Shapes[a_id, 0] == 3:
-                z = cutlass.Float32(0)
-                radial, = local_arrays(1, (3,), cutlass.Float32)
-                for k in cutlass.range_constexpr(3):
-                    z += (right[k] - center[k]) * axis[k]
-                for k in cutlass.range_constexpr(3):
-                    radial[k] = right[k] - center[k] - z * axis[k]
-                length = cute.math.sqrt(dot(radial, radial))
-                dr, dz = length - Data[a_id, 12], abs(z) - Data[a_id, 13]
-                gap = cute.math.sqrt(
-                    max(dr, 0) * max(dr, 0) + max(dz, 0) * max(dz, 0)
-                ) + min(max(dr, dz), 0)
-                rr = min(length, Data[a_id, 12])
-                zz = min(Data[a_id, 13], max(-Data[a_id, 13], z))
-                for k in cutlass.range_constexpr(3):
-                    left[k] = (center[k] + zz * axis[k] + radial[k] * rr / max(length, 1e-30))
-                    if cutlass.const_expr(Normals is not None):
-                        assert Normals is not None
-                        component = (
-                            -max(dr, 0) * radial[k] / max(length, 1e-30)
-                            - max(dz, 0) * (1.0 if z >= 0 else -1.0) * axis[k]
-                        )
-                        boundary_normal = (-radial[k] / max(length, 1e-30) if dr >= dz else -(1.0 if z >= 0 else -1.0) * axis[k])
-                        Normals[w, row, k] = (component / max(gap, 1e-30) if gap > 0 else (boundary_normal if gap == 0 else 0.0))
-            else:
-                square = cutlass.Float32(0)
-                for k in cutlass.range_constexpr(3):
-                    square += (left[k] - right[k]) * (left[k] - right[k])
-                length = cute.math.sqrt(square)
-                gap = length - Data[a_id, 12] - rb
-                for k in cutlass.range_constexpr(3):
-                    direction = (left[k] - right[k]) / max(length, 1e-30)
-                    if cutlass.const_expr(Normals is not None):
-                        assert Normals is not None
-                        Normals[w, row, k] = (direction if gap >= 0 else 0.0)
-                    left[k] -= Data[a_id, 12] * direction
-                    right[k] += rb * direction
+            square = cutlass.Float32(0)
+            for k in cutlass.range_constexpr(3):
+                square += (left[k] - right[k]) * (left[k] - right[k])
+            length = cute.math.sqrt(square)
+            gap = length - Data[a_id, 12] - rb
+            for k in cutlass.range_constexpr(3):
+                direction = (left[k] - right[k]) / max(length, 1e-30)
+                if cutlass.const_expr(Normals is not None):
+                    assert Normals is not None
+                    Normals[w, row, k] = (direction if gap >= 0 else 0.0)
+                left[k] -= Data[a_id, 12] * direction
+                right[k] += rb * direction
             Result[w, row, 0] = max(gap, 0)
             Status[w, row, 0], Status[w, row, 1] = (1 if gap >= 0 else 2), 1
             for k in cutlass.range_constexpr(3):

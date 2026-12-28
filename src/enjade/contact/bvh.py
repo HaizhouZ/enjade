@@ -11,6 +11,14 @@ from enjade.common.fields import Field
 from enjade.contact.geometry import vertex_shape
 
 
+@cute.jit
+def outside_root(lo, hi, lower, upper, padding):
+    """Conservative axis rejection for ordinary and cached swept VT queries."""
+    scale = max(1.0, max(max(abs(lo), abs(hi)), max(abs(lower), abs(upper))))
+    pad = padding + 4e-6 * scale
+    return lo > upper + pad or hi < lower - pad
+
+
 class SegmentBounds:
     """Extra columns following the analytic swept box in search_delta."""
     start = 10
@@ -85,6 +93,10 @@ def body_box_bound(motion, vertex, a, b, sign, side, start, end):
     first = step[world, vertex, a]
     second = sign * step[world, vertex, b]
     rounding = 2e-6 * (abs(start) + abs(end) + step[world, vertex, 3]) + 1e-6
+    # With independently truncated grid nodes, the displacement of a
+    # dependent sample can leave its chord box by the cancelled motion.
+    if motion.integers[Field.dat_group] != 0:
+        rounding += (1 + abs(sign)) * step[world, vertex, 3]
     value = min(end, start + min(0.0, first) + min(0.0, second)) - rounding
     if side != 0:
         value = max(end, start + max(0.0, first) + max(0.0, second)) + rounding

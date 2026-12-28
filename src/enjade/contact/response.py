@@ -2,6 +2,7 @@
 
 from typing import Optional
 import cutlass
+from enjade.common.views import leading_slice
 from cutlass import cute
 
 from enjade.common.fields import Field
@@ -342,10 +343,11 @@ def diagonal_compliance(world, bulk, bases, widths, jac, count: cutlass.Constexp
 
 
 @cute.jit
-def _mpm_compliance(world, ids, weights, normal, points, dofs, mapped, embedding_weights, grid_ids, layout, arg_assembly_data_bulk_diagonal: cute.Tensor, arg_body_trial: Optional[cute.Tensor], arg_integration_integers: cute.Tensor):
+def _mpm_compliance(world, ids, weights, normal, points, material, basis, dofs: cutlass.Constexpr, mapped, embedding_weights, grid_ids, layout, arg_assembly_data_bulk_diagonal: cute.Tensor, arg_body_trial: Optional[cute.Tensor], arg_integration_integers: cute.Tensor):
+    width = 12 if cutlass.const_expr(dofs == 12) else 6
     soft = cutlass.Int32(arg_integration_integers[world, Field.soft_vertex_count])
     bases = cute.make_rmem_tensor(cute.make_layout((16,)), cutlass.Int32)
-    jac = cute.make_rmem_tensor(cute.make_layout((16, 6)), cutlass.Float32)
+    jac = cute.make_rmem_tensor(cute.make_layout((16, width)), cutlass.Float32)
     widths = cute.make_rmem_tensor(cute.make_layout((16,)), cutlass.Int32)
     grid_count = cute.size(grid_ids, mode=[0])
     surface_count = cute.size(mapped, mode=[0])
@@ -353,7 +355,7 @@ def _mpm_compliance(world, ids, weights, normal, points, dofs, mapped, embedding
         for part in cutlass.range_constexpr(4):
             t = 4 * c + part
             bases[t], widths[t] = -1, 3
-            for j in cutlass.range_constexpr(6):
+            for j in cutlass.range_constexpr(width):
                 jac[t, j] = 0.0
             vertex = ids[c]
             if vertex >= 0 and vertex < soft:
@@ -370,11 +372,17 @@ def _mpm_compliance(world, ids, weights, normal, points, dofs, mapped, embedding
                     bases[t] = 3 * node
                     for j in cutlass.range_constexpr(3):
                         jac[t, j] = scale * normal[j]
-            elif cutlass.const_expr(dofs == 6):
+            elif cutlass.const_expr(dofs != 0):
                 if vertex >= soft and part == 0:
-                    assert arg_body_trial is not None
                     body = cutlass.Int32(arg_integration_integers[world, cutlass.Int32(arg_integration_integers[world, Field.vertex_body]) + vertex])
-                    bases[t] = 3 * cutlass.Int32(layout[1]) + 6 * body
-                    widths[t] = 6
-                    rigid_jacobian(jac, t, points, c, weights[c], normal, arg_body_trial, world, body)
-    return diagonal_compliance(world, arg_assembly_data_bulk_diagonal, bases, widths, jac, 16, 6)
+                    bases[t] = 3 * cutlass.Int32(layout[1]) + width * body
+                    widths[t] = width
+                    if cutlass.const_expr(dofs == 12):
+                        for j in cutlass.range_constexpr(12):
+                            for k in cutlass.range_constexpr(3):
+                                jac[t, j] += weights[c] * normal[k] * affine_point_jacobian(
+                                    basis, world, body, leading_slice(material, c), k, j)
+                    else:
+                        assert arg_body_trial is not None
+                        rigid_jacobian(jac, t, points, c, weights[c], normal, arg_body_trial, world, body)
+    return diagonal_compliance(world, arg_assembly_data_bulk_diagonal, bases, widths, jac, 16, width)

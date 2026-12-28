@@ -1,6 +1,32 @@
 Known Issues
 ============
 
+MPM fracture limitations
+------------------------
+
+Contact work drives an approximate damage model. The solver can start one
+crack section per step and fits its shape to the loaded region. A section
+cannot double back on itself. A visible crack can leave intact connections
+between the pieces.
+
+Each new section occupies a velocity field until reset. This GPU storage
+limit can stop new cracks from forming even when the material is still
+under load. Existing sections can continue to separate. Check
+``damage.remaining_fields`` alongside ``mpm.fragment_count`` when interpreting
+the result. A wedged tool can accumulate estimated damage even after its
+motion stops.
+
+ST-FLIP Partitioned Coupling Limitation
+--------------------------------------
+
+Fluid particles do not constrain the solid Hybrid DAT step directly.
+With the default ``coupling_iterations=1``, the solid moves first and
+fluid reaction impulses update its velocity after that motion is accepted.
+In a sealed chamber this can allow excessive wall displacement within one
+step. Increasing ``coupling_iterations`` lets trial reactions influence
+the solid prediction within the step. Even with multiple iterations,
+tight gaps and simultaneous contacts can leave residual penetration.
+
 G1 high-iteration precision
 ---------------------------
 

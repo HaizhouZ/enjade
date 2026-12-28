@@ -24,3 +24,27 @@ def test_dlpack_destructor_is_independent_of_shared_ctypes_signature(monkeypatch
     del capsule
     gc.collect()
     assert allocation() is None
+
+
+def test_flat_descriptor_belongs_to_view():
+    import pytest
+
+    storage = gpu.empty((5, 4), device="cpu")
+    left, right = storage[:2], storage[2:]
+    flat = right.cute_flat
+    assert flat is right.cute_flat
+    assert flat is not left.cute_flat
+    assert flat is not right.as_cute()
+    assert tuple(flat.shape) == (12,)
+    row = storage[1]
+    assert row.cute_flat is row.as_cute()
+    with pytest.raises(ValueError, match="contiguous"):
+        _ = storage[:, :2].cute_flat
+
+    allocation = weakref.ref(storage._allocation)
+    del storage, left, right, row
+    gc.collect()
+    assert allocation() is not None
+    del flat
+    gc.collect()
+    assert allocation() is None

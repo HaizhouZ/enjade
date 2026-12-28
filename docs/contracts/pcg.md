@@ -1,9 +1,13 @@
 # PCG assembly and solve
 
-The dynamics step assembles the current symmetric system in block sparse row
-(BSR) form. The precompiled CuTe kernels consume the assembled operator,
-right-hand side, and block-Jacobi inverse. See the [step lifecycle](dual-state-local-pcg.md)
-for the trial and anchor inputs. There is no legacy matrix-free PCG or VBD fallback.
+All trial directions go through `PCGAlgo.solve()`. The batch owns the
+workspace, the iteration budget and the bound operator. See the
+[step lifecycle](dual-state-local-pcg.md) for trial and anchor inputs.
+
+## Assembled mesh systems
+
+The precompiled CuTe kernels in `solver/pcg.py` consume the assembled
+block sparse row (BSR) operator, right-hand side and block-Jacobi inverse.
 
 1. Prepare material incidence and static block support from the model.
 2. Publish current contact support from the live contact slots. Reuse reserved
@@ -26,9 +30,35 @@ for the trial and anchor inputs. There is no legacy matrix-free PCG or VBD fallb
    recovery are downstream of this solve.
 
 The triangle shell and tetrahedral mesh terms use the same BSR assembly
-interface. [MPM coupling](mpm-fem-contact.md) contributes through its grid
-assembly interface. The batch owns its mutable solver state and graph workspace
-(one world per contiguous BSR batch, preserving serial/concurrent execution).
+interface. Each contiguous BSR batch owns its mutable solver state.
+
+## Compact grids and section coordinates
+
+[MPM coupling](mpm-fem-contact.md) and Cosserat sections bind the CuTe DSL
+kernel in `solver/resident.py` to the same solve entry point. A cooperative
+launch owns the entire recurrence, including convergence checks, residual
+forwarding and reductions. MeshBudget shares a resident wave across worlds.
+Grid-stride passes visit every active row even when only one block is available.
+
+The matrix-free grid product applies inertia, hexahedral tangents, contact
+terms and material links. Mixed products include the FEM, contact and rigid
+BSR rows. Each section has six independent coordinates. Its contact markers
+receive the lifted direction before the product and return forces and moments
+after it. All contributions share the same PCG scalar reductions.
+
+Parallel cyclic reduction (PCR) applies the section preconditioner. When
+there are spare blocks, they apply block Jacobi to the other rows while the
+chain is factored. The groups synchronize before publishing the new direction.
+Independent rods without contact solve the chain directly with the same PCR
+levels. Compact row identities can change between frames, so the solver
+resets history before the first Newton sweep.
+
+## Pressure
+
+ST-FLIP uses a separate MAC pressure operator in `solver/pressure.py`.
+Jacobi and polynomial preconditioning both run within one cooperative
+pressure solve per fluid iteration. Two-way feedback occurs at the
+fluid-solid coupling boundary.
 
 ## Residual Forwarding (RF)
 

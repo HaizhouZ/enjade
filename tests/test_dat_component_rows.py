@@ -8,7 +8,11 @@ from enjade.contact.dat_joint import bind_program
 from enjade.contact.dat_rows import bind_admission
 
 
-def test_spatial_component_row_scatter():
+@pytest.mark.parametrize("limited", [False, True])
+def test_spatial_component_row_scatter(limited):
+    from enjade.solver._schedule.policy import MeshBudget
+
+    budget = MeshBudget(1, 128, 1) if limited else None
     # Four disjoint seven-column components, with varying numbers of active
     # coefficients per row. Row 65 follows two full tiles in the first warp.
     m, n = 5800, 28
@@ -29,7 +33,7 @@ def test_spatial_component_row_scatter():
     status = gpu.zeros(3, dtype="int32")
     x = gpu.zeros(n)
     data = [gpu.tensor(v) for v in (bases, a.ravel(), rhs, np.array([m], np.int32), cost)]
-    device, solve = bind_admission(*data, x, status, 8e-7, bind_program)
+    device, solve = bind_admission(*data, x, status, 8e-7, bind_program, budget=budget)
     solve()
     assert not status.numpy().any(), device.stats.numpy()
     solution = x.numpy().reshape(4, 7)

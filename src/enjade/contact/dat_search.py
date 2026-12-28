@@ -3,7 +3,6 @@
 """Search-cache ownership and fixed native call sequences."""
 from __future__ import annotations
 import cutlass
-import cuda.bindings.driver as cuda
 from cutlass import cute
 from cutlass.utils import SmemAllocator
 from enjade.contact.views import element_ptr
@@ -14,7 +13,7 @@ from enjade.common.math import dot
 from enjade.common.views import leading_slice, local_arrays
 from enjade.contact.geometry import mesh_ids, pair_geometry, projected_gap, local_pair_radius, search_bound, shape_pair_eligible, swept_shape_bounds, vertex_extent, vertex_shape
 from enjade.contact.views import block_any
-from enjade.contact.bvh import SegmentBounds, diagonal_bounds, leaf_vertex, update_leaf_dop, body_box_bound
+from enjade.contact.bvh import outside_root, SegmentBounds, diagonal_bounds, leaf_vertex, update_leaf_dop, body_box_bound
 from enjade.contact.views import MotionBoundsData, ShapeStateData
 from enjade.contact.geometry import _shape_segment, segment_witness
 from enjade.contact.views import mesh_eligible, search_layout
@@ -241,6 +240,20 @@ def _page_pair(primary, secondary, triangles):
     return cutlass.Int32(edge), primary - triangles if edge else secondary, secondary if edge else primary
 
 
+@cute.jit
+def _retain_clean_page(I, w, primary, page, lane, triangles, *, arg_integration_status: cute.Tensor, arg_pages_Canonical: cute.Tensor, arg_pages_Counts: cute.Tensor, arg_pages_Queue: cute.Tensor, arg_pages_Raw: cute.Tensor, arg_pages_control: cute.Tensor, arg_pages_Pages: cute.Tensor, arg_pages_vertex_dirty: cute.Tensor):
+    if lane < arg_pages_Pages[w, page, 2]:
+        e = page * 16 + lane
+        ids, = local_arrays(1, (4,), cutlass.Int32)
+        kind, left, right = _page_pair(primary, arg_pages_Canonical[w, e, 3], triangles)
+        mesh_ids(I, kind, left, right, ids)
+        changed = cutlass.Int32(0)
+        for k in cutlass.range_constexpr(4):
+            changed = max(changed, arg_pages_vertex_dirty[w, ids[k]])
+        if changed == 0:
+            _retain_row(w, e, primary, arg_integration_status=arg_integration_status, arg_pages_Canonical=arg_pages_Canonical, arg_pages_Counts=arg_pages_Counts, arg_pages_Queue=arg_pages_Queue, arg_pages_Raw=arg_pages_Raw, arg_pages_control=arg_pages_control)
+
+
 @cute.kernel
 def _group_commit(tile: cutlass.Constexpr, arg_integration_integers: cute.Tensor, arg_integration_status: cute.Tensor, arg_pages_Canonical: cute.Tensor, arg_pages_Changed: cute.Tensor, arg_pages_Counts: cute.Tensor, arg_pages_DependencyMask: cute.Tensor, arg_pages_Free: cute.Tensor, arg_pages_Heads: cute.Tensor, arg_pages_Lengths: cute.Tensor, arg_pages_Mask: cute.Tensor, arg_pages_Pages: cute.Tensor, arg_pages_Queue: cute.Tensor, arg_pages_Raw: cute.Tensor, arg_pages_State: cute.Tensor, arg_pages_control: cute.Tensor, arg_pages_node_dirty: cute.Tensor, arg_pages_vertex_dirty: cute.Tensor, jobs: cutlass.Int32, triangles: cutlass.Int32):
     _pages = cute.size(arg_pages_Pages, mode=[1])
@@ -276,6 +289,14 @@ def _group_commit(tile: cutlass.Constexpr, arg_integration_integers: cute.Tensor
                 # advance the high-water mark in group_prefix_offsets.
                 arg_pages_control[w, 7] = arg_pages_State[w, 1]
         I = leading_slice(arg_integration_integers, w)
+        # A large fan of VT contacts may share a single primary triangle.
+        # Traverse published pages in parallel if group walks cannot fill
+        # the launch. Fall back to chains for fragmented high-water ranges.
+        split = cutlass.Boolean(False)
+        pages = cutlass.Int32(0)
+        if not reset and _groups < jobs * (tile // 32):
+            pages = arg_pages_State[w, 1]
+            split = pages >= 2 * _groups and pages <= arg_pages_State[w, 2]
         for primary in cutlass.range(bx * (tile // 32) + warp, _groups, jobs * (tile // 32)):
             dirty = (arg_pages_Mask[w, primary, lane] & dirty_mask[lane]) != 0
             affected = cutlass.Int32(reset) | cute.arch.vote_any_sync(dirty)
@@ -284,20 +305,20 @@ def _group_commit(tile: cutlass.Constexpr, arg_integration_integers: cute.Tensor
                 if reset:
                     arg_pages_Heads[w, primary] = -1
                     arg_pages_Lengths[w, primary] = 0
-            if not reset and affected != 0:
+            if not reset and not split and affected != 0:
                 page = arg_pages_Heads[w, primary]
                 while page >= 0:
-                    if lane < arg_pages_Pages[w, page, 2]:
-                        e = page * 16 + lane
-                        ids, = local_arrays(1, (4,), cutlass.Int32)
-                        kind, left, right = _page_pair(primary, arg_pages_Canonical[w, e, 3], triangles)
-                        mesh_ids(I, kind, left, right, ids)
-                        changed = cutlass.Int32(0)
-                        for k in cutlass.range_constexpr(4):
-                            changed = max(changed, arg_pages_vertex_dirty[w, ids[k]])
-                        if changed == 0:
-                            _retain_row(w, e, primary, arg_integration_status=arg_integration_status, arg_pages_Canonical=arg_pages_Canonical, arg_pages_Counts=arg_pages_Counts, arg_pages_Queue=arg_pages_Queue, arg_pages_Raw=arg_pages_Raw, arg_pages_control=arg_pages_control)
+                    _retain_clean_page(I, w, primary, page, lane, triangles, arg_integration_status=arg_integration_status, arg_pages_Canonical=arg_pages_Canonical, arg_pages_Counts=arg_pages_Counts, arg_pages_Queue=arg_pages_Queue, arg_pages_Raw=arg_pages_Raw, arg_pages_control=arg_pages_control, arg_pages_Pages=arg_pages_Pages, arg_pages_vertex_dirty=arg_pages_vertex_dirty)
                     page = arg_pages_Pages[w, page, 0]
+        if split:
+            for page in cutlass.range(bx * (tile // 32) + warp, pages, jobs * (tile // 32)):
+                primary = arg_pages_Pages[w, page, 1]
+                if primary >= 0 and arg_pages_Pages[w, page, 2] > 0:
+                    # Changed is produced concurrently by other CTAs. Recompute
+                    # its predicate from the immutable mask snapshot.
+                    dirty = (arg_pages_Mask[w, primary, lane] & dirty_mask[lane]) != 0
+                    if cute.arch.vote_any_sync(dirty):
+                        _retain_clean_page(I, w, primary, page, lane, triangles, arg_integration_status=arg_integration_status, arg_pages_Canonical=arg_pages_Canonical, arg_pages_Counts=arg_pages_Counts, arg_pages_Queue=arg_pages_Queue, arg_pages_Raw=arg_pages_Raw, arg_pages_control=arg_pages_control, arg_pages_Pages=arg_pages_Pages, arg_pages_vertex_dirty=arg_pages_vertex_dirty)
 
 
 group_commit = batched_kernel(_group_commit, "arg_pages_control", (128,), jobs="jobs", guard=True)
@@ -973,7 +994,7 @@ wide_parents = batched_kernel(_wide_parents, "arg_Levels", guard=True)
 
 
 @cute.kernel
-def _group_query(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, body_box: cutlass.Constexpr, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_QueryPlan: cute.Tensor, arg_Wide: cute.Tensor, arg_data_control: cute.Tensor, arg_data_node_dirty: cute.Tensor, arg_data_query_rows: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, jobs: cutlass.Int32, node_offset: cutlass.Int32, slack: cutlass.Float32, predict: cutlass.Int32):
+def _group_query(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, body_box: cutlass.Constexpr, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_QueryPlan: cute.Tensor, arg_Wide: cute.Tensor, arg_data_control: cute.Tensor, arg_data_node_dirty: cute.Tensor, arg_data_query_rows: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, jobs: cutlass.Int32, node_offset: cutlass.Int32, slack: cutlass.Float32, predict: cutlass.Int32, frontier: cutlass.Int32):
     _cache_cap = cute.size(arg_data_query_rows, mode=[1])
     bx, world, _ = cute.arch.block_idx()
     tid = cute.arch.thread_idx()[0]
@@ -1005,7 +1026,17 @@ def _group_query(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: c
             else:
                 low = cutlass.Float32(arg_Bounds[world, own, 0, lane])
                 high = cutlass.Float32(arg_Bounds[world, own, 1, lane])
-        if lane < 6:
+        # A sample can be buried inside its material yet cross a moving
+        # obstacle. Cull only when the current refit certifies separation.
+        active = cutlass.Boolean(True)
+        if cutlass.const_expr(kind == 0):
+            if frontier != 0:
+                outside = cutlass.Boolean(False)
+                if lane < 3:
+                    outside = outside_root(low, high, arg_Bounds[world, 0, 0, lane],
+                                           arg_Bounds[world, 0, 1, lane], padding)
+                active = (cute.arch.vote_ballot_sync(outside, mask) & mask) == 0
+        if active and lane < 6:
             extent, = local_arrays(1, (2,), cutlass.Float32)
             if kind == 0:
                 diagonal_bounds(motion, Q, F, left, lane, predict, extent, body_box)
@@ -1021,7 +1052,7 @@ def _group_query(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: c
             bounds[k, 0] = cute.arch.shuffle_sync(low, k, mask=mask, mask_and_clamp=0x181f)
             bounds[k, 1] = cute.arch.shuffle_sync(high, k, mask=mask, mask_and_clamp=0x181f)
         top = cutlass.Int32(0)
-        node = cutlass.Int32(0)
+        node = cutlass.Int32(0) if active else cutlass.Int32(-1)
         while node >= 0:
             child = cutlass.Int32(arg_Wide[world, node, 0, lane])
             hit = cutlass.Boolean(child >= 0)

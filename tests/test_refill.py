@@ -106,25 +106,25 @@ def test_refill_device_requests_and_independent_negative_count():
     assert [r["error"] for r in report["worlds"]] == [0, 0, 64]
 
 
-def test_shared_controller_uses_one_clock():
+@pytest.mark.parametrize("execution", ["serial", "concurrent"])
+def test_shared_clock(execution):
     class Coupled:
         def bind(self, simulation, clock):
             self.clock = clock
             return ()
 
-    controller = Coupled()
-    run = make_sim().capture_run(controller=controller, record=3)
+    controller = Coupled() if execution == "concurrent" else None
+    run = make_sim(execution=execution).capture_run(controller=controller, record=3)
     assert not run.independent
     with pytest.raises(ValueError, match="shared clock"):
         run.launch([2, 1, 3])
-    assert run.launch(3).result()["completed"] == 3
-    assert int(controller.clock.numpy()[1]) == 3
-
-
-def test_explicit_serial_clock():
-    run = make_sim(execution="serial").capture_run(record=3)
-    assert not run.independent
-    assert run.launch(3).result()["completed"] == 3
+    run.launch(3)
+    with pytest.raises(ValueError, match="shared clock"):
+        run.reset([0])
+    assert run.result()["completed"] == 3
+    if controller:
+        assert int(controller.clock.numpy()[1]) == 3
+    assert run.reset().launch(1).result()["completed"] == 1
 
 
 def test_independent_trajectory_rejects_a_shared_batch():

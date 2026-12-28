@@ -1,6 +1,6 @@
 # Trial Line Search Production Interface
 
-Trial line search is on by default. Set `SolverSettings(linesearch=False)` to disable it. For unsupported configurations (MPM, soft reference-area contact and unsupported 6D rigid scenes), binding warns and disables search for that world. Inspect `sim.effective_pcg_options` for the resolved settings. Direct cloth training requires an explicit opt-out.
+Trial line search is on by default. Set `SolverSettings(linesearch=False)` to disable it. Worlds containing MPM or rods and fluid-only worlds skip the trial search. For soft reference-area contact and unsupported 6D rigid scenes, binding warns and disables search for that world. Inspect `sim.effective_pcg_options` for the resolved settings. Direct cloth training requires an explicit opt-out.
 
 Unified `TrialLineSearch` runs after PCG and before publishing trial or contact history, scaling the PCG displacement once after selection without modifying force laws, DAT, RF history, or iteration budgets.
 

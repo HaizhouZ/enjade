@@ -20,15 +20,15 @@ def bind_local_jacobi(j, model, *, terminal=False):
     j.local_desc = gpu.tensor(np.asarray(desc, dtype=np.int32).reshape(-1))
     j.local_frames = gpu.tensor(np.asarray(frames, dtype=np.float64))
     kernel = programs().solver._hybrid_dat.local_jacobi.append_scalar
-    endpoints = (2 if terminal else 1) if j.mixed else 0
-    sizes = tuple(map(cutlass.Int32, (j.row_shape[1], len(desc), j.row_shape[-1], endpoints)))
+    mode = (1 if j.candidate_rows else 2) if terminal else 0
+    sizes = tuple(map(cutlass.Int32, (len(desc), j.row_shape[-1], mode)))
     desc_view, frames_view, columns = (
-        t.view(-1).as_cute(0) for t in (j.local_desc, j.local_frames, j._body_columns)
+        t.cute_flat for t in (j.local_desc, j.local_frames, j._body_columns)
     )
 
     def bind_world(w):
         def flat(t):
-            return t[w:w + 1].view(-1).as_cute(0)
+            return t[w:w + 1].cute_flat
 
         return gpu.BoundLaunch(
             kernel, flat(j.rigid.anchor), flat(j.rigid.trial), desc_view, j.Local[w].as_cute(1),
@@ -48,10 +48,10 @@ def bind_local_jacobi(j, model, *, terminal=False):
 
 
 def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt=False, joint_solver="maximal_jacobi", scalar_final=False, cloth_final_lp="scalar", motion_bounds=False):
-    if model.analytic_collision:
+    if model.analytic_collision or (solver.joint_acceptance is not None and solver.joint_acceptance.candidate_rows):
         if solver.joint_acceptance is None:
             raise ValueError("Analytic Hybrid DAT requires Joint DAT")
-        if solver.joint_acceptance.mixed and cloth_final_lp != "scalar":
+        if solver.joint_acceptance.candidate_rows and cloth_final_lp != "scalar":
             raise ValueError("Mixed Hybrid DAT requires scalar point fractions")
         if joint_solver == "primal_simplex_jacobi":
             raise ValueError("Primal joint baseline requires mesh contacts")
@@ -62,9 +62,7 @@ def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt
         raise ValueError("Primitive motion bounds require analytic collisions")
     if scalar_final:
         raise ValueError("Scalar final LP requires analytic contacts")
-    if any(j.parent < 0 for j in model.joints):
-        raise ValueError("Mesh Hybrid DAT final spatial rows do not support a world-parent joint")
-    if not solver.point_publish or (solver.joint_acceptance is not None and not solver.point_calls):
+    if model.soft_vertex_count and (not solver.point_publish or (solver.joint_acceptance is not None and not solver.point_calls)):
         raise ValueError("Hybrid DAT requires point projection")
     metadata = model_metadata(model)
     j = solver.joint_acceptance
@@ -85,18 +83,24 @@ def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt
     width = _bind_intermediate(solver, model, joint_solver) if j is not None else 0
     method = "maximal joint Jacobi with pair UBT" if joint_solver == "maximal_jacobi" else "joint primal simplex"
 
+    dat = solver.dat
+
     def report():
         result = dict(cloth_final_lp=cloth_final_lp, joint_columns=width,
                       hybrid_joint_solver=joint_solver, dat_solver=f"{method} + point DAT, final spatial dual",
                       final_simplex_backend="cute",
                       intermediate_inequality_elimination=joint_solver == "maximal_jacobi", lp_coordinates=coordinates,
                       lp_objective="displacement", final_dual_scheduler=True,
-                      hybrid_dat_backend="cute", intermediate_block_jacobi_sweeps=j.rounds if j is not None else solver.dat.refinement_rounds + 1,
+                      hybrid_dat_backend="cute", intermediate_block_jacobi_sweeps=j.rounds if j is not None else dat.refinement_rounds + 1,
                       local_upper_bound_pass=joint_solver != "primal_simplex_jacobi",
                       explicit_final_upper_bound_pass=final_ubt)
         if j is None:
             result.update(dat_solver="point DAT, final spatial dual", hybrid_joint_solver=None,
                           intermediate_inequality_elimination=False, local_upper_bound_pass=False)
+        if dual.rod is not None:
+            result.update(section_projection=True, grid_preclip=dual.preclip is not None)
+        if model.mpm is not None:
+            result["dat_solver"] = "local grid DAT, final spatial dual"
         if record_stats:
             result["final_direct_passes"] = direct_passes(dual.admission)
             result["final_dual"] = dual.admission.stats.numpy().tolist()
@@ -134,7 +138,7 @@ def _bind_analytic(solver, model, joint_solver, scalar_final, record_stats, moti
         raise ValueError("Analytic Hybrid DAT requires one world per solver")
     # Full-shape support rows bound a common motion fraction per body.
     # Preserve this parameterization in the coupled final Joint DAT LP.
-    if (not j.mixed and not j.round_pairs and not scalar_final and len(model.planes) == 1 and np.array_equal(model.planes[0], [0, 0, 1, 0])
+    if (not j.candidate_rows and not j.round_pairs and not scalar_final and len(model.planes) == 1 and np.array_equal(model.planes[0], [0, 0, 1, 0])
             and all(b.mode == "dynamic" for b in model.bodies)
             and all(edge.parent >= 0 for edge in model.joints)):
         from .analytic import bind_spatial
@@ -145,7 +149,7 @@ def _bind_analytic(solver, model, joint_solver, scalar_final, record_stats, moti
         raise ValueError("Primitive motion bounds require floating bodies on a horizontal ground plane")
     append, = bind_local_jacobi(j, model, terminal=True)
     ns = j.soft_count
-    sparse = j.mixed and capacity >= 1 << 18
+    sparse = j.candidate_rows and capacity >= 1 << 18
     owners = gpu.empty(2 * capacity, dtype="int32", sparse=sparse)
     values = gpu.empty(14 * capacity, dtype="float64", sparse=sparse)
     rhs = gpu.empty(capacity, dtype="float64", sparse=sparse)
@@ -156,26 +160,47 @@ def _bind_analytic(solver, model, joint_solver, scalar_final, record_stats, moti
     source[:n + ns].fill_(1.)
     source[padded + 9:padded + 9 + n + ns].fill_(1.)
     unit = j.JointPrevious.view(-1) if n == padded else gpu.zeros(padded)
-    blocks = (capacity + 127) // 128
-    # Zero dense columns selects signed endpoints already in LP order.
-    pack = bind_program(pack_scalar_rows, j.Soft if j.mixed else j.Local,
-                        j.Bound if j.mixed else j.Budget, j.Rows, owners, values, rhs,
-                        cutlass.Int32(0 if j.mixed else n), j.SoftId, blocks=min(128, blocks))
+    blocks = j.launch_budget.workers(capacity)
+    # Joint-only rows carry a stable key to preserve pivot ties.
+    pack = bind_program(pack_scalar_rows, j.Soft if j.candidate_rows else j.Local,
+                        j.Bound if j.candidate_rows else j.Budget, j.Rows, owners, values, rhs,
+                        cutlass.Int32(0 if j.candidate_rows else n), j.SoftId, j.Soft.view("int32"), blocks=blocks)
     device, solve = bind_admission(owners, values, rhs, j.Rows, source, unit,
-                                   j.integration.status, 8e-7, bind_program, ordered_rigid=not j.mixed)
+                                   j.integration.status, 8e-7, bind_program, budget=j.launch_budget,
+                                   ordered_rigid=not j.candidate_rows)
     final = copy(solver)
+    if not model.analytic_collision and solver.dat.search_builder is not None:
+        from .spatial import terminal_search
+        final.dat = terminal_search(solver.dat)
     final.joint_acceptance = copy(j)
     final.joint_acceptance.terminal = True
 
+    section = None
+    if model.rod_sections is not None:
+        from ..rod import SectionMotion
+
+        section = SectionMotion(j.launch_budget, model.rod_sections, j.integration,
+                                j.iteration.Caps, j.Rows, j.SoftId, j.Soft, source, unit, prefix=n)
+        if final.dat is solver.dat:
+            final.dat = copy(solver.dat)
+        final.dat.initializers = (section.project, *final.dat.initializers)
+        final.point_calls = ()
+        solver.section_accept = final.accept
+
     def coupled():
         append()
+        if section is not None:
+            section.caps()
+            section.merge()
         pack()
         if ns:
             source[n:n + ns].copy_(j.iteration.Caps[0, :ns])
         solve()
+        if section is not None:
+            section.scatter()
         if ns:
             j.integration.factors[0, :ns].copy_(unit[n:n + ns])
-        if n < unit.numel():
+        if 0 < n < unit.numel():
             j.JointPrevious.view(-1).copy_(unit[:n])
 
     final.joint_acceptance.solve = coupled
@@ -186,7 +211,7 @@ def _bind_analytic(solver, model, joint_solver, scalar_final, record_stats, moti
         result = dict(hybrid_joint_solver=joint_solver, joint_columns=width,
                       intermediate_block_jacobi_sweeps=j.rounds, lp_coordinates="unit",
                       final_columns=n + ns)
-        if j.mixed:
+        if j.candidate_rows:
             result["final_motion"] = "body_and_point_fraction" if ns else "body_fraction"
         if j.round_pairs:
             result["primitive_pair_rows"] = True

@@ -24,6 +24,42 @@ def mixed_model(shape=None, *, shell=False):
     return model
 
 
+def test_tet_on_finite_box_with_prismatic_gripper():
+    """Issue #2. Both fingers enter the floor's swept candidates during impact."""
+    from enjade.model.body_model import BodyModel
+    from enjade.model.scene import Model
+
+    lift = (0., 0., .06)
+    bodies = [BodyModel((), (), .15, .0002 * np.eye(3), translation=lift)]
+    joints = [JointModel(-1, 0, "prismatic", parent_position=lift, kp=80., kd=4.)]
+    size = np.array([.015, .04, .04])
+    inertia = .08 / 3 * np.diag(size @ size - size**2)
+    for side in (-1, 1):
+        x = side * .075
+        frame = np.array([1., 0., -side, 0.]) / np.sqrt(2)
+        joints.append(JointModel(0, len(bodies), "prismatic", parent_position=(x, 0., 0.),
+                                 parent_quaternion=frame, child_quaternion=frame, kp=40., kd=2.))
+        bodies.append(BodyModel((), (), .08, inertia, translation=(x, 0., .06),
+                                primitives=(Primitive.box(size),)))
+    bodies.append(BodyModel((), (), 1., np.eye(3), mode="static", translation=(0., 0., -.025),
+                            primitives=(Primitive.box([1., 1., .025]),)))
+    q = [[-.03, -.03, .01], [.03, -.03, .01], [0., .03, .01], [0., 0., .07]]
+    model = Model.mesh(q, tets=[[0, 1, 2, 3]], mass=.0045, solid=(1e4, .3, 0.),
+                       bodies=bodies, joints=joints)
+    model.data.excluded_body_pairs = np.array([[0, 1], [0, 2], [1, 2]], np.int32)
+    sim = Simulation(model, num_envs=2, cfg=SimulationCfg(dt=.005))
+    run = sim.capture_run(joint_io="position", record=256)
+    for _ in range(64):
+        status = run.launch(4).result()
+        assert status["error"] == 0, status
+    assert status["completed"] == 256
+    for record in run.records:
+        xyz = record.positions.numpy()[:, :4]
+        assert np.isfinite(xyz).all() and np.isfinite(record.poses.numpy()).all()
+        assert xyz[:, :, 2].min() >= -8e-7
+        assert xyz[-1, :3, 2].max() < .001
+
+
 def test_affine_palm_history_uses_previous_material_point():
     """Slip must compare the same palm and mesh witnesses in both frames."""
     model = mixed_model()
@@ -308,13 +344,13 @@ def test_scalar_lp_common_spans():
     n, rows = 21, 131
     i = np.arange(rows, dtype=np.int32)
     ids = np.column_stack([i % 8, 8 + i % 13])
-    dense = np.zeros(((rows + 31) // 32, n, 32), np.float32)
-    dense[i // 32, ids[:, 0], i % 32] = -.5
-    dense[i // 32, ids[:, 1], i % 32] = 1.
+    tiled = np.zeros(((rows + 31) // 32, 2, 32), np.float32)
+    tiled[i // 32, 0, i % 32] = -.5
+    tiled[i // 32, 1, i % 32] = 1.
     keys = np.column_stack([np.zeros_like(i), i])
     endpoints = np.tile(np.array([-2., 4.], np.float32), (rows, 1))
     results = []
-    for columns, data, bound, indices in ((n, dense, .75, keys), (0, endpoints, 3., ids)):
+    for columns, data, bound in ((n, tiled, .75), (0, endpoints, 3.)):
         owners = gpu.empty(2 * rows, dtype="int32")
         values = gpu.empty(14 * rows, dtype="float64")
         rhs = gpu.empty(rows, dtype="float64")
@@ -322,7 +358,7 @@ def test_scalar_lp_common_spans():
         pack = bind_program(
             pack_scalar_rows, gpu.tensor(data), gpu.tensor(np.full(rows, bound, np.float32)),
             gpu.tensor(np.array([rows], np.int32)), owners, values, rhs, cutlass.Int32(columns),
-            gpu.tensor(indices), blocks=1,
+            gpu.tensor(ids), gpu.tensor(keys), blocks=1,
         )
         pack()
         results.append((owners.numpy(), values.numpy(), rhs.numpy()))
@@ -363,9 +399,111 @@ def test_mixed_terminal_row_order(count):
     gpu.BoundLaunch(
         programs().solver._hybrid_dat.local_jacobi.append_scalar,
         *(a.as_cute(1 if i in (3, 8) else 0) for i, a in enumerate(args)),
-        *map(cutlass.Int32, (4, 0, capacity, 2)),
+        *map(cutlass.Int32, (0, capacity, 1)),
     )()
     actual = np.column_stack((ids.numpy().reshape(-1, 2),
                               soft.numpy().view(np.int32).reshape(-1, 2),
                               rhs.numpy().view(np.int32)))
     np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("mode", ["static", "dynamic", "kinematic"])
+@pytest.mark.parametrize("analytic", [False, True])
+def test_single_obstacle_dat(mode, analytic):
+    """No articulation is needed to clip motion against an obstacle."""
+    obstacle = box(mode=mode, center=(.0, .0, .10))
+    if analytic:
+        obstacle.primitives = (Primitive.box([.02]*3),)
+    model = cloth(5, size=.06, height=.121, pinned=False).with_bodies([obstacle])
+    cfg = SimulationCfg(dt=.005, sweeps=5, solver=SolverSettings.mesh_hybrid())
+    sim = Simulation(model, cfg=cfg)
+    sim.world.velocity[:25, 2].fill_(-1.)
+    result = sim.capture_run().launch(2).result()
+    assert result["error"] == 0 and result["completed"] == 2
+    assert sim.world.contact_snapshot()["ids"].size
+
+
+@pytest.mark.parametrize("joint", ["fixed", "ball", "revolute", "prismatic"])
+@pytest.mark.parametrize("surface", ["mesh", "box"])
+def test_joint_pair_impact(joint, surface):
+    """Compare attachment positions during contact with a separate incoming body."""
+    from enjade.model.scene import Model
+
+    bodies = [box(center=(x, 0., .2)) for x in (-.06, 0., .042)]
+    if surface == "box":
+        for body in bodies:
+            body.primitives = (Primitive.box([.02]*3),)
+    bodies[2].velocity[0] = -.6
+    link = JointModel(0, 1, joint, parent_position=(.03, 0, 0), child_position=(-.03, 0, 0))
+    model = Model.mesh([], bodies=bodies, joints=[link], planes=[(0, 0, 1, 0)])
+    cfg = SimulationCfg(dt=.002, sweeps=6, gravity=(0., 0., 0.), solver=SolverSettings.mesh_hybrid())
+    sim = Simulation(model, cfg=cfg)
+    run = sim.capture_run()
+    hit = False
+    for _ in range(6):
+        assert run.launch(1).result()["error"] == 0
+        hit |= bool(np.any(sim.world.contact_snapshot()["lam"]))
+        a, b, c = sim.world.body_pose.numpy()
+        assert c[0] - b[0] >= .04 - 1e-5
+        error = (a[:3] + .03*a[3:6]) - (b[:3] - .03*b[3:6])
+        if joint == "prismatic":
+            # Slide along the parent frame's local z axis is unconstrained.
+            error = np.linalg.solve(a[3:].reshape(3, 3).T, error)[:2]
+        assert abs(error).max() <= 1e-4 / np.sqrt(len(error)) + 8e-7
+        if joint in ("fixed", "prismatic"):
+            assert abs(a[3:] - b[3:]).max() <= .01 / np.sqrt(3) + 8e-7
+    assert hit and b[0] < 0
+
+
+def pytest_generate_tests(metafunc):
+    if "connected_pair" not in metafunc.fixturenames:
+        return
+    if metafunc.config.getoption("--long"):
+        from contact_matrix import contacts
+
+        cases = [row[1:-1] for row in contacts() if row[0] == "joint" and row[-1] != "prescribed"]
+    else:
+        cases = [(shape, "static", shape, "dynamic", "fixed", collide)
+                 for shape in ("mesh", "capsule") for collide in (False, True)]
+        cases.append(("cylinder", "dynamic", "capsule", "dynamic", "ball", True))
+    metafunc.parametrize("connected_pair", cases, ids=lambda row: "-".join(map(str, row)))
+
+
+def test_only_connected_pair(connected_pair):
+    """An excluded pair has no BVH. A live pair must survive near-parallel support queries."""
+    from solver_helpers import dat_pair
+    from enjade.model.scene import Model
+
+    a, left, b, right, kind, collide = connected_pair
+    bodies = dat_pair(a, b, (left, right))
+    link = JointModel(0, 1, kind, parent_position=(.0201, 0, 0),
+                      child_position=(-.0201, 0, 0), collide_connected=collide)
+    model = Model.mesh([], bodies=bodies, joints=[link], planes=[(0, 0, 1, 0)])
+    model.contact.capacity = 512
+    cfg = SimulationCfg(dt=.002, sweeps=3, gravity=(0., 0., 0.), solver=SolverSettings.mesh_hybrid())
+    sim = Simulation(model, cfg=cfg)
+    status = sim.capture_run().launch(1).result()
+    assert status["completed"] == 1 and status["error"] == 0
+    assert np.isfinite(sim.world.body_pose.numpy()).all()
+    if "dynamic" in (left, right):
+        assert bool(sim.world.contact_snapshot()["ids"].size) == collide
+
+
+@pytest.mark.parametrize("joint", [False, True])
+def test_cloth_body_impact_reacts_on_both_sides(joint):
+    bodies = [box(center=(x, 0, .222)) for x in (0, .06)]
+    for body in bodies:
+        body.velocity[2] = -.45
+    model = cloth(9, ground=False, pinned=False).with_bodies(bodies)
+    if joint:
+        model = model.with_joints([JointModel(0, 1, "revolute", parent_position=(.03, 0, 0),
+                                              child_position=(-.03, 0, 0))])
+        solver = SolverSettings.mesh_hybrid(inner=6)
+    else:
+        solver = SolverSettings(linesearch=False, inner=6)
+    sim = Simulation(model, cfg=SimulationCfg(dt=.002, gravity=(0, 0, 0), sweeps=5, solver=solver))
+    sim.enable_graph()
+    sim.step()
+    sim.step()
+    assert sim.world.velocity.numpy()[:81, 2].min() < -.3
+    assert np.all(sim.world.body_velocity.numpy()[:, 2] > -.449)

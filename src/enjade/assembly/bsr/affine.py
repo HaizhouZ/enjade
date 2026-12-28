@@ -7,7 +7,7 @@ import cutlass
 from cutlass import cute
 from cutlass.utils import SmemAllocator
 
-from enjade.aot.declarations import kernel_exports, tensor_arguments, variants
+from enjade.aot.declarations import kernel_exports, kernel_launcher, tensor_arguments, variants
 from enjade.common.fields import Field
 from enjade.common.math import sym_index
 
@@ -100,7 +100,6 @@ def _invert_body(owner, world, warp, lane, factor, scratch, diagnostic: cute.Ten
             for k in cutlass.range_constexpr(12):
                 value += scratch[warp, k, row] * scratch[warp, k, column]
             inverse[owner, row, column, world] = value
-
 
 
 @cute.kernel
@@ -302,8 +301,6 @@ def _assemble_system(has_joints: cutlass.Constexpr, bulk_only: cutlass.Constexpr
                     )
 
 
-
-
 @cute.kernel
 def _complete(mode_tensor: cute.Tensor, basis_out: cute.Tensor, rhs: cute.Tensor, diagonal: cute.Tensor, inverse: cute.Tensor, ranges: cute.Tensor, partial: cute.Tensor, diagnostic: cute.Tensor):
     worlds = cute.size(basis_out, mode=[0])
@@ -366,30 +363,12 @@ def _complete(mode_tensor: cute.Tensor, basis_out: cute.Tensor, rhs: cute.Tensor
 
 
 @variants((False,), (True,))
+@kernel_launcher(_assemble_system, omit=('bulk_only', 'bulk_diagonal'))
 @cute.jit
-def assemble(
-    has_joints: cutlass.Constexpr,
-    trial: cute.Tensor,
-    parameters: cute.Tensor,
-    inertia: cute.Tensor,
-    mode_tensor: cute.Tensor,
-    basis_out: cute.Tensor,
-    rhs: cute.Tensor,
-    diagonal: cute.Tensor,
-    inverse: cute.Tensor,
-    ranges: cute.Tensor,
-    partial: cute.Tensor,
-    integers: cute.Tensor,
-    scalars: cute.Tensor,
-    diagnostic: cute.Tensor,
-    displacement: cute.Tensor,
-    joint_offsets: Optional[cute.Tensor],
-    joint_entries: Optional[cute.Tensor],
-    joint_partial: Optional[cute.Tensor],
-    stream: cuda.CUstream,
-):
-    if cute.size(trial, mode=[0]) > 0 and cute.size(trial, mode=[1]) > 0:
-        _assemble_system(has_joints, False, trial, parameters, inertia, mode_tensor, basis_out, rhs, diagonal, inverse, ranges, partial, integers, scalars, diagnostic, displacement, joint_offsets, joint_entries, joint_partial, None).launch(grid=[cute.ceil_div(cute.size(trial, mode=[0]) * cute.size(trial, mode=[1]), 4), 1, 1], block=[128, 1, 1], stream=stream)
+def assemble(*args):
+    a = assemble.arguments(*args)
+    if cute.size(a.trial, mode=[0]) > 0 and cute.size(a.trial, mode=[1]) > 0:
+        _assemble_system(args[0], False, *args[1:-1], None).launch(grid=[cute.ceil_div(cute.size(a.trial, mode=[0]) * cute.size(a.trial, mode=[1]), 4), 1, 1], block=[128, 1, 1], stream=a.stream)
 
 @variants((False,), (True,))
 @cute.jit
@@ -419,20 +398,12 @@ def bulk(
         _assemble_system(has_joints, True, trial, parameters, inertia, mode_tensor, basis_out, rhs, diagonal, inverse, ranges, partial, integers, scalars, diagnostic, displacement, joint_offsets, joint_entries, joint_partial, bulk_diagonal).launch(grid=[cute.ceil_div(cute.size(trial, mode=[0]) * cute.size(trial, mode=[1]), 4), 1, 1], block=[128, 1, 1], stream=stream)
 
 @variants(())
+@kernel_launcher(_complete)
 @cute.jit
-def complete(
-    mode_tensor: cute.Tensor,
-    basis_out: cute.Tensor,
-    rhs: cute.Tensor,
-    diagonal: cute.Tensor,
-    inverse: cute.Tensor,
-    ranges: cute.Tensor,
-    partial: cute.Tensor,
-    diagnostic: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(basis_out, mode=[0]) > 0 and cute.size(basis_out, mode=[1]) > 0:
-        _complete(mode_tensor, basis_out, rhs, diagonal, inverse, ranges, partial, diagnostic).launch(grid=[cute.size(basis_out, mode=[0]) * cute.size(basis_out, mode=[1]), 1, 1], block=[160, 1, 1], stream=stream)
+def complete(*args):
+    a = complete.arguments(*args)
+    if cute.size(a.basis_out, mode=[0]) > 0 and cute.size(a.basis_out, mode=[1]) > 0:
+        _complete(*args[:-1]).launch(grid=[cute.size(a.basis_out, mode=[0]) * cute.size(a.basis_out, mode=[1]), 1, 1], block=[160, 1, 1], stream=a.stream)
 
 def aot_exports():
     return kernel_exports("assembly_bsr_affine", assemble, bulk, complete)

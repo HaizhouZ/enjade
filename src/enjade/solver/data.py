@@ -23,7 +23,7 @@ class AssemblyData(
     StateRecord, Generic[StateTensor], lifetime=Lifetime.SOLVER,
     conditional=(
         "mpm_grid mpm_weights body_basis body_direction active bits degrees partition_prefix "
-        "row_arena soft_result"
+        "row_arena soft_result bounds unit_start unit_size cache_control"
     ),
 ):
     mpm_grid: MPMGridData[StateTensor] = field(init=False, repr=False)
@@ -71,8 +71,6 @@ class AssemblyData(
     geometry_n: int = 0
     cap: int = 0
     is_mpm: bool = False
-    blocks: int = 0
-    cache_blocks: int = 0
     soft_result: StateTensor = field(init=False)
 
 
@@ -83,6 +81,13 @@ class PcgWorkspaceData(StateRecord, Generic[StateTensor], lifetime=Lifetime.SOLV
     residual: StateTensor
 
 
+@dataclass
+class MatrixFreeWorkspace(StateRecord, Generic[StateTensor], lifetime=Lifetime.SOLVER):
+    residual: StateTensor
+    direction: StateTensor
+    product: StateTensor
+    preconditioned: StateTensor
+    sums: StateTensor
 
 
 @dataclass(eq=False)

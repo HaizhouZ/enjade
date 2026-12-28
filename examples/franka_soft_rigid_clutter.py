@@ -21,7 +21,7 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 import franka_cloth as fixture
-from franka_pour import fk, quat, smooth
+from franka_pour import fk, smooth
 from roller_wringer import make_tet_sponge
 from enjade import (
     ContactSettings,

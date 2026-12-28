@@ -1,16 +1,20 @@
+from functools import partial
 from types import SimpleNamespace
 
 import cuda.bindings.driver as cuda
 import numpy as np
+import pytest
 from solver_helpers import box
 
+from enjade import FibericFEM
 from enjade.aot.dispatch import programs
 from enjade.assembly.plan import MaterialPlanAlgo, MaterialTopologyData
 from enjade.common import runtime as gpu
 from enjade.common.fields import Field
 from enjade.model.materials import ShellMaterial
-from enjade.model.particles import MPMAlgo, MPMLiquid, MPMSettings
+from enjade.model.particles import MPMAlgo, MPMClay, MPMSettings
 from enjade.model.scene import Model, cloth
+from enjade.solver._schedule.outer import _control
 from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
 
 
@@ -32,7 +36,7 @@ def check_topology():
                     )
         topology = MaterialTopologyData(gpu.tensor(elements), triangles)
         plan = MaterialPlanAlgo(
-            SimpleNamespace(plan=topology), SimpleNamespace(model=SimpleNamespace(soft_vertex_count=vertices))
+            SimpleNamespace(plan=topology), SimpleNamespace(model=SimpleNamespace(soft_vertex_count=vertices, mpm=None))
         ).data
         pairs, offsets, sources = plan.pairs.numpy(), plan.contributions.numpy(), plan.sources.numpy()
         actual = {
@@ -278,7 +282,7 @@ def test_material_pair_addresses():
 def _check_bulk_diagonal(with_fem):
     cfg = MPMSettings(nodes=8, spacing=0.1, gravity=(0, 0, 0), sweeps=2, boundary=1)
     mpm = MPMAlgo(
-        [[0.35, 0.35, 0.35], [0.38, 0.35, 0.35]], [0.001, 0.001], material=MPMLiquid(), settings=cfg
+        [[0.35, 0.35, 0.35], [0.38, 0.35, 0.35]], [0.001, 0.001], material=MPMClay(density=1000), settings=cfg
     )
     if with_fem:
         shell = ShellMaterial(young=1000, poisson=0.3, thickness=0.001, density=1000)
@@ -290,13 +294,21 @@ def _check_bulk_diagonal(with_fem):
         model = Model.mesh([], mpm=mpm)
     sim = Simulation(model, cfg=SimulationCfg(dt=cfg.dt, gravity=cfg.gravity, sweeps=cfg.sweeps))
     sim.step()
-    assembly = sim.solvers[0].assembly
+    assembly = sim._solvers[0].assembly
     data = assembly.data
     active = int(assembly.grid.layout.numpy()[1])
     rows, metadata = data.rows.numpy(), data.metadata.numpy()
     coeff, diag = data.coefficients.numpy(), data.bulk_diagonal.numpy()[0]
-    expected = []
-    for row in range(active):
+    # At rest each incident cell contributes V*(3*mu + K)/(16*h^2)
+    # per axis and deposits rho*V/8 of mass. Grid tangents are matrix-free.
+    grid = int(assembly.grid.layout.numpy()[0])
+    ids = assembly.grid.grid_ids.numpy()[:grid]
+    mass = mpm.grid_mass.numpy()[ids].astype(float)
+    mu, lam = mpm.parameters.numpy()[:2]
+    expected = np.repeat(mass * (cfg.dt**-2 + (4 * mu + lam) /
+                         (2 * cfg.spacing**2 * mpm.material.density)), 3).tolist()
+    np.testing.assert_allclose(diag[:3 * grid], expected, rtol=2e-5, atol=1e-5)
+    for row in range(grid, active):
         matches = [i for i in range(rows[4 * row], rows[4 * row + 1]) if metadata[i, 0] == row]
         assert len(matches) == 1
         ref = int(metadata[matches[0], 1])
@@ -307,7 +319,6 @@ def _check_bulk_diagonal(with_fem):
     np.testing.assert_allclose(actual[movable], np.asarray(expected)[movable], rtol=2e-5, atol=1e-5)
     assert active > 0 and np.all(np.isfinite(actual))
     if with_fem:
-        grid = int(assembly.grid.layout.numpy()[0])
         assert active == grid + 3 and np.all(actual[3 * grid : 3 * grid + 3] == 0)
         assert np.all(actual[3 * (grid + 1) : 3 * active] > 0)
 
@@ -502,6 +513,75 @@ def test_full_capacity_sparse_arena_keeps_live_rows_together():
         assert not data.diagnostic.numpy().any()
 
 
+@pytest.mark.parametrize("mode", ["eager", "flat", "while"])
+def test_sparse_prefix_replay(mode, pytestconfig):
+    # Recreate the capture to exercise allocator reuse in the extended suite.
+    for _ in range(128 if pytestconfig.getoption("--long") else 1):
+        check_prefix_replay(mode)
+
+
+def check_prefix_replay(mode):
+    sweeps = 9
+    rows = np.zeros(17, np.int32)
+    rows[:16:4] = np.arange(4) * 4
+    rows[2:16:4] = 4
+    rows[-1] = 16
+    settings = np.zeros((1, 64), np.int32)
+    settings[0, Field.soft_vertex_count] = 4
+    data = [
+        rows,
+        np.full(4, 4, np.int32),
+        np.zeros(2, np.int8),
+        np.full(5, -1, np.int32),
+        np.array([0, 4], np.int32),
+        np.zeros(5, np.int32),
+        np.zeros((1, 3), np.int32),
+        np.zeros((1, 3), np.int32),
+        settings,
+        np.array([[1, 0, 0, 0]], np.int32),
+    ]
+    tensors = [gpu.tensor(a) for a in data]
+    launch = gpu.BoundLaunch(
+        programs().assembly.bsr.runtime.prefix(2),
+        *(v.as_cute() for v in tensors),
+        16,
+    )
+    if mode == "while":
+        counter = gpu.empty(1, dtype=gpu.int32)
+        branch = gpu.conditional_stream()
+    graph = gpu.Graph() if mode != "eager" else None
+
+    def run():
+        for _ in range(sweeps):
+            launch()
+
+    if graph is not None:
+        with graph.capture():
+            if mode == "while":
+                start = partial(_control, counter, sweeps)
+                with gpu.conditional(
+                    gpu.ConditionalMode.WHILE, branch, start
+                ) as repeat:
+                    launch()
+                    _control(counter, 0, repeat)
+            else:
+                run()
+    for _ in range(8):
+        tensors[3].fill_(-1)
+        if graph is None:
+            run()
+        else:
+            graph.replay()
+        np.testing.assert_array_equal(tensors[3].numpy(), [0, -1, -1, -1, -1])
+    data[0][1:16:4] = np.arange(1, 5) * 4
+    data[0][3:16:4] = 1
+    data[3][0] = 0
+    for expected, device in zip(data, tensors, strict=True):
+        np.testing.assert_array_equal(device.numpy(), expected)
+    if mode == "while":
+        assert counter.numpy().item() == 0
+
+
 def test_sparse_row_growth_and_partition():
     # Skew the first 300 rows across multiple scan strips.
     n, blocks = 18000, 288
@@ -569,7 +649,9 @@ def test_material_tiles_irregular_rows():
     for sizes in ([], [1], [8, 9, 33, 17, 1], [2, 64, 3, 128, 1, 35, 7]):
         pairs = np.array([(i, i + j) for i, n in enumerate(sizes) for j in range(n)],
                          dtype=np.int32).reshape(-1, 2)
-        tasks, vertices = material_row_tiles(gpu.tensor(pairs), len(sizes)).numpy()
+        rows, tiles = material_row_tiles(gpu.tensor(pairs), len(sizes), tiled=True)
+        np.testing.assert_array_equal(rows.numpy(), np.cumsum([0, *sizes]))
+        tasks, vertices = tiles.numpy()
         assert len(tasks) % 32 == 0
         np.testing.assert_array_equal(np.sort(tasks[tasks >= 0]), np.arange(len(pairs)))
         np.testing.assert_array_equal(np.sort(vertices[vertices >= 0]), np.arange(len(sizes)))
@@ -666,7 +748,8 @@ def test_refinement_matches_surface_and_volume_element_forces():
     # of the assembled factor storage and global element number.
     points = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1]], np.float32)
     volume = Model.mesh(points, tets=[[0, 1, 2, 3], [1, 2, 3, 4]], pinned=[0], mass=1.0)
-    for model in (cloth(9, pinned=True, ground=False), volume):
+    sheet = FibericFEM().create_model(points[:3], [[0, 1, 2]], direction=[1, 0, 0], pinned_vertices=[0])
+    for model in (cloth(9, pinned=True, ground=False), sheet, volume):
         cfg = SimulationCfg(sweeps=3, solver=SolverSettings(refinement=True))
         sim = Simulation(model, cfg=cfg)
         sim.step()

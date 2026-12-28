@@ -47,6 +47,14 @@ Grid routes require both query sets to fit the world capacity and have at least 
 
 The grid_queries report gives bin count, cell width and warps per query for vertex–triangle and edge–edge tests. Zero bins selects grouped traversal and ignores cell width. MeshBudget computes the per-world launch budget from device thread limits and concurrency. The query grid selects one, two, four or eight warps per query by rounding the available warps per query down to a power of two within those limits. Compact sparse frontiers use one warp and sparse hash searches use at most two. Sparse here means at most one page of shared pairs per query on average.
 
+For mesh queries, a single world launches one block per four query warps so the GPU can balance uneven bucket loads. Concurrent worlds cap the launch at each world's share and cover the remaining queries by grid stride. Each warp packs its bins into a single sequence using prefix sums and visits up to 32 entries at a time. Spill groups are still traversed separately.
+
+MPM Lite uses the same `MeshBudget` at world binding. The contact work estimate excludes the masked MPM grid prefix, so reserving more solver rows does not increase the estimated collision frontier. Mesh response, history, recovery and the local DAT row pass use the response budget. The local row estimate counts four endpoints per sample plus the independent columns. One-block Jacobi also requires space for both column vectors in device shared memory. The support and mixed PCG product kernels use the per-world warp budget. The particle transfer policy uses the occupied stencil count at initialization and the cost of scanning all reserved fields. The active node reservation does not affect that choice. No decision depends on a scene name or a material label.
+
+These widths limit the workers in grid-stride kernels. They do not limit queue lengths, reduce contact coverage or change the PCG iteration count. Direct one-thread-per-item launches must still cover the entire array. Sharing a budget does not enable the incremental mesh cache or early exit for MPM. Its embedded trajectories still require swept queries.
+
+Inspect `sim.execution_report()[i]["mpm"]` for the bound share, concurrency, response width and, where applicable, support and product widths, sorted transfer, local row width and shared relaxation. The top-level `grid` is the contact width. After a topology replacement the new binding reports its own widths. Unchanged worlds retain their bindings.
+
 Cell sizing evaluates the median, 75th percentile, 95th percentile and maximum Cartesian span plus four times the cache slack. At capture, the host hashes actual centers from one pose in Morton order with the device hash and slot cap. The estimate counts spill groups plus the minimum eight neighboring cells times the size-biased mean occupied bucket length. It ignores future deformation, swept motion and query correlations. Both sizing and warp choices are performance heuristics. The actual live search rebuilds spill groups on each pass. The template owns the immutable order. Serial passes share scratch within each world. A hash bin has 64 slots. Its zero-based leaf indices use 16 bits through 65,536 leaves and 32 bits above that. Counts and BVH node IDs stay full width. Each query distributes cells round-robin across its warps. Each lane probes a different cell, up to 32 cells per warp per round. A ballot identifies occupied bins and the whole warp reads each selected bin in consecutive groups of up to 32 slots. Excess entries remain in the overflow groups.
 
 Each query distributes whole Morton groups across its warps before loading their bounds. For forced EE searches, an eligible target must have a greater BVH node ID than the query. The packed edge item uses the unused third vertex field for the first group whose prefix maximum can exceed that ID. This skip applies only to the complete ordered list. Overflow groups have no guaranteed order. The final candidate test uses the original leaf bounds and paired lower and upper DOP values. The edge search reuses both loaded leaf boxes in the directional tests, swapping their roles along with the pair when only the higher node moved. The edge filter accepts either orientation. It skips the reverse test only when the first orientation already passed.
@@ -243,10 +251,9 @@ Point projection follows the last refinement gather or joint commit. Its inciden
 ### Joint graphs and empty contact rows
 
 Joint DAT keeps the logical shape `(worlds, columns, rows)` in `row_shape`.
-The FP32 `Local` and `Raw` arrays store 32 consecutive rows for each column
-before moving to the next tile. This keeps the active prefix of all columns
-close together in managed memory, even when the collision capacity is large.
-The physical index is `[world, row // 32, column * 32 + row % 32]`.
+The FP32 `Local` and `Raw` arrays store two 32-row spans per tile regardless of body count.
+The physical index is `[world, row // 32, endpoint * 32 + row % 32]`.
+The owner ID at that endpoint identifies the motion column.
 Only the final tile can contain padding. The exact length of `Bound` limits
 row publication and the scalar joint append uses the same logical capacity.
 The final LP still uses the flat arena after local propagation completes.

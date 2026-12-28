@@ -177,7 +177,7 @@ def test_collision_options():
     body = BodyModel([], [], 1, np.eye(3), translation=[0, 0, 1])
     model = Model.mesh([], bodies=[body])
     simulation = Simulation(model, num_envs=2, cfg=SimulationCfg(dt=dt, sweeps=5))
-    run = simulation.capture_run()
+    run = simulation.capture_run(record=frames)
     run.launch(frames)
     assert run.result()["error"] == 0
     expected_z = 1 - 9.81 * dt**2 * frames * (frames + 1) / 2
@@ -185,6 +185,10 @@ def test_collision_options():
         np.testing.assert_allclose(world.body_pose.numpy()[0, 2], expected_z, atol=3e-6)
         np.testing.assert_allclose(world.body_velocity.numpy()[0, 2], -9.81 * dt * frames, atol=5e-5)
         assert world.n == 0
+    assert all(record.positions.shape == (frames + 1, 0, 3) for record in run.records)
+    assert run.reset([0]).result()["error"] == 0
+    np.testing.assert_allclose(simulation.worlds[0].body_pose.numpy()[0, 2], 1)
+    np.testing.assert_allclose(simulation.worlds[1].body_pose.numpy()[0, 2], expected_z, atol=3e-6)
     vertices = np.array([[0, 0, 0], [0.01, 0, 0], [0, 0.01, 0], [0, 0, 0.01]])
     surface = BodyModel(
         vertices,

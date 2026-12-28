@@ -8,6 +8,7 @@ import pytest
 
 from enjade.common import runtime as gpu
 from enjade.contact.dat_joint import bind_program
+from enjade.model.body_model import BodyModel
 from enjade.model.primitive import Primitive
 from enjade.solver._hybrid_dat.analytic import (
     ROWS_PER_SHAPE,
@@ -23,17 +24,16 @@ def test_primitive_motion_scope():
             hybrid_dat_coordinates="unit",
             comparison=SolverComparison(analytic_motion_bounds=True, analytic_scalar_final=True),
         )
-    body = SimpleNamespace(
+    body = BodyModel(
         primitives=[Primitive.capsule(0.1, 0.5), Primitive.sphere(0.1)],
-        collision_surface=[],
-        convex_parts=[],
+        triangles=[], mass=1., inertia=np.eye(3),
         points=[[0, 0, 0.6]],
     )
     model = SimpleNamespace(bodies=[body])
     shapes, owners = _motion_shapes(model)
     assert owners == [0, 0]
     np.testing.assert_allclose(np.array(shapes)[:, 4:], [[0, 0, 0.5], [0, 0, 0]])
-    body.points = [[0.2, 0, 0]]
+    body.points[0] = [0.2, 0, 0]
     with pytest.raises(ValueError, match="outside"):
         _motion_shapes(model)
 
