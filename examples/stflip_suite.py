@@ -153,9 +153,9 @@ def setup(case, hz, dx, refine, legacy):
         size = np.array([0.096, 0.072, 0.072])
         xyz = np.array([0.024, 0.024, 0.054])
         if case == "paper":
-            from enjade import FiberMaterial
+            from enjade import FibericFEM
 
-            model = FiberMaterial(
+            model = FibericFEM(
                 thickness=0.002,
                 young=3e5,
                 longitudinal=1.0e6,

@@ -16,11 +16,6 @@ guides for EnJade. Sphinx user documentation lives in [sphinx/index.rst](sphinx/
 
 ## Operational Guides (`records/`)
 
-- [Solid simulation acceptance status](records/solid-status.md)
-- [Solid contact, fracture and scale measurements](records/solid-1224.md)
-- [GPU rods, paper, FEM, MPM and ST-FLIP verification](records/materials-1224.md)
-- [ST-FLIP hydrostatics, coupling, resolution and film comparisons](records/stflip-balance.md)
-
 - [Contact Vibration Handoff & Production Defaults](records/contact-vibration-handoff.md)
 - [Mesh Scheduler, Hybrid DAT & Global CCD Throughput](records/throughput.md)
 - [CUDA Graph Capture & Device Windows (`capture_run`)](records/refill.md)

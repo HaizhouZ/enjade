@@ -1,4 +1,4 @@
-"""Fiber reinforced membranes, folded panels and a triangular section rod."""
+"""FibericFEM shells, folded panels and a triangular section rod."""
 
 from dataclasses import dataclass
 
@@ -17,8 +17,8 @@ def _unit(x):
 
 
 @dataclass(frozen=True, kw_only=True)
-class FiberMaterial(ShellMaterial):
-    """Shell matrix plus orthogonal fibers. Extra moduli are in Pa."""
+class FibericFEM(ShellMaterial):
+    """FEM shell with two orthogonal reinforcement directions and moduli in Pa."""
 
     longitudinal: float = 5e6
     transverse: float = 1e6
@@ -185,7 +185,7 @@ class RodMaterial:
         pins = (3 * indices.astype(np.int32)[:, None] + np.arange(3)).ravel()
         area = np.pi * self.radius**2
         thickness = area / (3 * np.sqrt(3) * self.radius)
-        material = FiberMaterial(
+        material = FibericFEM(
             young=2 * self.shear,
             poisson=0.0,
             density=self.density,

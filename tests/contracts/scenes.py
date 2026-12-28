@@ -9,7 +9,7 @@ from enjade import (
     BondedSheets,
     CohesiveLaw,
     CosseratMaterial,
-    FiberMaterial,
+    FibericFEM,
     MPMCfg,
     MPMClay,
     MPMSettings,
@@ -33,7 +33,7 @@ def sheets(material=None):
         [[0, 1, 2], [1, 3, 2]],
         gap=0.003,
         law=INTERFACE_LAW,
-        **({"direction": [1, 0, 0]} if isinstance(material, FiberMaterial) else {}),
+        **({"direction": [1, 0, 0]} if isinstance(material, FibericFEM) else {}),
     )
 
 

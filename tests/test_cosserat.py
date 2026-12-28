@@ -2,10 +2,20 @@
 
 import numpy as np
 import pytest
+from contracts.scenes import slider, strand
 from scipy.spatial.transform import Rotation
-from solver_helpers import seed_section
+from solver_helpers import dat_pair, rod_integrals, seed_section
 
-from enjade import CosseratMaterial, CosseratRod, CudaRod
+from enjade import (
+    CosseratMaterial,
+    CosseratRod,
+    CudaRod,
+    SceneCfg,
+    ShellMaterial,
+    Simulation,
+    SimulationCfg,
+    SolverSettings,
+)
 
 
 def line():
@@ -38,9 +48,7 @@ def test_analytic_torsion_and_clamp():
     np.testing.assert_allclose(rod.x, line(), atol=2e-12)
     np.testing.assert_allclose(rod.strain()[:, 5], 2.5, atol=1e-6)
     np.testing.assert_allclose(rod.R[0], np.eye(3), atol=1e-12)
-    np.testing.assert_allclose(
-        rod.R[-1], Rotation.from_rotvec([0, 0, 0.5]).as_matrix(), atol=1e-6
-    )
+    np.testing.assert_allclose(rod.R[-1], Rotation.from_rotvec([0, 0, 0.5]).as_matrix(), atol=1e-6)
     assert rod.energy() == pytest.approx(0.5 * torques[-1, 2] * 0.5, rel=1e-6)
 
 
@@ -56,9 +64,7 @@ def test_uniform_mode_energy(mode):
         rod.R = Rotation.from_rotvec(phi).as_matrix()
         mid = Rotation.from_rotvec((phi[:-1] + phi[1:]) / 2).as_matrix()
         rod.x[1:] = np.cumsum(mid[:, :, 2] * rod.length[:, None], axis=0)
-    assert rod.energy() == pytest.approx(
-        0.5 * 0.2 * rod.stiffness[mode] * s**2, rel=1e-9
-    )
+    assert rod.energy() == pytest.approx(0.5 * 0.2 * rod.stiffness[mode] * s**2, rel=1e-9)
 
 
 def test_helical_load_and_reset():
@@ -172,7 +178,6 @@ def test_gpu_section_ground():
 
 
 def test_rod_mesh_contact():
-    from enjade import ShellMaterial
     q = [[0.04, 0.04, 0.12], [0.24, 0.04, 0.12], [0.04, 0.24, 0.12], [0.24, 0.24, 0.12]]
     plate = ShellMaterial().create_model(q, [[0, 1, 2], [2, 1, 3]])
     r = CosseratRod(np.linspace([0.08, 0.14, 0.15], [0.2, 0.14, 0.15], 9))
@@ -188,8 +193,6 @@ def test_rod_mesh_contact():
 
 @pytest.mark.parametrize("kind", ["mesh", "floating", "box", "free"])
 def test_rod_articulated_contact(kind):
-    from contracts.scenes import slider
-
     b, j = slider()
     r = CosseratRod(np.linspace([0.14, 0.09, 0.16], [0.14, 0.19, 0.16], 9))
     if kind in ("box", "free"):
@@ -246,9 +249,7 @@ def test_long_and_disconnected_cuda_strands():
 
 def test_crossed_strands():
     a = CosseratRod(np.linspace([0, 0, 0.07], [0.16, 0, 0.07], 9))
-    b = CosseratRod(
-        np.linspace([0.08, -0.08, 0.04], [0.08, 0.08, 0.04], 9), pinned=range(9)
-    )
+    b = CosseratRod(np.linspace([0.08, -0.08, 0.04], [0.08, 0.08, 0.04], 9), pinned=range(9))
     c = CudaRod((a, b), 0.004, contact=True)
     for _ in range(25):
         c.step()
@@ -257,15 +258,6 @@ def test_crossed_strands():
         assert c.fit_error < 5.0e-6
     assert a.x[0, 2] < 0.04
     np.testing.assert_array_equal(b.x, b._initial[0])
-
-
-def rod_integrals(r):
-    momentum = r.mass[:, None] * r.v
-    # Independent evaluation in the material principal axes.
-    spin = np.einsum("nji,nj->ni", r.R, r.omega)
-    internal = np.einsum("nij,nj->ni", r.R, r.inertia * spin)
-    angular = np.cross(r.x, momentum) + internal
-    return np.r_[r.mass.sum(), r.mass @ r.x, momentum.sum(0), angular.sum(0)]
 
 
 @pytest.mark.parametrize("pins", [[], [0, 10]])
@@ -280,15 +272,13 @@ def test_off_center_rod_cut_conserves_orbital_and_section_momentum(pins, fractio
     r.rest[2, 5] += 0.4
     before = rod_integrals(r)
     a, b = r._split(2, fraction, gap=gap)
-    np.testing.assert_allclose(rod_integrals(a) + rod_integrals(b), before,
-                               rtol=1e-12, atol=1e-18)
+    np.testing.assert_allclose(rod_integrals(a) + rod_integrals(b), before, rtol=1e-12, atol=1e-18)
     np.testing.assert_allclose(b.x[0] - a.x[-1], gap * a.R[-1, :, 2], atol=1e-16)
     assert a.energy() + b.energy() == pytest.approx(r.energy(), abs=1e-16)
     if pins:
         for field in ("x", "v", "omega"):
             np.testing.assert_array_equal(
-                [getattr(a, field)[0], getattr(b, field)[-1]],
-                getattr(r, field)[pins],
+                [getattr(a, field)[0], getattr(b, field)[-1]], getattr(r, field)[pins]
             )
 
 
@@ -298,7 +288,6 @@ def test_rod_opening_at_clamp_is_rejected():
         r._split(3, 1, gap=0.001)
     a, b = r._split(3, 1)
     assert a.pinned[-1] and b.pinned[0]
-
 
 
 def test_repeated_cuts_on_deformed_clamped_strand():
@@ -320,8 +309,7 @@ def test_repeated_cuts_on_deformed_clamped_strand():
         np.testing.assert_allclose(rod_integrals(a) + rod_integrals(b), prior,
                                    rtol=1e-12, atol=1e-18)
         pieces.extend((a, b))
-    np.testing.assert_allclose(sum(map(rod_integrals, pieces)), conserved,
-                               rtol=1e-12, atol=1e-18)
+    np.testing.assert_allclose(sum(map(rod_integrals, pieces)), conserved, rtol=1e-12, atol=1e-18)
     assert sum(p.energy() for p in pieces) == pytest.approx(energy, rel=1e-12)
 
 
@@ -359,10 +347,10 @@ def test_heterogeneous_sections_match_independent_elements():
         return rods
 
     bundle = solve(laws)
-    for law, strand in zip(laws, bundle, strict=True):
+    for law, bundled in zip(laws, bundle, strict=True):
         single, = solve([law])
-        np.testing.assert_allclose(strand.R, single.R, atol=1e-10)
-        np.testing.assert_allclose(strand.rest, single.rest, atol=1e-10)
+        np.testing.assert_allclose(bundled.R, single.R, atol=1e-10)
+        np.testing.assert_allclose(bundled.rest, single.rest, atol=1e-10)
     assert np.max(np.abs(bundle[1].rest[:, 5])) > 0
 
 
@@ -411,11 +399,6 @@ def test_section_solver_budgets():
 @pytest.mark.parametrize("geometry", ["mesh", "sphere"])
 @pytest.mark.parametrize("coordinates", ["auto", "unit"])
 def test_rod_body_model(geometry, coordinates):
-    from contracts.scenes import strand
-    from solver_helpers import dat_pair
-
-    from enjade import SceneCfg, Simulation, SimulationCfg, SolverSettings
-
     scene = SceneCfg(rods={"rope": strand()}, obstacles=(dat_pair(geometry, "mesh")[0],))
     options = SolverSettings(affine_bodies=False, hybrid_dat_coordinates=coordinates)
     with pytest.raises(ValueError, match="mesh_hybrid"):

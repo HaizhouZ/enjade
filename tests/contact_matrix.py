@@ -460,12 +460,12 @@ def materials():
     rejects(branch(score, "plastic_limit is not None"), "alpha is None")
     for domain in ("mpm", "fem"):
         assert "fracture_score" in calls(source(f"model/{domain}_cut", "plan_fracture"))
-    assert "ShellMaterial" in map(ast.unparse, source("model/fiber", "FiberMaterial").bases)
-    for geometry, law, bend, rod_flags in product(("shell", "fiber", "bonded", "tet", "shell+tet"),
-                                                ("elastic", "strain", "fiber", "J2"), BITS,
+    assert "ShellMaterial" in map(ast.unparse, source("model/fiberic_fem", "FibericFEM").bases)
+    for geometry, law, bend, rod_flags in product(("shell", "fiberic_fem", "bonded", "tet", "shell+tet"),
+                                                ("elastic", "strain", "fiber_yield", "J2"), BITS,
                                                 product(BITS, repeat=len(yields))):
         tet = "tet" in geometry
-        blocked = (law == "J2" and (not tet or bend)) or (law == "fiber" and tet)
+        blocked = (law == "J2" and (not tet or bend)) or (law == "fiber_yield" and tet)
         active = tuple(name for name, on in zip(sorted(yields), rod_flags, strict=True) if on)
         yield "constitutive", geometry, law, bend, active, "rejected" if blocked else "assembled"
 

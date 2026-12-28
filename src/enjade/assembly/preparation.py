@@ -102,8 +102,10 @@ def write_element(integers: cute.Tensor, scalars: cute.Tensor, scales_data: cute
     )
     flags = cutlass.Uint32(cutlass.Uint32(cutlass.Int32(m0 > 0)))
     if kind == 0:
+        reinforced = scalars[0, base + 3] > 0 or scalars[0, base + 4] > 0
         flags = cutlass.Uint32(
-            cutlass.Int32(m0 > 0 or m1 > 0)
+            cutlass.Int32(m0 > 0 or m1 > 0 or reinforced)
+            | (cutlass.Int32(reinforced) << 3)
             | (cutlass.Int32(cutlass.Float32(scalars[0, base + 2]) > 0) << 1)
         )
     else:
@@ -321,13 +323,16 @@ def _tetrahedron_elements(integers: cute.Tensor, elements: cute.Tensor, tri_coun
 
 
 @cute.kernel
-def _topology_keys(keys: cute.Tensor, rows: cute.Tensor, elements: cute.Tensor, tri_count: cutlass.Int32):
+def _topology_keys(keys: cute.Tensor, rows: cute.Tensor, elements: cute.Tensor, metadata: cute.Tensor, tri_count: cutlass.Int32):
     material_pairs = cute.size(keys, mode=[0]) - (cute.size(rows, mode=[0]) - 2)
     block = cute.arch.block_idx()[0]
     for lane in range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
         job = block * 128 + lane
         if job < cute.size(rows, mode=[0]):
             rows[job] = 0
+        if job < tri_count:
+            if (elements[job, 6] & cutlass.Uint32(8)) != 0:
+                cute.arch.atomic_or(metadata.iterator + 3, cutlass.Int32(1))
         if job < material_pairs:
             code = material_pair(tri_count, job)
             e, a, b = code // 16, (code // 4) % 4, code % 4
@@ -471,10 +476,11 @@ def topology_keys(
     keys: cute.Tensor,
     rows: cute.Tensor,
     elements: cute.Tensor,
+    metadata: cute.Tensor,
     tri_count: cutlass.Int32,
     stream: cuda.CUstream):
     if max(cute.size(keys, mode=[0]), cute.size(rows, mode=[0])) > 0:
-        _topology_keys(keys, rows, elements, tri_count).launch(grid=(cute.ceil_div(max(cute.size(keys, mode=[0]), cute.size(rows, mode=[0])), 128), 1, 1), block=(128, 1, 1), stream=stream)
+        _topology_keys(keys, rows, elements, metadata, tri_count).launch(grid=(cute.ceil_div(max(cute.size(keys, mode=[0]), cute.size(rows, mode=[0])), 128), 1, 1), block=(128, 1, 1), stream=stream)
 
 
 pair_source_flags = linear_kernel(_pair_source_flags, "keys")
@@ -555,7 +561,7 @@ _LAYOUTS = {
     edge_inputs: ((cutlass.Int32, 2), (cutlass.Float32, 2), (cutlass.Float32, 1), (cutlass.Float32, 2), (cutlass.Int32, 1), (cutlass.Int32, 1),),
     edge_elements: ((cutlass.Int32, 2), (cutlass.Float32, 2), (cutlass.Float32, 1), (cutlass.Uint32, 2), (cutlass.Int32, 1), cutlass.Int32,),
     tetrahedron_elements: ((cutlass.Int32, 2), (cutlass.Uint32, 2), cutlass.Int32, cutlass.Int32, cutlass.Int32,),
-    topology_keys: ((cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Uint32, 2), cutlass.Int32,),
+    topology_keys: ((cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Uint32, 2), (cutlass.Int32, 1), cutlass.Int32,),
     pair_source_flags: ((cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1),),
     pair_source_publish: ((cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1), (cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Int32, 1), (cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1), cutlass.Int32,),
     capacity: ((cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1),),

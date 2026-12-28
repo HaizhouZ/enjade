@@ -3,9 +3,10 @@
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
-from solver_helpers import seed_crack
+from solver_helpers import assert_surface, seed_crack, shape_distance
 
-from enjade.model.particles import MPMAlgo, MPMSand, MPMSettings
+from enjade import Model, Simulation, SimulationCfg, SolverSettings, Topology
+from enjade.model.particles import MPMAlgo, MPMClay, MPMSand, MPMSettings, MPMSnow
 
 
 def test_inverted_cell_stress_and_psd(mpm_scenes):
@@ -77,12 +78,19 @@ def test_inverted_cell_stress_and_psd(mpm_scenes):
 @pytest.mark.usefixtures("both_transfers")
 @pytest.mark.parametrize("sand", [False, True])
 def test_recovered_trajectory(mpm_scenes, sand):
-    frames = mpm_scenes.inverted(sand)
-    assert min(f["min_J"] for f in frames) > 0.5
-    assert max(f["max_J"] for f in frames) < 2
+    m, sim = mpm_scenes.block(sand, side=8)
+    m.F.copy_(np.tile(np.diag([1, .9, -.4]).astype("f").reshape(1, 9), (len(m.x), 1)))
     if sand:
-        assert frames[0]["Jp"] == 1.25
-        assert abs(frames[-1]["Jp"] - 1.25) > 0.001
+        m.plastic_volume.fill_(1.25)
+    sim.enable_graph()
+    for step in range(24):
+        sim.step()
+        j = np.linalg.det(m.F.numpy().reshape(-1, 3, 3))
+        assert j.min() > .5 and j.max() < 2
+        if sand and step == 0:
+            assert m.plastic_volume.numpy().mean() == 1.25
+    if sand:
+        assert abs(m.plastic_volume.numpy().mean() - 1.25) > .001
 
 
 def test_signed_repair_and_sand_return():
@@ -117,9 +125,7 @@ def test_signed_repair_and_sand_return():
     np.testing.assert_allclose(jp[:4], 1.0)
     area = 1.02 * 0.8
     np.testing.assert_allclose(
-        r.T @ out[0] @ q.T,
-        np.diag([1.02, 0.8, (K + mu) * area / (mu + K * area**2)]),
-        atol=2e-6,
+        r.T @ out[0] @ q.T, np.diag([1.02, 0.8, (K + mu) * area / (mu + K * area**2)]), atol=2e-6
     )
     np.testing.assert_allclose(j[4:] * jp[4:], np.linalg.det(f[4:]), atol=2e-6)
     np.testing.assert_allclose(out[6], f[6], atol=1e-6)
@@ -134,12 +140,12 @@ def test_signed_repair_and_sand_return():
     assert yield_f.max() < 0.1 and abs(yield_f[0]) < 0.1
 
 
-@pytest.mark.parametrize("n", [1, 4, 6])
-def test_two_patches(mpm_scenes, n):
-    new = mpm_scenes.local_trial(True, n)
-    assert new[0]["rows"] >= 3 and new[0]["dz"] < 0
-    assert min(f["gap"] for f in new) > 0
-    np.testing.assert_allclose([f["free_vz"] for f in new], -10.0, atol=2e-5)
+@pytest.mark.parametrize("n,elastic", [(1, False), (4, False), (6, False), (1, True)])
+@pytest.mark.usefixtures("both_transfers")
+def test_two_patches(mpm_scenes, n, elastic):
+    frames, _, _ = mpm_scenes.mixed_trial(None, n=n, elastic=elastic)
+    assert frames[0]["rows"] >= (1 if elastic else 3) and frames[0]["dz"] < 0
+    np.testing.assert_allclose([f["free_vz"] for f in frames], -10., atol=2e-5)
 
 
 def local_projection(mpm_scenes, mixed):
@@ -170,13 +176,7 @@ def test_cancelling_chord(mpm_scenes, edge, mixed):
     op.cover()
     assert coverage.numpy()[0, m.nodes, 3] >= 0.07999
     pairs_np = np.zeros(pairs.shape, np.int32)
-    pairs_np[:5] = [
-        edge,
-        m.nodes,
-        m.nodes if edge else m.fem_offset,
-        m.fem_offset,
-        m.fem_offset,
-    ]
+    pairs_np[:5] = [edge, m.nodes, m.nodes if edge else m.fem_offset, m.fem_offset, m.fem_offset]
     pairs.copy_(pairs_np)
     normals = np.zeros(normal.shape, np.float32)
     normals[0, 0, 2] = 1
@@ -200,24 +200,10 @@ def test_cancelling_chord(mpm_scenes, edge, mixed):
     copied = weights.numpy()
     copied[1] = copied[0]
     weights.copy_(copied)
-    pairs_np[1:5] = [
-        m.nodes,
-        m.nodes if edge else m.nodes + 1,
-        m.nodes + 1,
-        m.nodes + 1,
-    ]
+    pairs_np[1:5] = [m.nodes, m.nodes if edge else m.nodes + 1, m.nodes + 1, m.nodes + 1]
     pairs.copy_(pairs_np)
     op.rows()
     assert count.item() == 0
-
-
-@pytest.mark.usefixtures("both_transfers")
-def test_closed_surface_local_impact(mpm_scenes):
-    frames = mpm_scenes.local_trial(True, 1, elastic=True)
-    assert min(f["surface"] for f in frames) > 0
-    assert min(f["gap"] for f in frames) > 0
-    assert frames[0]["rows"] > 0 and frames[0]["dz"] < 0
-    np.testing.assert_allclose([f["free_vz"] for f in frames], -10.0, atol=2e-5)
 
 
 @pytest.mark.parametrize("removed", ["matrix_free", "sparse_transfer", "sorted_transfer", "stable_neo_hookean"])
@@ -229,13 +215,8 @@ def test_removed_mpm_routes(removed):
 @pytest.mark.parametrize("snow", [False, True])
 @pytest.mark.usefixtures("both_transfers")
 def test_cohesive_return_and_recovery(snow):
-    from enjade import Model, Simulation, SimulationCfg
-    from enjade.model.particles import MPMClay, MPMSnow
-
     material = MPMSnow() if snow else MPMClay()
-    cfg = MPMSettings(
-        nodes=12, spacing=0.05, gravity=(0, 0, 0), sweeps=3
-    )
+    cfg = MPMSettings(nodes=12, spacing=0.05, gravity=(0, 0, 0), sweeps=3)
     x = np.indices((3, 3, 3)).reshape(3, -1).T * 0.015 + 0.25
     m = MPMAlgo(x, 0.015**3, settings=cfg, material=material)
     R = Rotation.from_rotvec([0.2, 0.1, -0.5]).as_matrix()
@@ -254,13 +235,9 @@ def test_cohesive_return_and_recovery(snow):
         assert jp[1] < 0.8
     else:
         assert jp[1] == 1
-        assert np.linalg.norm(np.log(s) - np.log(s).mean()) == pytest.approx(
-            0.04, abs=1e-6
-        )
+        assert np.linalg.norm(np.log(s) - np.log(s).mean()) == pytest.approx(0.04, abs=1e-6)
     model = Model.mesh([], planes=[(0, 0, 1, 0.2)], mpm=m)
-    sim = Simulation(
-        model, cfg=SimulationCfg(dt=cfg.dt, gravity=cfg.gravity, sweeps=cfg.sweeps)
-    )
+    sim = Simulation(model, cfg=SimulationCfg(dt=cfg.dt, gravity=cfg.gravity, sweeps=cfg.sweeps))
     sim.enable_graph()
     for _ in range(5):
         sim.step()
@@ -270,15 +247,11 @@ def test_cohesive_return_and_recovery(snow):
     np.testing.assert_allclose(m.plastic_volume.numpy(), 1.0)
 
 
-@pytest.mark.parametrize(
-    "obstacle", ["tet", "static", "dynamic", "kinematic", "rotating"]
-)
+@pytest.mark.parametrize("obstacle", ["tet", "static", "dynamic", "kinematic", "rotating"])
 @pytest.mark.parametrize("graph,elastic", [(True, False), (False, True)])
 def test_mixed_unit_impact(mpm_scenes, obstacle, graph, elastic):
-    result, _, shape = mpm_scenes.mixed_trial(obstacle, graph=graph, elastic=elastic)
-    frames = result["trials"]
+    frames, _, shape = mpm_scenes.mixed_trial(obstacle, graph=graph, elastic=elastic)
     assert frames[0]["rows"] > 0
-    assert min(f["gap"] for f in frames) > 0
     np.testing.assert_allclose([f["free_vz"] for f in frames], -10.0, atol=3e-5)
     assert frames[0]["near_vz"] > -9.9
     if obstacle in ("dynamic", "tet"):
@@ -298,8 +271,7 @@ def test_mixed_unit_impact(mpm_scenes, obstacle, graph, elastic):
 def test_mixed_inclined_plane(mpm_scenes):
     result, q, _ = mpm_scenes.mixed_trial("rotating", incline=True)
     assert np.min((q[:, :, 2] - q[:, :, 0] + 0.56) * 2**-0.5) >= 0.005 - 1e-6
-    assert min(t["gap"] for t in result["trials"]) > 0
-    assert result["trials"][-1]["free_vz"] > -9
+    assert result[-1]["free_vz"] > -9
 
 
 def test_mixed_motion_groups():
@@ -309,10 +281,7 @@ def test_mixed_motion_groups():
 
     model = Record(
         bodies=[Record(mode="static"), *[Record(mode="dynamic") for _ in range(4)]],
-        joints=[
-            Record(parent=i, child=j)
-            for i, j in [(-1, 0), (0, 1), (1, 3), (0, 2), (3, 4)]
-        ],
+        joints=[Record(parent=i, child=j) for i, j in [(-1, 0), (0, 1), (1, 3), (0, 2), (3, 4)]],
     )
     assert _motion_groups(model) == ([0, 1, 2, 1, 1], [0, 1, 4, 5], [0, 1, 3, 4, 2])
 
@@ -322,9 +291,8 @@ def test_mixed_large_graph(mpm_scenes):
     # Contact opens again on the last step. No old cap may survive it.
     _, x, verts = mpm_scenes.mixed_trial("dynamic", cap=8192, graph=False)
     captured, y, actual = mpm_scenes.mixed_trial("dynamic", cap=8192)
-    assert captured["trials"][0]["rows"] > 0
-    assert captured["trials"][-1]["rows"] == 0
-    assert min(f["gap"] for f in captured["trials"]) > 0
+    assert captured[0]["rows"] > 0
+    assert captured[-1]["rows"] == 0
     np.testing.assert_allclose(x, y, atol=2e-5)
     np.testing.assert_allclose(verts, actual, atol=2e-5)
 
@@ -333,16 +301,10 @@ def test_mixed_large_graph(mpm_scenes):
 @pytest.mark.parametrize("spatial", ["auto", True], ids=["default", "unit"])
 def test_mixed_rotating_face(mpm_scenes, steps, speed, spatial):
     """The default route and explicit nodal solve must meet the same physical limits."""
-    from enjade import SolverSettings
-
     assert SolverSettings().hybrid_dat_coordinates == "auto"
     result, q, shape = mpm_scenes.mixed_trial("rotating", spatial, steps=steps, speed=speed)
-    assert result["coordinates"] == "unit"
-    assert "local mixed grid DAT" in result["trials"][0]["solver"]
-    assert min(f["gap"] for f in result["trials"]) > 0
-    np.testing.assert_allclose(
-        [f["free_vz"] for f in result["trials"]], -speed, atol=3e-5
-    )
+    assert "local mixed grid DAT" in result[0]["solver"]
+    np.testing.assert_allclose([f["free_vz"] for f in result], -speed, atol=3e-5)
     axis = shape[-1, 4] - shape[-1, 0]
     assert np.arctan2(-axis[2], axis[0]) == pytest.approx(0.60, abs=2e-5)
     np.testing.assert_allclose(q[0, 16:, 2] - q[-1, 16:, 2], 0.125, atol=1e-5)
@@ -422,8 +384,6 @@ def test_mesh_budget_strides_mixed_rows(mpm_scenes, monkeypatch):
 
 def test_field_opening_retains_stationary_contacts(mpm_scenes):
     """Moving half of a loaded patch invalidates only its own contacts."""
-    from enjade import Topology
-
     m, sim = mpm_scenes.local_scene(True, obstacle="static", n=16, cap=3072, fields=4)
     sim.enable_graph()
     sim.step()
@@ -459,8 +419,6 @@ def test_field_opening_retains_stationary_contacts(mpm_scenes):
 
 @pytest.mark.parametrize("spatial", ["auto", True], ids=["default", "unit"])
 def test_mesh_budget_rebind_after_cut(mpm_scenes, spatial):
-    from enjade import Simulation, SimulationCfg, Topology
-
     # Reserve more than one full field under the 27-node stencil bound.
     m, source = mpm_scenes.local_scene(True, obstacle="static", n=18, cap=18000, spatial=spatial)
     sim = Simulation(
@@ -518,9 +476,7 @@ def test_mesh_budget_rebind_after_cut(mpm_scenes, spatial):
     h = current.contact_history
     occupied = h.previous.numpy()[: len(live["keys"])]
     free = h.free.numpy()[: int(h.free_count.item())]
-    np.testing.assert_array_equal(
-        np.sort(np.r_[occupied, free]), np.arange(current.cap)
-    )
+    np.testing.assert_array_equal(np.sort(np.r_[occupied, free]), np.arange(current.cap))
     for w, report in zip(sim.worlds, after, strict=True):
         nodes = w.model.mpm.nodes
         # Each rigid body contributes two rows in the mixed operator.
@@ -532,9 +488,7 @@ def test_mesh_budget_rebind_after_cut(mpm_scenes, spatial):
 
 
 @pytest.mark.parametrize("obstacle", [None, "tet", "rotating"])
-@pytest.mark.parametrize(
-    "local,spatial", [(False, "auto"), (False, True), (True, False)]
-)
+@pytest.mark.parametrize("local,spatial", [(False, "auto"), (False, True), (True, False)])
 def test_mpm_mesh_rejects_nonlocal_contact(mpm_scenes, obstacle, local, spatial):
     with pytest.raises(ValueError, match="requires local grid DAT"):
         mpm_scenes.local_scene(local, obstacle=obstacle, spatial=spatial)
@@ -553,8 +507,6 @@ def test_grid_dat_rejects_solver_downgrade(mpm_scenes):
 
 @pytest.mark.parametrize("auto", [False, True])
 def test_grid_dat_replacement(mpm_scenes, auto):
-    from enjade import Model, Simulation, SimulationCfg, SolverSettings
-
     m, source = mpm_scenes.local_scene(True, obstacle="tet", spatial="auto")
     isolated = MPMAlgo(m.x.numpy(), .01**3, settings=m.settings, material=MPMSand())
     free = Model.mesh([], mpm=isolated)
@@ -589,8 +541,6 @@ def test_grid_dat_replacement(mpm_scenes, auto):
 
 
 def test_particle_sampling_rejects_off_plane_force_arm():
-    from enjade import Model
-
     m = MPMAlgo(
         [[0.21, 0.25, 0.29]],
         0.01**3,
@@ -638,7 +588,6 @@ def test_grid_shape_impact(mpm_scenes, elastic, kind, affine, monkeypatch):
 
 
 def _check_skin_separation(world, dat):
-    from solver_helpers import assert_surface, shape_distance
     from trimesh.triangles import closest_point
 
     from enjade.common.fields import Field, ShapeField

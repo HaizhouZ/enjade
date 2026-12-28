@@ -61,6 +61,7 @@ class MaterialConnectivityData(StateRecord, Generic[TensorT], lifetime=Lifetime.
     rows: TensorT = field(init=False)
     columns: TensorT = field(init=False)
     static_capacity: int = 0
+    reinforced: bool = False
 
 
 @dataclass(eq=False)
@@ -135,7 +136,12 @@ class MaterialPlanAlgo:
         rows = row_storage[: soft + 2]
         data.rows = rows[: soft + 1]
         elements = local.plan.elements.as_cute(1)
-        kernels.topology_keys(keys.as_cute(1), rows.as_cute(0), elements, membranes, stream)
+        # Reuse source storage until publication. Read the reinforcement flag
+        # alongside the existing capacity counts, before binding the graph.
+        metadata = sources[:4]
+        if total:
+            metadata[3:4].zero_()
+        kernels.topology_keys(keys.as_cute(1), rows.as_cute(0), elements, metadata.as_cute(0), membranes, stream)
         if total:
             data.offsets = row_storage[soft + 2 :]
             order = device.order(keys)
@@ -143,11 +149,10 @@ class MaterialPlanAlgo:
             topology = (keys.as_cute(1), order.as_cute(0), flags.as_cute(1), rows.as_cute(0))
             kernels.pair_source_flags(*topology, stream)
             device.scan(flags, inplace=True)
-            # The incidence list is populated only after reading these three sizes.
-            metadata = data.incidence[:3]
             kernels.capacity(rows.as_cute(0), flags.as_cute(1), metadata.as_cute(0), stream)
             device.scan(rows, inplace=True)
-            pair_count, cols_count, data.static_capacity = metadata.numpy().tolist()
+            pair_count, cols_count, data.static_capacity, reinforced = metadata.numpy().tolist()
+            data.reinforced = bool(reinforced)
             data.pairs = gpu.empty((pair_count, 2), dtype=gpu.int32)
             data.contributions = gpu.empty(pair_count + 1, dtype=gpu.int32)
             data.columns = gpu.empty(cols_count, dtype=gpu.int32)

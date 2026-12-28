@@ -109,4 +109,4 @@ density $\rho_A$ and check time refinement with the actual shell, loading
 and contact settings. Captured scene steps include traction and damage updates.
 The layer owns its history. A mesh export alone cannot resume it.
 Near-degenerate traces and vanishing midpoint normals on active faces
-remain limitations. See [validation](../records/solid-status.md#分层壳与混合切割).
+remain limitations.

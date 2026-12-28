@@ -8,7 +8,7 @@ from time import perf_counter
 import numpy as np
 
 from enjade import (
-    FiberMaterial,
+    FibericFEM,
     Model,
     Plasticity,
     RodMaterial,
@@ -45,7 +45,7 @@ def bar():
 
 
 def paper():
-    sheet = FiberMaterial(
+    sheet = FibericFEM(
         young=1e6,
         bending_modulus=0.002,
         membrane_damping_time=0.002,

@@ -65,7 +65,6 @@ from their original inputs to regenerate the packed contact and FEM ranges.
 Save or reuse the compiled model before enabling MPM fracture. The live
 world owns the collision masks for reserved particle samples. Its model
 cannot be saved or passed to another simulation after registration.
-See [timings and limitations](records/solid-1224.md).
 
 For supported MPM mesh contacts, leave `MPMSettings(local_dat=True)` and
 `SolverSettings(hybrid_dat_coordinates="auto")` at their defaults. The solver
@@ -102,9 +101,9 @@ shape proxies and rod sections are outside this route. Use
 `sim.dat_report()` to verify the selected solver and
 `record_dat_stats=True` to inspect the last acceptance. Inspect
 `sim.execution_report()[i]["mpm"]` for resolved `dat_coordinates` and
-`continuous_embedding`. See the [paired controls](records/solid-status.md).
+`continuous_embedding`.
 Check both the embedded surface and
-the material points for penetration. See [stable solid measurements](records/mpm-stable.md) and [earlier grid measurements](records/mpm-stable.md#早期网格对照).
+the material points for penetration.
 
 MPM contact uses the shared physical-force complementarity law: `fb` by default, or `ContactSettings(normal_form="minmap")`.
 
@@ -124,7 +123,7 @@ combined sample array uses continuous interpolation. The solid solver
 filters mesh pairs in the same velocity field. Distinct fields can still
 collide. Both 6D and 12D bodies use the compact resident solve.
 Attach a component using `model.add_mpm(solid)`. Match SI units, step,
-gravity and sweep settings. Use [ST-FLIP](records/stflip.md) for water.
+gravity and sweep settings. Use [ST-FLIP](material-usage.md#fluid-contact) for water.
 
 Use `sim.topology.enable_fracture("mpm", fracture_energy=1.0)` for
 [contact damage](material-usage.md) on exposed particles, closed skins
@@ -268,5 +267,4 @@ with `python scripts/render_franka_sand_bag.py RUN_DIR`. Use the same
 using SciPy, scikit-image and trimesh. The second requires Blender's
 `bpy` and an OptiX device.
 
-See the [MPM Lite Contract](contracts/mpm-lite.md), [MPM Lite Math](math/mpm-lite.md)
-and [GPU experiments](records/materials-1224.md).
+See the [MPM Lite contract](contracts/mpm-lite.md) and [transfer equations](math/mpm-lite.md).

@@ -12,7 +12,7 @@ import numpy as np
 from enjade import (
     CosseratMaterial,
     CudaRod,
-    FiberMaterial,
+    FibericFEM,
     Model,
     Plasticity,
     Simulation,
@@ -78,7 +78,7 @@ def rope(path):
 def carton(path, rip):
     dt = 0.002
     n = 12
-    paper = FiberMaterial(
+    paper = FibericFEM(
         young=8e5,
         longitudinal=4e6,
         transverse=1.2e6,

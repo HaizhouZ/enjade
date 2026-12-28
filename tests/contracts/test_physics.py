@@ -1,11 +1,12 @@
 """Independent constitutive references and closed-system impulse balances."""
+import json
 from dataclasses import replace
 
 import numpy as np
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from solver_helpers import seed_crack
+from solver_helpers import apic_spin, rejected_edit, seed_crack
 
 import enjade
 from enjade import (
@@ -132,6 +133,14 @@ def test_grid_contact_snapshot_ownership(tmp_path):
         np.savez(path, **{**arrays, "mpm_point_ids": invalid})
         with pytest.raises(ValueError, match="MPM"):
             enjade.Model.load(path)
+    meta = json.loads(str(arrays["metadata"]))
+    spec = meta["materials"]["mpm"]
+    capacity = spec.pop("grid_nodes")
+    for layout in ({}, {"grid_nodes": capacity + 1}):
+        spec.update(layout)
+        np.savez(path, **{**arrays, "metadata": json.dumps(meta)})
+        with pytest.raises(ValueError, match="MPM grid layout"):
+            enjade.Model.load(path)
 
 
 @pytest.mark.parametrize("captured", [False, True])
@@ -165,39 +174,65 @@ def test_oblique_impulse_and_torque(captured, dx, vx):
         assert f.last_iterations == 0 and f.last_relative_residual is None
 
 
-@given(st.integers(1, 6), st.booleans())
-@settings(max_examples=12, deadline=None)
-def test_skin_couple(count, volume):
-    from solver_helpers import apic_spin
-
-    scene = fluid_scene("mixed")
-    skin = scene.mpm["clay"]
-    center = np.array([0.20, 0.18, 0.14])
-    x = center + np.arange(count)[:, None] * [0.0, 0.0, 0.002]
-    if volume:
-        x[:, :2] += 0.002 * np.column_stack(
-            (np.arange(count) % 2, np.arange(count) % 3)
-        )
-    sim = Simulation(
-        SceneCfg(fluids=scene.fluids, mpm={"skin": replace(skin, positions=x)})
-    )
+def check_skin_wrench(sim, impulses, center=None):
     w = sim.world
-    m, flow = w.model.mpm, w.flow
-    force = np.zeros(flow.now.shape, np.float32)
+    m, flow = w.mpm, w.flow
     i = w.model.material_slice("skin").start
-    force[i, 0], force[i + 1, 0] = 1.0e-5, -1.0e-5
+    force = np.zeros(flow.impulse.shape, np.float32)
+    force[i:i+len(impulses)] = impulses
     flow.impulse.copy_(force)
     flow._feedback(flow.impulse)
-    mass = m.mass.numpy()
+    flow.check()
+    mass = m.mass.numpy().astype(float)
     momentum = m.v.numpy() * mass[:, None]
     x = m.x.numpy().astype(float)
     spin = apic_spin(x, m.G.numpy().reshape(-1, 3, 3), mass, m.settings.spacing)
-    np.testing.assert_allclose(momentum.sum(0), 0, atol=2e-11)
+    origin = flow.now.numpy()[i] if center is None else center
+    np.testing.assert_allclose(momentum.sum(0), force.sum(0), atol=2e-11)
     np.testing.assert_allclose(
-        (np.cross(x - center, momentum) + spin).sum(0),
-        np.cross(flow.now.numpy() - center, force).sum(0),
-        atol=2.0e-11,
+        (np.cross(x - origin, momentum) + spin).sum(0),
+        np.cross(flow.now.numpy() - origin, force).sum(0),
+        atol=2e-12 if center is None else 2e-11,
     )
+    return i, momentum, spin
+
+
+@given(st.integers(1, 6), st.booleans())
+@settings(max_examples=12, deadline=None)
+def test_skin_couple(count, volume):
+    scene = fluid_scene("mixed")
+    center = np.array([.20, .18, .14])
+    x = center + np.arange(count)[:, None] * [0., 0., .002]
+    if volume:
+        x[:, :2] += .002 * np.column_stack((np.arange(count) % 2, np.arange(count) % 3))
+    skin = replace(scene.mpm["clay"], positions=x)
+    sim = Simulation(SceneCfg(fluids=scene.fluids, mpm={"skin": skin}))
+    check_skin_wrench(sim, [[1e-5, 0, 0], [-1e-5, 0, 0]], center)
+
+
+@pytest.mark.parametrize("continuous", [False, True])
+def test_skin_local_support(continuous):
+    from stflip_suite import shell
+
+    scene = fluid_scene("none")
+    cfg = enjade.MPMSettings(nodes=24, spacing=.012, dt=.002, sweeps=5, continuous_embedding=continuous)
+    for name, cx in zip(("a", "b"), (.065, .205), strict=True):
+        c = np.array([cx, .18, .14])
+        x = (np.indices((2, 2, 2)).reshape(3, -1).T - .5) * .006 + c
+        vertices, faces = shell(np.full(3, .012), c - .006, 1, True)
+        scene.mpm[name] = MPMCfg(positions=x, rest_volumes=.006**3, settings=cfg,
+                                  surface=enjade.TriangleMeshCfg(vertices=vertices, faces=faces))
+    sim = Simulation(scene)
+    start, impulse, spin = check_skin_wrench(sim, [[1e-5, -2e-5, 3e-5]])
+    np.testing.assert_array_equal(impulse[8:], 0)
+    np.testing.assert_array_equal(spin[8:], 0)
+    # A stale stencil would kick the original block after the sample left both supports.
+    sim.world.position_data[start:start + 1].copy_(np.array([[.135, .18, .14]], np.float32))
+    before = sim.mpm.v.numpy()
+    sim.flow._feedback(sim.flow.impulse)
+    with pytest.raises(RuntimeError, match="code 8 "):
+        sim.flow.check()
+    np.testing.assert_array_equal(sim.mpm.v.numpy(), before)
 
 
 @pytest.mark.parametrize("separate", [False, True])
@@ -212,10 +247,8 @@ def test_skin_support_transaction(separate):
         mpm={"skin": s},
     )
     sim = Simulation(scene)
-    before = sim.world.positions().copy()
-    with pytest.raises(OpeningConflict):
+    with rejected_edit(sim, None, OpeningConflict):
         seed_crack(enjade.Topology(sim), [0, 0, 0.14], [0, 0, 1], gap=0.008, material="mpm")
-    np.testing.assert_array_equal(before, sim.world.positions())
 
 
 @pytest.mark.parametrize("gap", [None, 0.0, 0.002])

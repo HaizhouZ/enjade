@@ -10,7 +10,7 @@ from time import perf_counter
 import numpy as np
 
 from enjade import (
-    FiberMaterial,
+    FibericFEM,
     Plasticity,
     RodMaterial,
     Simulation,
@@ -33,7 +33,7 @@ def run(output, plastic):
         plasticity=law,
         planes=[[0, 0, 1, 0]],
     )
-    carton = FiberMaterial().box(
+    carton = FibericFEM().box(
         [0.15, 0.15, 0.12],
         origin=[0, 0, 0.03],
         planes=[[0, 0, 1, 0]],

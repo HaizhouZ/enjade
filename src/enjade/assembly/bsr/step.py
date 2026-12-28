@@ -329,7 +329,7 @@ class AssemblyAlgo:
         )
         if self.data.nt:
             self.call_factors = gpu.BoundLaunch(
-                native.factors,
+                native.factors(self.material.reinforced),
                 self.data.factors.as_cute(1),
                 self.data.forces.as_cute(1),
                 self.local.plan.elements.as_cute(1),
@@ -400,7 +400,7 @@ class AssemblyAlgo:
         )
         if self.data.tasks:
             self.call_material = gpu.BoundLaunch(
-                native.material(self.tetrahedral),
+                native.material(self.tetrahedral, self.material.reinforced),
                 self.data.diagnostic.as_cute(1),
                 self.material.tiles.as_cute(1),
                 self.data.factors.as_cute(1),
@@ -440,7 +440,7 @@ class AssemblyAlgo:
         if self.data.soft:
             self._contact_kernel = native.contact(self.data.body_dofs)
             self.call_bulk = gpu.BoundLaunch(
-                native.soft_bulk(self.tetrahedral),
+                native.soft_bulk(self.tetrahedral, self.material.reinforced),
                 self.integration.integers.as_cute(1),
                 self.integration.scalars.as_cute(1),
                 self.material.offsets.as_cute(0),

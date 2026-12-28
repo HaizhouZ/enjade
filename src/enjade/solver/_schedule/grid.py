@@ -110,11 +110,15 @@ def _build(group_only: c.Constexpr, track: c.Constexpr, bounds: cute.Tensor, con
 
 @cute.jit
 def _read(work, at):
+    # The padded header and each eight-word record preserve 16-byte alignment.
+    record, = local_arrays(1, (8,), c.Int32)
+    src = cute.make_tensor((work.iterator + at).align(16), cute.make_layout(8))
+    cute.autovec_copy(src, record)
     b, = local_arrays(1, (6,))
     for k in c.range_constexpr(3):
-        b[k] = work[at + k].bitcast(c.Float32)
-        b[k + 3] = work[at + 4 + k].bitcast(c.Float32)
-    return b
+        b[k] = record[k].bitcast(c.Float32)
+        b[k + 3] = record[k + 4].bitcast(c.Float32)
+    return b, record[3], record[7]
 
 
 @cute.jit
@@ -198,10 +202,8 @@ cells = worker_kernel(_cells, 128)
 def _visit(s, work, at, mesh, win, ee: c.Constexpr, box: c.Constexpr):
     if c.const_expr(mesh is not None):
         items, integers, left, own, item, b, dirty, nodes = mesh
-    leaf = _read(work, at)
+    leaf, prim, node = _read(work, at)
     if _overlap(win, leaf):
-        prim = work[at + 3]
-        node = work[at + 7]
         if c.const_expr(mesh is None):
             if prim >= 0:
                 _emit_cells(s, win, leaf, prim)
@@ -245,19 +247,32 @@ def _probe(s, work, bins, cell, leaves, nl, mesh, win,
                 z = c.Int32((c.Float32(yz) + 0.25) * ry)
                 h = _key(lo[0] + i - yz * dim[0], lo[1] + yz - z * dim[1], lo[2] + z, bins - 1)
                 count = min(64, work[h])
-            occupied = c.Uint32(cute.arch.vote_ballot_sync(count != 0))
-            while occupied != 0:
-                owner = first_lane(occupied)
-                occupied = occupied & (occupied - c.Uint32(1))
-                start = cute.arch.shuffle_sync(h, owner) * 64
-                size = cute.arch.shuffle_sync(count, owner)
-                for k in range(lane, size, 32):
+            # Pack short buckets into full warps. Each lane owns [end - count, end)
+            # in the concatenation, including empty ranges for missing buckets.
+            end = count
+            for level in c.range_constexpr(5):
+                prior = cute.arch.shuffle_sync_up(end, 1 << level, mask_and_clamp=0)
+                if lane >= 1 << level:
+                    end += prior
+            total = cute.arch.shuffle_sync(end, 31)
+            origin = 64 * h + count - end
+            for batch in range(0, total, 32):
+                k = batch + lane
+                # Find the first inclusive prefix strictly greater than k.
+                owner = c.Int32(0)
+                for level in c.range_constexpr(5):
+                    step = 16 >> level
+                    if k >= cute.arch.shuffle_sync(end, owner + step - 1):
+                        owner += step
+                slot = cute.arch.shuffle_sync(origin, owner) + k
+                if k < total:
                     idx = c.Int32(0)
                     if nl <= 65536:
                         slots = view(work, (bins * 64,), offset=bins + 4, dtype=c.Uint16)
-                        idx = c.Int32(slots[start + k])
+                        # CuTe can sign-extend a uint16 load when casting directly to Int32.
+                        idx = c.Int32(slots[slot]) & 0xffff
                     else:
-                        idx = work[bins + 4 + start + k]
+                        idx = work[bins + 4 + slot]
                     _visit(s, work, leaves + 8 * idx, mesh, win, ee, box)
     return wide
 
@@ -293,9 +308,9 @@ def _traverse(s, work, bins, cell, nl, mesh, win, part, lane, ee: c.Constexpr,
         if i < n:
             index = work[changed + 2 * i] if sparse else i
             at = groups + 8 * index
-            base = work[at + 7]
-            live = c.Uint32(work[changed + 2 * i + 1] if sparse else work[at + 3])
-            hit = _overlap(win, _read(work, at))
+            bounds, mask, base = _read(work, at)
+            live = c.Uint32(work[changed + 2 * i + 1] if sparse else mask)
+            hit = _overlap(win, bounds)
         bits = c.Uint32(cute.arch.vote_ballot_sync(hit))
         while bits != 0:
             owner = first_lane(bits)

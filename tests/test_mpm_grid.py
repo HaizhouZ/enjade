@@ -2,47 +2,84 @@
 
 import numpy as np
 import pytest
+from solver_helpers import box, grid_sim, matrix
 
+from enjade import Model, MPMClay, Simulation, SimulationCfg, SolverSettings
 from enjade.common import runtime as gpu
-from enjade.model.particles import MPMAlgo, MPMMaterial, MPMSettings
+from enjade.model.particles import MPMAlgo, MPMMaterial, MPMSand, MPMSettings
 
 
 def test_solid_only():
     with pytest.raises(ValueError, match="solid"):
-        MPMAlgo(
-            [[0.2, 0.2, 0.2]],
-            0.001,
-            settings=MPMSettings(),
-            material=object(),
-        )
+        MPMAlgo([[0.2, 0.2, 0.2]], 0.001, settings=MPMSettings(), material=object())
 
 
 @pytest.mark.parametrize("case", ["sand", "elastic", "slab", "tet"])
 def test_matched_impact(mpm_scenes, case, force_transfer):
-    force_transfer(False)
-    native, ref = mpm_scenes.trial(case, 16, 48)
-    force_transfer(True)
-    result, snap = mpm_scenes.trial(case, 16, 48)
-    assert result["initial"] == native["initial"]
-    assert result["status"] == 0
-    assert result["min_J"] > 0.5
-    assert result["min_gap_m"][1] > 0
-    np.testing.assert_allclose(result["min_gap_m"], native["min_gap_m"], atol=5e-5)
+    def trial(binned):
+        force_transfer(binned)
+        if case == "tet":
+            m, sim = mpm_scenes.tet()
+        elif case == "slab":
+            m, sim, *_ = mpm_scenes.make_scene(dynamic=True)
+        else:
+            m, sim = mpm_scenes.block(case == "sand")
+        w = sim.world
+        initial = [m.x, m.v, m.F, m.G, m.volume, w.position_data, w.model.surface_triangles]
+        if case == "tet":
+            initial.append(w.model.data.tet_indices)
+        if case == "slab":
+            initial.append(w.body_velocity)
+        if m.is_plastic:
+            initial.append(m.plastic_volume)
+        initial = [t.numpy() for t in initial]
+        sim.enable_graph()
+        gaps, heights, jacobians, rows = [], [], [], []
+        for _ in range(16 if case == "tet" else 48):
+            sim.step()
+            snap = m.snapshot()
+            if case == "tet":
+                interior, surface, snap["fem"] = mpm_scenes.tet_gap(m, sim)
+                gaps.append((interior, surface))
+                rows.append(sim.dat_report()["final_rows"])
+            else:
+                z = w.positions()[w.model.soft_vertex_count:, 2].max() if case == "slab" else .2
+                gaps.append((snap["x"][:, 2].min() - z, m.embedding_state.positions.numpy()[:, 2].min() - z))
+            heights.append(np.ptp(snap["x"][:, 2]))
+            jacobians.append(np.linalg.det(snap["F"]).min())
+        if case == "slab":
+            snap["body_velocity"] = w.body_velocity.numpy()
+            # Keep tracking the angular row after compaction, through step 64.
+            assert min(g[0] for g in gaps) > 0
+            for _ in range(16):
+                sim.step()
+                assert m.x.numpy()[:, 2].min() > w.positions()[w.model.soft_vertex_count:, 2].max()
+            assert -.05 < w.body_velocity.numpy()[0, 2] < -.03
+        assert all(np.isfinite(v).all() for v in snap.values())
+        assert min(jacobians) > 0
+        return initial, snap, np.min(gaps, axis=0), heights, min(jacobians), rows
+
+    initial, ref, gaps, *_ = trial(False)
+    actual, snap, gap, heights, min_j, rows = trial(True)
+    for left, right in zip(initial, actual, strict=True):
+        np.testing.assert_array_equal(left, right)
+    assert min_j > .5 and gap[1] > 0
+    np.testing.assert_allclose(gap, gaps, atol=5e-5)
     for field, tol in (("x", 3e-5), ("v", 1e-3), ("F", 5e-4)):
         assert np.sqrt(np.mean((snap[field] - ref[field]) ** 2)) < tol
     if case == "sand":
-        assert result["end_Jp"] > 1.1
+        assert snap["Jp"].mean() > 1.1
         assert np.sqrt(np.mean((snap["Jp"] - ref["Jp"]) ** 2)) < 5e-4
-        assert result["min_gap_m"][0] > 0.005
+        assert gap[0] > 0.005
     if case == "elastic":
-        assert result["min_J"] < 0.8 and result["end_height"] > result["min_height"]
+        assert min_j < 0.8 and heights[-1] > min(heights)
     if case == "slab":
-        assert -0.05 < result["slab_vz"] < -0.03
-        assert abs(result["slab_vz"] - native["slab_vz"]) < 0.001
+        assert -0.05 < snap["body_velocity"][0, 2] < -0.03
+        assert abs(snap["body_velocity"][0, 2] - ref["body_velocity"][0, 2]) < 0.001
     if case == "tet":
-        assert result["max_terminal_rows"] > 0
-        assert result["fem_dz"] < -0.001
-        assert result["min_gap_m"][0] >= 0.005
+        assert max(rows) > 0
+        assert snap["fem"][:, 2].mean() - .18 < -0.001
+        assert gap[0] >= 0.005
         np.testing.assert_allclose(snap["fem"], ref["fem"], atol=2e-5)
 
 
@@ -59,9 +96,7 @@ def test_embedding_contact_operator(mpm_scenes):
     weights = m.embedding_state.weights.numpy()
     ids = np.array([0, 1, 2, 2], dtype=np.int32)
     w = np.array([1.0, -0.3, -0.5, -0.2], dtype=np.float32)
-    K = np.array(
-        [[2.0, 0.2, 0.1], [0.2, 3.0, -0.1], [0.1, -0.1, 4.0]], dtype=np.float32
-    )
+    K = np.array([[2.0, 0.2, 0.1], [0.2, 3.0, -0.1], [0.1, -0.1, 4.0]], dtype=np.float32)
     f = np.array([0.7, -0.4, 0.1], dtype=np.float32)
     row = np.zeros((1, 1, 20), dtype=np.float32)
     row[0, 0, :4] = (ids + m.nodes).view(np.float32)
@@ -79,9 +114,7 @@ def test_embedding_contact_operator(mpm_scenes):
     d.inverse.zero_()
     d.rhs.zero_()
     a.solid_grid.contacts()
-    np.testing.assert_allclose(
-        d.rhs.numpy()[: 3 * n].reshape(-1, 3), J[:, None] * f, atol=1e-6
-    )
+    np.testing.assert_allclose(d.rhs.numpy()[: 3 * n].reshape(-1, 3), J[:, None] * f, atol=1e-6)
     diag = d.inverse.numpy()[: 3 * n, 3:].reshape(-1, 3, 3)
     np.testing.assert_allclose(diag, J[:, None, None] ** 2 * K, atol=1e-6)
     # Isolate the contact contribution by nulling the material response.
@@ -104,16 +137,13 @@ def test_embedding_contact_operator(mpm_scenes):
 
 
 @pytest.mark.parametrize("pitch,fields,expected", [(1, 1, False), (.25, 1, True), (.25, 4, False)])
-def test_default_transfer(mpm_scenes, pitch, fields, expected):
+def test_default_transfer(pitch, fields, expected):
     # Same grid, particle count and capacity. Only spatial occupancy and
     # the storage required for reserved velocity fields differ.
     cfg = MPMSettings(nodes=12, spacing=.04, boundary=1, field_capacity=fields, active_node_capacity=1728, sweeps=3)
     x = (np.indices((8,) * 3).reshape(3, -1).T - 3.5) * pitch * cfg.spacing + .241
-    m = MPMAlgo(x, .01**3, settings=cfg, material=mpm_scenes.MPMSand())
-    sim = mpm_scenes.Simulation(
-        mpm_scenes.Model.mesh([], mpm=m),
-        cfg=mpm_scenes.SimulationCfg(dt=cfg.dt, gravity=cfg.gravity, sweeps=cfg.sweeps),
-    )
+    m = MPMAlgo(x, .01**3, settings=cfg, material=MPMSand())
+    sim = grid_sim(m)
     report = sim.execution_report()[0]["mpm"]
     assert report["occupied_bins"] == len(np.unique(np.floor(x / cfg.spacing - .5), axis=0))
     assert report["sorted_transfer"] is expected
@@ -130,27 +160,23 @@ def test_bin_occupancy_distinguishes_fields_and_merges_materials():
 
 
 def grid_options(cfg):
-    from enjade import SimulationCfg, SolverSettings
-
     return SimulationCfg(dt=cfg.dt, gravity=cfg.gravity, sweeps=cfg.sweeps,
                          solver=SolverSettings(inner=5, residual_forwarding=False))
 
 
-def test_disjoint_particle_stencils(mpm_scenes):
+def test_disjoint_particle_stencils():
     cfg = MPMSettings(nodes=16, spacing=.04, boundary=1)
     x = [[.16, .16, .16], [.36, .36, .36]]
     m = MPMAlgo(x, .01**3, settings=cfg, material=MPMMaterial())
-    sim = mpm_scenes.Simulation(mpm_scenes.Model.mesh([], mpm=m), cfg=grid_options(cfg))
+    sim = Simulation(Model.mesh([], mpm=m), cfg=grid_options(cfg))
     sim.step()
     assert sim._solvers[0].assembly.grid.layout.numpy()[0] == m.nodes == 2 * 3**3
 
 
-def test_active_capacity_failure(mpm_scenes):
-    cfg = MPMSettings(
-        nodes=13, spacing=0.05, boundary=1, active_node_capacity=4
-    )
-    m = MPMAlgo([[0.3, 0.3, 0.3]], 0.01**3, settings=cfg, material=mpm_scenes.MPMSand())
-    sim = mpm_scenes.Simulation(mpm_scenes.Model.mesh([], mpm=m), cfg=grid_options(cfg))
+def test_active_capacity_failure():
+    cfg = MPMSettings(nodes=13, spacing=0.05, boundary=1, active_node_capacity=4)
+    m = MPMAlgo([[0.3, 0.3, 0.3]], 0.01**3, settings=cfg, material=MPMSand())
+    sim = Simulation(Model.mesh([], mpm=m), cfg=grid_options(cfg))
     sim.enable_graph()
     with pytest.raises(RuntimeError, match="MPM"):
         sim.step()
@@ -174,10 +200,8 @@ def _assembled_mixed(a):
 
 
 @pytest.mark.parametrize("volume", [False, True])
-def test_fem_blocks_match_standalone(mpm_scenes, volume):
+def test_fem_blocks_match_standalone(volume):
     """Isolate FEM with a distant particle and compare every compact block."""
-    from solver_helpers import matrix
-
     q = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, -1]]) * 0.05 + 0.2
     if volume:
         mesh = dict(tets=[[0, 1, 2, 3], [0, 2, 1, 4]], solid=(2e4, 0.3, 0))
@@ -186,11 +210,11 @@ def test_fem_blocks_match_standalone(mpm_scenes, volume):
         mesh = dict(triangles=[[0, 1, 2], [1, 0, 3]], membrane=(2e3, 0.3, 0), bending=(0.01, 0), collision_thickness=0.0005)
     cfg = MPMSettings(nodes=13, spacing=0.05, boundary=1, gravity=(0, 0, 0), sweeps=3)
     options = grid_options(cfg)
-    plain = mpm_scenes.Simulation(mpm_scenes.Model.mesh(q, **mesh), cfg=options)
+    plain = Simulation(Model.mesh(q, **mesh), cfg=options)
     plain.step()
     expected, _, _ = matrix(plain._solvers[0].pcg, raw=True)
-    m = MPMAlgo([[0.45, 0.45, 0.45]], 0.01**3, settings=cfg, material=mpm_scenes.MPMSand())
-    mixed = mpm_scenes.Simulation(mpm_scenes.Model.mesh(q, mpm=m, **mesh), cfg=options)
+    m = MPMAlgo([[0.45, 0.45, 0.45]], 0.01**3, settings=cfg, material=MPMSand())
+    mixed = Simulation(Model.mesh(q, mpm=m, **mesh), cfg=options)
     mixed.step()
     m.check()
     assembly = mixed._solvers[0].assembly
@@ -206,8 +230,6 @@ def test_fem_blocks_match_standalone(mpm_scenes, volume):
 
 @pytest.mark.parametrize("solid", ["tet", "rigid", "planes", "particles"])
 def test_forward_contact_support(mpm_scenes, solid):
-    from enjade import Model, Simulation, SimulationCfg
-
     if solid == "tet":
         m, s = mpm_scenes.tet()
     elif solid == "rigid":
@@ -219,11 +241,7 @@ def test_forward_contact_support(mpm_scenes, solid):
         # tetrahedra. All three solid types use the same compact layout.
         src, _, _, slab = mpm_scenes.make_scene(dynamic=True, sweeps=4)
         m = MPMAlgo(
-            src.x.numpy(),
-            0.025**3,
-            src.v.numpy(),
-            material=MPMSand(),
-            settings=src.settings,
+            src.x.numpy(), 0.025**3, src.v.numpy(), material=MPMSand(), settings=src.settings
         )
         q = np.vstack((np.zeros(3), np.eye(3) * 0.04)) + 0.42
         model = Model.mesh(
@@ -234,8 +252,7 @@ def test_forward_contact_support(mpm_scenes, solid):
             mpm=m,
         )
         s = Simulation(
-            model,
-            cfg=SimulationCfg(dt=m.settings.dt, gravity=m.settings.gravity, sweeps=4),
+            model, cfg=SimulationCfg(dt=m.settings.dt, gravity=m.settings.gravity, sweeps=4)
         )
     else:
         from enjade.model.particles import MPMClay
@@ -293,9 +310,7 @@ def test_forward_contact_support(mpm_scenes, solid):
     if solid == "planes":
         assert np.any((ids[:, 0] < g) & (ids[:, 1] < g) & (ids[:, 0] != ids[:, 1]))
     else:
-        assert np.any(
-            (ids[:, 0] < g) & (ids[:, 1] >= g + (8 if solid == "particles" else 0))
-        )
+        assert np.any((ids[:, 0] < g) & (ids[:, 1] >= g + (8 if solid == "particles" else 0)))
 
     if m.particle_contacts:
         # Replay the frozen state with full-width support masks as an oracle.
@@ -342,9 +357,6 @@ def test_single_worker_covers_compact_grid(mpm_scenes, monkeypatch, both_transfe
 
 def test_rigid_cross_block_with_distant_grid():
     """The compact contact Jacobian and mesh peer words give the same impact."""
-    from solver_helpers import box
-    from enjade import Model, MPMClay, Simulation, SimulationCfg, SolverSettings
-
     def impact(count, grid=False):
         bodies = [box(center=(.2, .2, .2))]
         bodies.extend(box(mode="static", center=(.08 + i % 6 * .06, .34 + i // 6 * .06, .21))

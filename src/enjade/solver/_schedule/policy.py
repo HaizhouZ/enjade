@@ -77,6 +77,17 @@ class MeshBudget:
     def warp_grid(self, rows):
         return self.workers(rows, 32)
 
+    def query_grid(self, warps: int) -> int:
+        """Let hardware balance irregular mesh queries when no other world shares the GPU.
+
+        pre: self.sms > 0 and self.threads_per_sm >= 128 and self.concurrent > 0
+        pre: warps > 0
+        post: _ == ((warps + 3) // 4 if self.concurrent == 1 else min(self.share, (warps + 3) // 4))
+        """
+        if self.concurrent == 1:
+            return (warps + 3) // 4
+        return self.warp_grid(warps)
+
     def resident_workers(self, demand: int) -> int:
         """Share a cooperative wave across worlds without truncating the queue.
 

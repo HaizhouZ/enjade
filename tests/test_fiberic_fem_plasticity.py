@@ -5,7 +5,7 @@ import pytest
 from solver_helpers import seed_crack
 
 from enjade import (
-    FiberMaterial,
+    FibericFEM,
     Model,
     Plasticity,
     RodMaterial,
@@ -23,7 +23,7 @@ def reference(sim, field, count, world=0):
     return w.scalars[start : start + count].numpy()
 
 
-def test_fiber_direction_and_control():
+def test_fiberic_fem_direction_and_control():
     q = np.array([[0, 0, 0], [0.1, 0, 0], [0, 0.1, 0]], np.float32)
     tri = [[0, 1, 2]]
     stretch = q.copy()
@@ -37,16 +37,34 @@ def test_fiber_direction_and_control():
         return sim._solvers[0].assembly.data.forces.numpy()[:9, 0].reshape(3, 3)
 
     native = force(ShellMaterial())
-    disabled = force(FiberMaterial(longitudinal=0, transverse=0), direction=[1, 0, 0])
+    disabled = force(FibericFEM(longitudinal=0, transverse=0), direction=[1, 0, 0])
     np.testing.assert_array_equal(disabled, native)
-    fiber = FiberMaterial(longitudinal=1e6, transverse=0)
-    along = force(fiber, direction=[1, 0, 0])
-    across = force(fiber, direction=[0, 1, 0])
+    sheet = FibericFEM(longitudinal=1e6, transverse=0)
+    along = force(sheet, direction=[1, 0, 0])
+    across = force(sheet, direction=[0, 1, 0])
     np.testing.assert_allclose(across, native, atol=1e-5)
-    tension = 1e6 * fiber.thickness * 0.005 * 0.5 * (1.1**2 - 1) * 1.1 / 0.1
+    tension = 1e6 * sheet.thickness * 0.005 * 0.5 * (1.1**2 - 1) * 1.1 / 0.1
     np.testing.assert_allclose(
         along - native, [[tension, 0, 0], [-tension, 0, 0], [0, 0, 0]], atol=2e-5
     )
+
+    # Updating the matrix moduli must leave the longitudinal reinforcement active.
+    m = ShellMaterial().create_model(q, tri, pinned_vertices=[0, 1, 2])
+    sim = Simulation(m, cfg=SimulationCfg(gravity=(0, 0, 0)))
+    sim.world.update_material(tri_materials=[[0, 0, 0, sheet.longitudinal * sheet.thickness, 0]])
+    sim.reset()
+    sim.world.set_targets(stretch)
+    sim.step()
+    assembly = sim._solvers[0].assembly
+    forces = assembly.data.forces.numpy()[:9, 0].reshape(3, 3)
+    np.testing.assert_allclose(forces, along - native, atol=2e-5, rtol=1e-5)
+    # The Gauss–Newton block between corners 0 and 1 is rank one.
+    # Inspect it before publication eliminates prescribed rows.
+    assembly.call_material()
+    pair, = np.flatnonzero((assembly.material.pairs.numpy() == [0, 1]).all(axis=1))
+    block = assembly.data.coefficients[9 * pair : 9 * pair + 9].numpy().reshape(3, 3)
+    k = sheet.longitudinal * sheet.thickness * 0.005 * (1.1 / 0.1)**2
+    np.testing.assert_allclose(block, np.diag([-k, 0, 0]), atol=1e-5, rtol=1e-5)
 
 
 @pytest.mark.parametrize("solid", [False, True])
@@ -58,9 +76,7 @@ def test_plastic_return_and_reset(solid):
         dim, field = 3, Field.tet_poses
     else:
         q = q[:3]
-        m = ShellMaterial().create_model(
-            q, [[0, 1, 2]], pinned_vertices=range(3), plasticity=law
-        )
+        m = ShellMaterial().create_model(q, [[0, 1, 2]], pinned_vertices=range(3), plasticity=law)
         dim, field = 2, Field.tri_poses
     s = Simulation(m, num_envs=2)
     s.enable_graph()
@@ -72,23 +88,34 @@ def test_plastic_return_and_reset(solid):
         world.set_targets(target)
     s.step()
     expected = start.copy()
-    expected[0] *= np.exp(
-        -(np.log(1.2) - law.yield_strain) * (1 - np.exp(-law.rate * s.dt))
-    )
+    expected[0] *= np.exp(-(np.log(1.2) - law.yield_strain) * (1 - np.exp(-law.rate * s.dt)))
     np.testing.assert_allclose(reference(s, field, dim**2), expected, rtol=1e-5)
     np.testing.assert_array_equal(reference(s, field, dim**2, 1), start)
     if not solid:
         for i, value in enumerate((expected, start)):
-            packed = (
-                s._solvers[i]
-                .assembly.local.plan.elements.numpy()[0, 7:11]
-                .view(np.float32)
-            )
+            packed = s._solvers[i].assembly.local.plan.elements.numpy()[0, 7:11].view(np.float32)
             np.testing.assert_allclose(packed, value, rtol=1e-5)
     s.reset([1])
     np.testing.assert_allclose(reference(s, field, dim**2), expected, rtol=1e-5)
     s.reset([0])
     np.testing.assert_array_equal(reference(s, field, dim**2), start)
+
+
+def pull_and_release(model, axis, force, hold, release, **options):
+    q = model.rest.numpy()
+    end = q[:, axis] == q[:, axis].max()
+    sim = Simulation(model, cfg=SimulationCfg(gravity=(0, 0, 0), **options))
+    sim.enable_graph()
+    load = np.zeros_like(q)
+    load[end, axis] = force / end.sum()
+    for _ in range(hold):
+        sim.world.set_forces(load)
+        sim.step()
+    peak = sim.world.positions()[end, axis].mean()
+    sim.world.set_forces(np.zeros_like(q))
+    for _ in range(release):
+        sim.step()
+    return sim.world, peak, sim.world.positions()[end, axis].mean()
 
 
 def test_unload_retains_plastic_extension():
@@ -97,20 +124,10 @@ def test_unload_retains_plastic_extension():
         model = ShellMaterial(membrane_damping_time=0.012).create_model(
             q, [[0, 1, 2]], pinned_vertices=[0, 2], plasticity=law
         )
-        sim = Simulation(model, cfg=SimulationCfg(gravity=(0, 0, 0)))
-        world = sim.worlds[0]
-        sim.enable_graph()
-        load = np.zeros_like(q)
-        load[1, 0] = 0.4
-        for _ in range(16):
-            world.set_forces(load)
-            sim.step()
-        assert world.positions()[1, 0] > 0.105
-        world.set_forces(np.zeros_like(q))
-        for _ in range(120):
-            sim.step()
+        world, peak, final = pull_and_release(model, 0, 0.4, 16, 120)
+        assert peak > 0.105
         reference_length = 1 / world.reference_snapshot()["tri_poses"][0, 0, 0]
-        assert world.positions()[1, 0] == pytest.approx(reference_length, abs=1e-5)
+        assert final == pytest.approx(reference_length, abs=1e-5)
         if law is None:
             assert reference_length == pytest.approx(0.1)
         else:
@@ -127,27 +144,11 @@ def test_unloaded_length(rope):
         else:
             axis, force = 2, 20.0
             size = [0.15, 0.15, 0.12]
-            paper = FiberMaterial(
-                young=1e6, bending_modulus=0.002, membrane_damping_time=0.002
-            )
+            paper = FibericFEM(young=1e6, bending_modulus=0.002, membrane_damping_time=0.002)
             bottom = np.flatnonzero(paper.box(size).rest.numpy()[:, axis] == 0)
             model = paper.box(size, pinned_vertices=bottom, plasticity=law)
-        q = model.rest.numpy()
-        initial = q[:, axis].max()
-        end = q[:, axis] == initial
-        sim = Simulation(model, cfg=SimulationCfg(gravity=(0, 0, 0), sweeps=5))
-        world = sim.worlds[0]
-        sim.enable_graph()
-        load = np.zeros_like(q)
-        load[end, axis] = force / end.sum()
-        for _ in range(24):
-            world.set_forces(load)
-            sim.step()
-        peak = world.positions()[end, axis].mean()
-        world.set_forces(np.zeros_like(q))
-        for _ in range(216):
-            sim.step()
-        final = world.positions()[end, axis].mean()
+        initial = model.rest.numpy()[:, axis].max()
+        _, peak, final = pull_and_release(model, axis, force, 24, 216, sweeps=5)
         assert peak > final + 0.0002
         if law is None:
             assert final == pytest.approx(initial, abs=0.00002)
@@ -170,9 +171,7 @@ def test_permanent_crease():
     s.worlds[0].set_targets(target)
     s.step()
     current = reference(s, Field.edge_rest_angle, count)
-    assert np.max(abs(current)) == pytest.approx(
-        0.5 * (1 - np.exp(-240 * s.dt)), abs=1e-5
-    )
+    assert np.max(abs(current)) == pytest.approx(0.5 * (1 - np.exp(-240 * s.dt)), abs=1e-5)
     s.reset([0])
     np.testing.assert_array_equal(reference(s, Field.edge_rest_angle, count), 0)
 
@@ -186,7 +185,7 @@ def test_rod_and_carton_graph(tmp_path):
     assert rope.data.particle_mass.numpy().sum() == pytest.approx(
         rod.density * np.pi * rod.radius**2 * 0.2
     )
-    carton = FiberMaterial().box(
+    carton = FibericFEM().box(
         [0.15, 0.15, 0.12], origin=[0, 0, 0.03], planes=[[0, 0, 1, 0]], plasticity=law
     )
     for model in (rope, carton):
@@ -213,7 +212,7 @@ def test_rod_and_carton_graph(tmp_path):
 
 def test_material_axis_yield_and_tear(tmp_path):
     q = np.array([[0.0, 0, 0], [0.1, 0, 0], [0, 0.1, 0]])
-    material = FiberMaterial()
+    material = FibericFEM()
     law = Plasticity(fiber_yield=(0.02, 0.15), rate=5000)
     m = material.create_model(
         q, [[0, 1, 2]], direction=[1, 0, 0], pinned_vertices=range(3), plasticity=law
@@ -244,7 +243,7 @@ def test_material_axis_yield_and_tear(tmp_path):
 
 def test_score_softening_reset_and_cut():
     q = np.array([[0.0, 0, 0], [0.1, 0, 0], [0, 0.1, 0], [0, -0.1, 0]])
-    paper = FiberMaterial(bending_modulus=0.001)
+    paper = FibericFEM(bending_modulus=0.001)
 
     def build(scores):
         return paper.create_model(
@@ -274,9 +273,7 @@ def test_score_softening_reset_and_cut():
         state["edge_bending_properties"][:, 0], initial * np.exp(-2 * flow), rtol=2e-6
     )
     sim.reset([0])
-    np.testing.assert_allclose(
-        w.reference_snapshot()["edge_bending_properties"][:, 0], initial
-    )
+    np.testing.assert_allclose(w.reference_snapshot()["edge_bending_properties"][:, 0], initial)
     w.set_targets(q)
     sim.step()
     assert seed_crack(Topology(sim), [0.04, 0, 0], [1, 0, 0])

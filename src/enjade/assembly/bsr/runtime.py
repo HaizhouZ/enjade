@@ -235,7 +235,7 @@ def nh_membrane_projection(deformation, ratio, projected, diagnostic):
 
 
 @cute.jit
-def membrane_factors(factors_out, forces, elements, aligned, prior0, element, dt, fiber0, fiber1, factor_row=None):
+def membrane_factors(factors_out, forces, elements, aligned, prior0, element, dt, fibers, factor_row=None):
     row = element if cutlass.const_expr(factor_row is None) else factor_row
     positions = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
     rest = cute.make_rmem_tensor(cute.make_ordered_layout((4,), order=(0,)), cutlass.Float32)
@@ -319,9 +319,11 @@ def membrane_factors(factors_out, forces, elements, aligned, prior0, element, dt
                     ff[k] = coefficients[3] * ((projected[0,k]-geometry[0,k])*m0+(projected[1,k]-geometry[1,k])*m1)
                 # Orthogonal yarns in the material frame. Each contributes
                 # K/8 (|F a|^2 - 1)^2 per unit original area.
-                if fiber0 > 0 or fiber1 > 0:
-                    ff[k] -= 0.5 * (fiber0 * (aa - 1.0) * m0 * geometry[0, k]
-                                    + fiber1 * (bb - 1.0) * m1 * geometry[1, k])
+                if cutlass.const_expr(fibers is not None):
+                    fiber0, fiber1 = fibers
+                    if fiber0 > 0 or fiber1 > 0:
+                        ff[k] -= 0.5 * (fiber0 * (aa - 1.0) * m0 * geometry[0, k]
+                                        + fiber1 * (bb - 1.0) * m1 * geometry[1, k])
             if flags & 2 != 0:
                 v0, v1, v2 = local_arrays(3)
                 for k in cutlass.range_constexpr(3):
@@ -350,8 +352,8 @@ def membrane_factors(factors_out, forces, elements, aligned, prior0, element, dt
     factors_out[row, 17] = measure
     factors_out[row, 18] = (2 * coefficients[2] / dt if flags & 2 != 0 else 0.0)
     factors_out[row, 19] = cutlass.Float32(flags & 1 != 0)
-    factors_out[row, 20] = fiber0
-    factors_out[row, 21] = fiber1
+    if cutlass.const_expr(fibers is not None):
+        factors_out[row, 20], factors_out[row, 21] = fibers
 
 
 @cute.jit
@@ -584,7 +586,7 @@ def _tet_component(f, element, corner, offset: cutlass.Constexpr, axis: cutlass.
 
 
 @cute.jit
-def factor_add(storage, element, a, b, h, membranes, tetrahedral=False):
+def factor_add(storage, element, a, b, h, membranes, tetrahedral: cutlass.Constexpr, reinforced: cutlass.Constexpr):
     f = storage if cutlass.const_expr(tetrahedral) else surface_factors(storage)
     if element < membranes:
         if f[element, 19] != 0:
@@ -621,9 +623,10 @@ def factor_add(storage, element, a, b, h, membranes, tetrahedral=False):
                         + fb[i] * fa[j]
                     )
                     # Positive semidefinite Gauss-Newton fiber tangent.
-                    if f[element, 20] > 0 or f[element, 21] > 0:
-                        value += (f[element, 20] * m0 * n0 * f[element, i] * f[element, j]
-                                  + f[element, 21] * m1 * n1 * f[element, 3 + i] * f[element, 3 + j])
+                    if cutlass.const_expr(reinforced):
+                        if f[element, 20] > 0 or f[element, 21] > 0:
+                            value += (f[element, 20] * m0 * n0 * f[element, i] * f[element, j]
+                                      + f[element, 21] * m1 * n1 * f[element, 3 + i] * f[element, 3 + j])
                     h[i, j] += value * f[element, 17]
     else:
         kind = f[element, 31]
@@ -712,7 +715,7 @@ def factor_add(storage, element, a, b, h, membranes, tetrahedral=False):
 
 
 @cute.jit
-def factor_add_diag(f, element, a, d, membranes, tetrahedral=False):
+def factor_add_diag(f, element, a, d, membranes, tetrahedral: cutlass.Constexpr, reinforced: cutlass.Constexpr):
     if element < membranes:
         if f[element, 19] != 0:
             m0, m1 = rest_gradient(f, element, a)
@@ -736,8 +739,9 @@ def factor_add_diag(f, element, a, d, membranes, tetrahedral=False):
                     - f24 * f24 * nc
                     + f18 * (dp * (fi0 * fi0 + fi3 * fi3) + fa * fa)
                 )
-                value += (f[element, 20] * m0 * m0 * fi0 * fi0
-                          + f[element, 21] * m1 * m1 * fi3 * fi3)
+                if cutlass.const_expr(reinforced):
+                    value += (f[element, 20] * m0 * m0 * fi0 * fi0
+                              + f[element, 21] * m1 * m1 * fi3 * fi3)
                 d[i] += value * f17
     else:
         kind = f[element, 31]
@@ -1272,14 +1276,14 @@ def add_inertia(integers, scalars, positions, vertex, axis, diagonal, dt):
 
 
 @cute.jit
-def vertex_force(material_offsets, incidence, forces, vertex, total, factors=None, h=None, tri_count=None):
+def vertex_force(material_offsets, incidence, forces, vertex, total, factors=None, h=None, tri_count=None, reinforced: cutlass.Constexpr = False):
     # Compact solves also need the full diagonal before contact compliance.
     for axis in cutlass.range_constexpr(3):
         total[axis] = cutlass.Float32(0)
     for at in range(cutlass.Int32(material_offsets[vertex]), cutlass.Int32(material_offsets[vertex + 1])):
         code = cutlass.Int32(incidence[at])
         if cutlass.const_expr(factors is not None):
-            factor_add(factors, code // 4, code % 4, code % 4, h, tri_count, True)
+            factor_add(factors, code // 4, code % 4, code % 4, h, tri_count, True, reinforced)
         for axis in cutlass.range_constexpr(3):
             total[axis] += cutlass.Float32(forces[(code % 4) * 3 + axis, code // 4])
 
@@ -1888,16 +1892,16 @@ publish = linear_kernel(_publish, lambda a: 8 * cute.size(a.residual, mode=[0]))
 
 @cute.jit
 def material_pair_sum(factors, contributions, sources, task, h, tri_count,
-                      tetrahedral: cutlass.Constexpr, lane, width: cutlass.Constexpr):
+                      tetrahedral: cutlass.Constexpr, reinforced: cutlass.Constexpr, lane, width: cutlass.Constexpr):
     begin = cutlass.Int32(contributions[task])
     end = cutlass.Int32(contributions[task + 1])
     for at in range(begin + lane, end, width):
         code = cutlass.Int32(sources[at])
-        factor_add(factors, code // 16, code % 16 // 4, code % 4, h, tri_count, tetrahedral)
+        factor_add(factors, code // 16, code % 16 // 4, code % 4, h, tri_count, tetrahedral, reinforced)
 
 
 @cute.kernel
-def _material(tetrahedral: cutlass.Constexpr, diagnostic: cute.Tensor, tiles: cute.Tensor, factors_out: cute.Tensor, contact_ends: cute.Tensor, active: cute.Tensor, coefficients: cute.Tensor, inverse: cute.Tensor, rhs: cute.Tensor, forces: cute.Tensor, contributions: cute.Tensor, sources: cute.Tensor, material_offsets: cute.Tensor, incidence: cute.Tensor, contact_offsets: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, positions: cute.Tensor, plane_table: cute.Tensor, plane_active: cute.Tensor, plane_state: cute.Tensor, plane_depth: cute.Tensor, plane_tangent: Optional[cute.Tensor], plane_compliance: Optional[cute.Tensor], tri_count: cutlass.Int32, initial_dt: cutlass.Float32):
+def _material(tetrahedral: cutlass.Constexpr, reinforced: cutlass.Constexpr, diagnostic: cute.Tensor, tiles: cute.Tensor, factors_out: cute.Tensor, contact_ends: cute.Tensor, active: cute.Tensor, coefficients: cute.Tensor, inverse: cute.Tensor, rhs: cute.Tensor, forces: cute.Tensor, contributions: cute.Tensor, sources: cute.Tensor, material_offsets: cute.Tensor, incidence: cute.Tensor, contact_offsets: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, positions: cute.Tensor, plane_table: cute.Tensor, plane_active: cute.Tensor, plane_state: cute.Tensor, plane_depth: cute.Tensor, plane_tangent: Optional[cute.Tensor], plane_compliance: Optional[cute.Tensor], tri_count: cutlass.Int32, initial_dt: cutlass.Float32):
     _block = cute.arch.block_idx()[0]
     thread = cute.arch.thread_idx()[0]
     h = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
@@ -1914,7 +1918,7 @@ def _material(tetrahedral: cutlass.Constexpr, diagnostic: cute.Tensor, tiles: cu
     valid = diagnostic[0, 0] == 0 and task >= 0
     if valid:
         material_pair_sum(factors_out, contributions, sources, task, h, tri_count,
-                          tetrahedral, sublane, width)
+                          tetrahedral, reinforced, sublane, width)
     if cutlass.const_expr(tetrahedral):
         for i in cutlass.range_constexpr(3):
             for j in cutlass.range_constexpr(3):
@@ -1944,7 +1948,10 @@ def _material(tetrahedral: cutlass.Constexpr, diagnostic: cute.Tensor, tiles: cu
                         coefficients[9 * task + 3 * i + j] = h[i, j]
 
 
-@variants((False,), (True,))
+_SHELL_VARIANTS = ((False, False), (False, True), (True, False), (True, True))
+
+
+@variants(*_SHELL_VARIANTS)
 @kernel_launcher(_material)
 @cute.jit
 def material(*args):
@@ -1956,7 +1963,7 @@ def material(*args):
 
 
 @cute.kernel
-def _soft_bulk(tetrahedral: cutlass.Constexpr, integers: cute.Tensor, scalars: cute.Tensor, offsets: cute.Tensor, incidence: cute.Tensor, factors: cute.Tensor, diagnostic: cute.Tensor, bulk_diagonal: cute.Tensor, tri_count: cutlass.Int32):
+def _soft_bulk(tetrahedral: cutlass.Constexpr, reinforced: cutlass.Constexpr, integers: cute.Tensor, scalars: cute.Tensor, offsets: cute.Tensor, incidence: cute.Tensor, factors: cute.Tensor, diagnostic: cute.Tensor, bulk_diagonal: cute.Tensor, tri_count: cutlass.Int32):
     block = cute.arch.block_idx()[0]
     thread = cute.arch.thread_idx()[0]
     # Surface contact compliance is sensitive to FP32 accumulation order.
@@ -1986,9 +1993,9 @@ def _soft_bulk(tetrahedral: cutlass.Constexpr, integers: cute.Tensor, scalars: c
             for at in range(begin + sublane, end, width):
                 code = cutlass.Int32(incidence[at])
                 if cutlass.const_expr(tetrahedral):
-                    factor_add_diag(factors, code // 4, code % 4, d, tri_count, tetrahedral)
+                    factor_add_diag(factors, code // 4, code % 4, d, tri_count, tetrahedral, reinforced)
                 else:
-                    factor_add(factors, code // 4, code % 4, code % 4, h, tri_count)
+                    factor_add(factors, code // 4, code % 4, code % 4, h, tri_count, False, reinforced)
     if cutlass.const_expr(not tetrahedral):
         for i in cutlass.range_constexpr(3):
             d[i] = h[i, i]
@@ -2013,7 +2020,7 @@ def _soft_bulk(tetrahedral: cutlass.Constexpr, integers: cute.Tensor, scalars: c
             bulk_diagonal[0, 3 * vertex + axis] = value
 
 
-@variants((False,), (True,))
+@variants(*_SHELL_VARIANTS)
 @kernel_launcher(_soft_bulk)
 @cute.jit
 def soft_bulk(*args):
@@ -2025,10 +2032,10 @@ def soft_bulk(*args):
 
 
 @cute.kernel
-def _factors(factors_out: cute.Tensor, forces: cute.Tensor, elements: cute.Tensor, aligned: cute.Tensor, prior0: cute.Tensor, prior1: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, tri_count: cutlass.Int32, tetrahedral: cutlass.Boolean):
+def _factors(reinforced: cutlass.Constexpr, factors_out: cute.Tensor, forces: cute.Tensor, elements: cute.Tensor, aligned: cute.Tensor, prior0: cute.Tensor, prior1: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, tri_count: cutlass.Int32, tetrahedral: cutlass.Boolean):
     if not tetrahedral:
         element = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
-        element_factors(surface_factors(factors_out), forces, elements, aligned, prior0,
+        element_factors(reinforced, surface_factors(factors_out), forces, elements, aligned, prior0,
                         prior1, integers, scalars, tri_count, tetrahedral, element)
     else:
         smem_factors = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((128, 33), order=(1, 0)))
@@ -2036,7 +2043,7 @@ def _factors(factors_out: cute.Tensor, forces: cute.Tensor, elements: cute.Tenso
         tid = cute.arch.thread_idx()[0]
         element = _block * 128 + tid
         count = cute.size(elements, mode=[0])
-        element_factors(smem_factors, forces, elements, aligned, prior0, prior1, integers, scalars, tri_count, tetrahedral, element, factor_row=tid)
+        element_factors(reinforced, smem_factors, forces, elements, aligned, prior0, prior1, integers, scalars, tri_count, tetrahedral, element, factor_row=tid)
         cute.arch.sync_warp()
         warp_base = tid & ~31
         lane = tid & 31
@@ -2047,14 +2054,16 @@ def _factors(factors_out: cute.Tensor, forces: cute.Tensor, elements: cute.Tenso
 
 
 @cute.jit
-def element_factors(factors_out: cute.Tensor, forces: cute.Tensor, elements: cute.Tensor, aligned: cute.Tensor, prior0: cute.Tensor, prior1: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, tri_count: cutlass.Int32, tetrahedral: cutlass.Boolean, element: cutlass.Int32, factor_row=None):
+def element_factors(reinforced: cutlass.Constexpr, factors_out: cute.Tensor, forces: cute.Tensor, elements: cute.Tensor, aligned: cute.Tensor, prior0: cute.Tensor, prior1: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, tri_count: cutlass.Int32, tetrahedral: cutlass.Boolean, element: cutlass.Int32, factor_row=None):
     row = element if cutlass.const_expr(factor_row is None) else factor_row
     if element < cute.size(elements, mode=[0]):
         dt = cutlass.Float32(scalars[0, cutlass.Int32(integers[0, Field.dt])])
         if element < tri_count:
-            base = cutlass.Int32(integers[0, Field.tri_materials]) + 5 * cutlass.Int32(elements[element, 5])
-            membrane_factors(factors_out, forces, elements, aligned, prior0, element, dt,
-                             scalars[0, base + 3], scalars[0, base + 4], factor_row=row)
+            fibers = None
+            if cutlass.const_expr(reinforced):
+                base = cutlass.Int32(integers[0, Field.tri_materials]) + 5 * cutlass.Int32(elements[element, 5])
+                fibers = (scalars[0, base + 3], scalars[0, base + 4])
+            membrane_factors(factors_out, forces, elements, aligned, prior0, element, dt, fibers, factor_row=row)
         elif not tetrahedral or elements[element, 4] == 1:
             if cutlass.Uint32(elements[element, 6]) & 4:
                 origin = cutlass.Int32(elements[element, 0])
@@ -2097,7 +2106,7 @@ def element_factors(factors_out: cute.Tensor, forces: cute.Tensor, elements: cut
             tetrahedron_factors(factors_out, forces, elements, aligned, integers, scalars, element, dt, factor_row=row)
 
 
-factors = linear_kernel(_factors, "elements")
+factors = linear_kernel(_factors, "elements", (False,), (True,))
 
 
 @cute.kernel

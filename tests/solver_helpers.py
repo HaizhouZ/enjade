@@ -1,10 +1,28 @@
 """Shared independent solver references and model fixtures."""
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from enjade.model.body_model import BodyModel
+
+
+def grid_sim(m, model=None, **mesh):
+    from enjade import Model, Simulation, SimulationCfg
+
+    cfg = SimulationCfg(dt=m.settings.dt, gravity=m.settings.gravity, sweeps=m.settings.sweeps)
+    return Simulation(Model.mesh([], mpm=m, **mesh) if model is None else model, cfg=cfg)
+
+
+def rod_integrals(r):
+    momentum = r.mass[:, None] * r.v
+    # Independent evaluation in the material principal axes.
+    spin = np.einsum("nji,nj->ni", r.R, r.omega)
+    internal = np.einsum("nij,nj->ni", r.R, r.inertia * spin)
+    angular = np.cross(r.x, momentum) + internal
+    return np.r_[r.mass.sum(), r.mass @ r.x, momentum.sum(0), angular.sum(0)]
 
 
 def apic_spin(x, G, mass, spacing):
@@ -273,7 +291,11 @@ def joint_scene(worlds=1, mode=True, passes=8):
 
 
 def assert_affine_transfer(before, after):
-    """Check the symmetric rate and all three spin components for every point."""
+    """Check material history, symmetric rate and all three spin components."""
+    for name in ("mass", "v", "F", "plastic_volume", "accumulated"):
+        prior = getattr(before, name, None)
+        if prior is not None:
+            np.testing.assert_array_equal(getattr(after, name).numpy(), prior.numpy())
 
     def moments(m):
         x = m.x.numpy().astype(float)
@@ -318,6 +340,27 @@ def opening_chord(start, end, thickness, *, body=None, gap=None):
         sim.world.position_data[len(x):].copy_(body._witness_points(
             body.body_pose.numpy(), np.zeros(len(local), int), local))
     sim._open_vertices(0, 0, y - x, gap)
+
+
+@contextmanager
+def rejected_edit(sim, match, error=ValueError, env=0):
+    """A rejected edit must leave both the solver binding and the live state intact."""
+    w, graph, events = sim.worlds[env], sim.graph, tuple(sim.topology.events)
+    m = w.mpm
+
+    def state():
+        fields = [w.position_data, w.velocity, w.target, w.force]
+        if m is not None:
+            fields.extend((m.x, m.v, m.labels))
+        return [t.numpy() if t is not None else None for t in fields]
+
+    before = state()
+    counts = w.topology
+    with pytest.raises(error, match=match):
+        yield
+    assert sim.worlds[env] is w and sim.graph is graph and w.mpm is m
+    assert tuple(sim.topology.events) == events and w.topology == counts
+    np.testing.assert_equal(state(), before)
 
 
 def seed_crack(editor, point, normal, *, material=None, index=0, radius=np.inf, end=None, **options):

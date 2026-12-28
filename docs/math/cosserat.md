@@ -87,9 +87,8 @@ The LP has one fraction per section and limits the joint PCG direction.
 Linear interpolation of a large rotation can shrink a ring when
 $0<\alpha_i<1$. Monitor fit_error even with section grouping.
 
-See the [GPU strand example](../material-usage.md#gpu-strands) for loads,
-mixed scenes and rebinding after a cut, and the
-[matched measurements](../records/materials-1224.md) for timing.
+See the [GPU strand example](../material-usage.md#cosserat-rod-with-independent-section-rotations) for loads,
+mixed scenes and rebinding after a cut.
 
 ## Checks
 

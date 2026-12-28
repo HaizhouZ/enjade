@@ -13,7 +13,7 @@ import trimesh
 
 from enjade import (
     CosseratMaterial,
-    FiberMaterial,
+    FibericFEM,
     Model,
     MPMCfg,
     MPMClay,
@@ -120,7 +120,7 @@ def run(
                 np.column_stack((a, a + nz + 2, a + 1)),
             )
         )
-        mat = FiberMaterial(
+        mat = FibericFEM(
             young=3e6,
             thickness=0.0003,
             density=800,
@@ -161,7 +161,7 @@ def run(
         )
     elif name == "box":
         dim = np.array([0.15, 0.09, half * 2])
-        shell = FiberMaterial(
+        shell = FibericFEM(
             young=1.0e6,
             bending_modulus=0.002,
             membrane_damping_time=0.002,

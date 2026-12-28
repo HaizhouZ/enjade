@@ -183,7 +183,7 @@ class GridRows:
         kernels.search(ee, bool(spatial and not ee), nodes is not None, self.warps, grouped)(
             *self.scene, self.plan.cute_flat, self.items.cute_flat, tree.integration.integers.cute_flat,
             nl, vertices, nodes, work.cute_flat, self.bins, self.cell,
-            budget.warp_grid(len(self.plan) * self.warps), stream,
+            budget.query_grid(len(self.plan) * self.warps), stream,
         )
 
 

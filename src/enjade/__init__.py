@@ -9,7 +9,7 @@ if TYPE_CHECKING:
         CosseratMaterial as CosseratMaterial,
         CosseratRod as CosseratRod,
     )
-    from .model.fiber import FiberMaterial as FiberMaterial, RodMaterial as RodMaterial
+    from .model.fiberic_fem import FibericFEM as FibericFEM, RodMaterial as RodMaterial
     from .model.materials import (
         Plasticity as Plasticity,
         ShellMaterial as ShellMaterial,
@@ -59,7 +59,7 @@ _modules = {
     **dict.fromkeys(("BondedSheets", "CohesiveLaw"), ".model.cohesion"),
     **dict.fromkeys(("ContactSettings", "Model", "tetrahedron"), ".model.scene"),
     **dict.fromkeys(("ShellMaterial", "Plasticity"), ".model.materials"),
-    **dict.fromkeys(("RodMaterial", "FiberMaterial"), ".model.fiber"),
+    **dict.fromkeys(("RodMaterial", "FibericFEM"), ".model.fiberic_fem"),
     **dict.fromkeys(("CosseratRod", "CosseratMaterial"), ".model.cosserat"),
     **dict.fromkeys(
         ("Simulation", "SimulationCfg", "SolverSettings", "World"), ".solver.runtime"

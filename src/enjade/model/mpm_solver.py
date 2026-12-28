@@ -463,7 +463,7 @@ def contact(*args):
 
 
 @cute.jit
-def _numeric_block(body_diagonal, mass_matrix, body_mode, body_partial, body_ranges, coefficients, diagnostic, factors, inverse, metadata, rows, grid_ids, layout, joint_cross, joint_entries, joint_ids, joint_offsets, joint_partial, pairs, pair_rows, contributions, sources, ids, status, tri_count, row, vertex, at, column):
+def _numeric_block(reinforced: cutlass.Constexpr, body_diagonal, mass_matrix, body_mode, body_partial, body_ranges, coefficients, diagnostic, factors, inverse, metadata, rows, grid_ids, layout, joint_cross, joint_entries, joint_ids, joint_offsets, joint_partial, pairs, pair_rows, contributions, sources, ids, status, tri_count, row, vertex, at, column):
     h = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
     for a in cutlass.range_constexpr(3):
         for b in cutlass.range_constexpr(3):
@@ -482,7 +482,7 @@ def _numeric_block(body_diagonal, mass_matrix, body_mode, body_partial, body_ran
             task = find_column(pairs, pair_rows[vertex], end, peer, 1)
             if task < end:
                 if pairs[task, 1] == peer:
-                    material_pair_sum(factors, contributions, sources, task, h, tri_count, True, 0, 1)
+                    material_pair_sum(factors, contributions, sources, task, h, tri_count, True, reinforced, 0, 1)
     elif row >= layout[1]:
         if cutlass.const_expr(body_diagonal is not None):
             i, j = row - layout[1], column - layout[1]
@@ -523,7 +523,7 @@ def _numeric_block(body_diagonal, mass_matrix, body_mode, body_partial, body_ran
 
 @cute.kernel
 def _numeric(
-    width: cutlass.Constexpr,
+    width: cutlass.Constexpr, reinforced: cutlass.Constexpr,
     diagnostic: cute.Tensor, inverse: cute.Tensor, rows: cute.Tensor, metadata: cute.Tensor, coefficients: cute.Tensor,
     rhs: cute.Tensor, residual: cute.Tensor,
     body_mode: cute.Tensor, body_ranges: cute.Tensor, body_inverse: cute.Tensor, mass_matrix: Optional[cute.Tensor], body_partial: Optional[cute.Tensor],
@@ -552,7 +552,7 @@ def _numeric(
             ):
                 column = cutlass.Int32(metadata[at, 0])
                 if column >= row:
-                    _numeric_block(body_diagonal, mass_matrix, body_mode, body_partial, body_ranges, coefficients, diagnostic, factors, inverse, metadata, rows, grid_ids, layout, joint_cross, joint_entries, joint_ids, joint_offsets, joint_partial, pairs, pair_rows, contributions, sources, ids, status, tri_count, row, vertex, at, column)
+                    _numeric_block(reinforced, body_diagonal, mass_matrix, body_mode, body_partial, body_ranges, coefficients, diagnostic, factors, inverse, metadata, rows, grid_ids, layout, joint_cross, joint_entries, joint_ids, joint_offsets, joint_partial, pairs, pair_rows, contributions, sources, ids, status, tri_count, row, vertex, at, column)
             if row >= cutlass.Int32(layout[1]) and thread < 3:
                 body, part = (
                     (row - cutlass.Int32(layout[1])) // (width // 3),
@@ -576,7 +576,7 @@ def _compact_cross(rows: cute.Tensor, metadata: cute.Tensor, coefficients: cute.
                        ids, cross, cute.arch.block_idx()[0], cute.arch.thread_idx()[0])
 
 
-@variants((6,), (12,))
+@variants((6, False), (6, True), (12, False), (12, True))
 @kernel_launcher(_numeric)
 @cute.jit
 def numeric(*args):
@@ -590,7 +590,7 @@ def numeric(*args):
 
 
 @cute.kernel
-def _bulk_diagonal(forces: cute.Tensor, factors: cute.Tensor, inverse: cute.Tensor, rhs: cute.Tensor, grid_ids: cute.Tensor, layout: cute.Tensor, integers: cute.Tensor, positions: cute.Tensor, scalars: cute.Tensor, incidence: cute.Tensor, material_offsets: cute.Tensor, ids: cute.Tensor, diagonal: cute.Tensor, diagnostic: cute.Tensor, mpm_dt: cutlass.Float32, tri_count: cutlass.Int32, workers: cutlass.Int32):
+def _bulk_diagonal(reinforced: cutlass.Constexpr, forces: cute.Tensor, factors: cute.Tensor, inverse: cute.Tensor, rhs: cute.Tensor, grid_ids: cute.Tensor, layout: cute.Tensor, integers: cute.Tensor, positions: cute.Tensor, scalars: cute.Tensor, incidence: cute.Tensor, material_offsets: cute.Tensor, ids: cute.Tensor, diagonal: cute.Tensor, diagnostic: cute.Tensor, mpm_dt: cutlass.Float32, tri_count: cutlass.Int32, workers: cutlass.Int32):
     # The grid prefix is matrix-free. Only FEM rows need these factors.
     lane = cute.arch.block_idx()[0] * cute.arch.block_dim()[0] + cute.arch.thread_idx()[0]
     for row in range(cutlass.Int32(layout[0]) + lane, cutlass.Int32(layout[1]), cute.arch.grid_dim()[0] * 64):
@@ -600,7 +600,7 @@ def _bulk_diagonal(forces: cute.Tensor, factors: cute.Tensor, inverse: cute.Tens
         for a in cutlass.range_constexpr(3):
             for b in cutlass.range_constexpr(3):
                 h[a, b] = 0.0
-        vertex_force(material_offsets, incidence, forces, vertex, force, factors, h, tri_count)
+        vertex_force(material_offsets, incidence, forces, vertex, force, factors, h, tri_count, reinforced)
         free = (cutlass.Int32(integers[0, cutlass.Int32(integers[0, Field.particle_flags]) + vertex]) & 1) != 0
         for a in cutlass.range_constexpr(3):
             force[a] += add_inertia(integers, scalars, positions, vertex, a, h, mpm_dt)
@@ -612,7 +612,7 @@ def _bulk_diagonal(forces: cute.Tensor, factors: cute.Tensor, inverse: cute.Tens
             if free and (value <= 0 or not cute.math.isfinite(value)):
                 cute.arch.atomic_or(diagnostic.iterator, cutlass.Int32(1))
 
-@variants(())
+@variants((False,), (True,))
 @kernel_launcher(_bulk_diagonal)
 @cute.jit
 def bulk_diagonal(*args):

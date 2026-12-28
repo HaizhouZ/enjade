@@ -1,9 +1,12 @@
+from functools import partial
 from types import SimpleNamespace
 
 import cuda.bindings.driver as cuda
 import numpy as np
+import pytest
 from solver_helpers import box
 
+from enjade import FibericFEM
 from enjade.aot.dispatch import programs
 from enjade.assembly.plan import MaterialPlanAlgo, MaterialTopologyData
 from enjade.common import runtime as gpu
@@ -11,6 +14,7 @@ from enjade.common.fields import Field
 from enjade.model.materials import ShellMaterial
 from enjade.model.particles import MPMAlgo, MPMClay, MPMSettings
 from enjade.model.scene import Model, cloth
+from enjade.solver._schedule.outer import _control
 from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
 
 
@@ -509,6 +513,75 @@ def test_full_capacity_sparse_arena_keeps_live_rows_together():
         assert not data.diagnostic.numpy().any()
 
 
+@pytest.mark.parametrize("mode", ["eager", "flat", "while"])
+def test_sparse_prefix_replay(mode, pytestconfig):
+    # Recreate the capture to exercise allocator reuse in the extended suite.
+    for _ in range(128 if pytestconfig.getoption("--long") else 1):
+        check_prefix_replay(mode)
+
+
+def check_prefix_replay(mode):
+    sweeps = 9
+    rows = np.zeros(17, np.int32)
+    rows[:16:4] = np.arange(4) * 4
+    rows[2:16:4] = 4
+    rows[-1] = 16
+    settings = np.zeros((1, 64), np.int32)
+    settings[0, Field.soft_vertex_count] = 4
+    data = [
+        rows,
+        np.full(4, 4, np.int32),
+        np.zeros(2, np.int8),
+        np.full(5, -1, np.int32),
+        np.array([0, 4], np.int32),
+        np.zeros(5, np.int32),
+        np.zeros((1, 3), np.int32),
+        np.zeros((1, 3), np.int32),
+        settings,
+        np.array([[1, 0, 0, 0]], np.int32),
+    ]
+    tensors = [gpu.tensor(a) for a in data]
+    launch = gpu.BoundLaunch(
+        programs().assembly.bsr.runtime.prefix(2),
+        *(v.as_cute() for v in tensors),
+        16,
+    )
+    if mode == "while":
+        counter = gpu.empty(1, dtype=gpu.int32)
+        branch = gpu.conditional_stream()
+    graph = gpu.Graph() if mode != "eager" else None
+
+    def run():
+        for _ in range(sweeps):
+            launch()
+
+    if graph is not None:
+        with graph.capture():
+            if mode == "while":
+                start = partial(_control, counter, sweeps)
+                with gpu.conditional(
+                    gpu.ConditionalMode.WHILE, branch, start
+                ) as repeat:
+                    launch()
+                    _control(counter, 0, repeat)
+            else:
+                run()
+    for _ in range(8):
+        tensors[3].fill_(-1)
+        if graph is None:
+            run()
+        else:
+            graph.replay()
+        np.testing.assert_array_equal(tensors[3].numpy(), [0, -1, -1, -1, -1])
+    data[0][1:16:4] = np.arange(1, 5) * 4
+    data[0][3:16:4] = 1
+    data[3][0] = 0
+    for expected, device in zip(data, tensors, strict=True):
+        np.testing.assert_array_equal(device.numpy(), expected)
+    if mode == "while":
+        assert counter.numpy().item() == 0
+
+
 def test_sparse_row_growth_and_partition():
     # Skew the first 300 rows across multiple scan strips.
     n, blocks = 18000, 288
@@ -675,7 +748,8 @@ def test_refinement_matches_surface_and_volume_element_forces():
     # of the assembled factor storage and global element number.
     points = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1]], np.float32)
     volume = Model.mesh(points, tets=[[0, 1, 2, 3], [1, 2, 3, 4]], pinned=[0], mass=1.0)
-    for model in (cloth(9, pinned=True, ground=False), volume):
+    sheet = FibericFEM().create_model(points[:3], [[0, 1, 2]], direction=[1, 0, 0], pinned_vertices=[0])
+    for model in (cloth(9, pinned=True, ground=False), sheet, volume):
         cfg = SimulationCfg(sweeps=3, solver=SolverSettings(refinement=True))
         sim = Simulation(model, cfg=cfg)
         sim.step()

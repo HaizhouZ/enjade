@@ -12,12 +12,13 @@ from hypothesis.stateful import (
     rule,
     run_state_machine_as_test,
 )
-from solver_helpers import seed_crack, seed_section
+from solver_helpers import rejected_edit, seed_crack, seed_section
 
-from enjade import Simulation
+from enjade import BondedSheets, Simulation, SimulationCfg, STFLIPCfg, STFLIPSettings
+from enjade.contact import remap
 from enjade.model.opening import OpeningConflict
 
-from .scenes import solids
+from .scenes import fluid_scene, solids
 
 
 def weights(w):
@@ -97,12 +98,8 @@ class Edits(RuleBasedStateMachine):
 
     def rejected_joint(self, env):
         # This split falls just short of the central node within the mesh self-contact clearance.
-        top, world, graph = self.sim.topology, self.sim.worlds[env], self.sim.graph
-        before, count = world.positions("rod"), len(top.events)
-        with pytest.raises(OpeningConflict):
-            seed_section(top, 5, .999, gap=.004, env_id=env)
-        assert self.sim.worlds[env] is world and self.sim.graph is graph and len(top.events) == count
-        np.testing.assert_array_equal(world.positions("rod"), before)
+        with rejected_edit(self.sim, None, OpeningConflict, env):
+            seed_section(self.sim.topology, 5, .999, gap=.004, env_id=env)
 
     @invariant()
     def valid(self):
@@ -161,3 +158,60 @@ def test_damage_edit_history():
     assert all(not s.energy.any() for s in states.values())
     with pytest.raises(RuntimeError, match="fracture"):
         sim.capture_run()
+
+
+@pytest.mark.parametrize("stage", ["coupling", "capture", "bonds", "mixed", "water", "wall"])
+def test_edit_publication(stage, monkeypatch):
+    """Fail after staging a candidate, then retry the identical edit on the old world."""
+    scene = fluid_scene("mixed") if stage == "wall" else solids(stage == "mixed")
+    if stage == "water":
+        settings = STFLIPSettings((.4, .4, .4), .001, .01, .005, .001, dynamic_topology=True)
+        scene.fluids["water"] = STFLIPCfg(positions=[[.24, .24, .26]], settings=settings)
+    sim = Simulation(scene, cfg=SimulationCfg(dt=.001) if stage != "wall" else None)
+    sim.enable_graph()
+    sim.step()
+    w, bonds = sim.world, scene.fem
+    if bonds:
+        layout, peak = bonds._layout, bonds.peak
+    if w.flow:
+        handle = w.flow.handle
+    if stage == "capture":
+        target = sim, "enable_graph"
+    elif stage == "coupling":
+        target = remap, "restore_coupling"
+    elif w.flow:
+        target = type(w.flow), "_restore_flow"
+    else:
+        target = BondedSheets, "rebind"
+    original = getattr(*target)
+
+    def fail(*args, **kwargs):
+        if stage in ("bonds", "mixed"):
+            original(*args, **kwargs)
+            assert args[0].bound is not w and args[0]._layout is not layout
+        elif w.flow:
+            assert args[0].world is not w
+        else:
+            assert sim.world is not w
+        raise RuntimeError("failed staged edit")
+
+    def split():
+        if stage == "wall":
+            return seed_section(sim.topology, 4, gap=.004)
+        return seed_crack(sim.topology, [.237, .24, .22], [1, 0, .4], gap=.0015, material="fem")
+
+    with monkeypatch.context() as patch, rejected_edit(sim, "failed staged edit", RuntimeError):
+        patch.setattr(*target, fail)
+        split()
+    if bonds:
+        assert bonds.bound is w and bonds._layout is layout and bonds.peak is peak
+    if w.flow:
+        assert sim.flow.world is w and sim.flow.handle is handle
+    sim.step()
+    assert split() and len(sim.topology.events) == 1
+    assert sim.world is not w and (not bonds or bonds.bound is sim.world)
+    sim.step()
+    if w.flow:
+        assert sim.flow.world is sim.world and sim.flow.check()[3] == 3
+        sim.reset()
+        assert sim.flow.check()[3] == 0 and (not bonds or not bonds.peak.any())

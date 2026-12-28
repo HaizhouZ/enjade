@@ -215,11 +215,12 @@ def _override_grid_cell(monkeypatch, cell, *, query_warps=None):
     monkeypatch.setattr(search, "grid_plan", plan)
 
 
-def _grid_layers():
+def _grid_layers(n=33):
     from enjade.model.mesh import grid
     from enjade.model.scene import Model
 
-    a, fa = grid((-0.16, -0.16, 0.2), 33, 0.32, alternating=False)
+    half = .005 * (n - 1)
+    a, fa = grid((-half, -half, 0.2), n, 2 * half, alternating=False)
     b, fb = grid((-0.014, -0.014, 0.24), 4, 0.03, alternating=False)
     q = np.vstack((a.numpy(), b.numpy()))
     model = Model.mesh(q, np.vstack((fa.numpy(), fb.numpy() + len(a))), collision_thickness=0.0005)
@@ -297,12 +298,13 @@ def test_grid_bin_coverage(monkeypatch, cell, warps):
     assert all(row[0] for row in report["anchor_keys"])
 
 
-@pytest.mark.parametrize("cell", [None, 1e-4, 1.0])
-def test_live_grid_dirty_edge_ownership(monkeypatch, cell):
+@pytest.mark.parametrize("cell,n", [(None, 33), (1e-4, 33), (1.0, 33), (None, 129)])
+def test_live_grid_dirty_edge_ownership(monkeypatch, cell, n):
     # Distant copies exceed the shared table budget. Exercise bins, wide and spill.
     if cell is not None:
         _override_grid_cell(monkeypatch, cell)
-    model, q, split = _grid_layers()
+    # The larger mesh puts edge leaf indices in the upper half of uint16.
+    model, q, split = _grid_layers(n)
     q[split:, 2] = 0.2014
     sim = _audited_grid(model, cache_slack=0.0002)
     poses = [q, q + np.array([1.0, 1.0, 0.0], dtype=np.float32)]

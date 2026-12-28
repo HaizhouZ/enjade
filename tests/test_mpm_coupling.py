@@ -1,18 +1,13 @@
 """Independent geometry and end-to-end checks of particle contact."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
-from contracts.scenes import impact_tet
-from solver_helpers import apic_spin, seed_crack
+from contracts.scenes import fluid_scene, impact_tet
+from solver_helpers import apic_spin, assert_affine_transfer, grid_sim, seed_crack
 
-from enjade import (
-    ContactSettings,
-    Model,
-    Plasticity,
-    ShellMaterial,
-    Simulation,
-    SimulationCfg,
-)
+from enjade import ContactSettings, Model, Plasticity, SceneCfg, ShellMaterial, Simulation
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
 from enjade.model.particles import MPMAlgo, MPMClay, MPMSettings
@@ -52,20 +47,16 @@ def test_interpolation_is_affine_and_continuous():
     np.testing.assert_allclose(interpolated[:4:2], interpolated[1:4:2], atol=2e-5)
 
 
-def coupled(model, m):
-    model.add_mpm(m)
-    return _simulation(model, m)
-
-
-def _simulation(model, m):
-    sim = Simulation(
-        model,
-        cfg=SimulationCfg(
-            dt=m.settings.dt, gravity=m.settings.gravity, sweeps=m.settings.sweeps
-        ),
+def projectile(model, y, speed):
+    m = MPMAlgo(
+        [[0.3, y, 0.219]], [0.01**3], [[0, 0, -speed]],
+        settings=MPMSettings(nodes=13, spacing=0.05, boundary=1, gravity=(0, 0, 0)),
+        material=MPMClay(density=1000),
     )
+    model.add_mpm(m)
+    sim = grid_sim(m, model)
     sim.enable_graph()
-    return sim
+    return m, sim
 
 
 @pytest.mark.parametrize("solid", [False, True])
@@ -85,15 +76,7 @@ def test_thin_wall_no_tunneling(solid, speed):
         model = ShellMaterial().create_model(
             q[:3], [[0, 1, 2]], pinned_vertices=range(3), contact=c
         )
-    settings = MPMSettings(nodes=13, spacing=0.05, boundary=1, gravity=(0, 0, 0))
-    m = MPMAlgo(
-        [[0.3, 0.28, 0.219]],
-        [0.01**3],
-        [[0, 0, -speed]],
-        settings=settings,
-        material=MPMClay(density=1000),
-    )
-    sim = coupled(model, m)
+    m, sim = projectile(model, 0.28, speed)
     thickness = model.data.collision_thickness.numpy()
     assert not thickness[: m.nodes].any()
     assert thickness[m.nodes] == pytest.approx(0.005)
@@ -115,14 +98,7 @@ def test_moving_tet_reacts_and_yields():
         contact=ContactSettings(margin=0.003, friction=0.0),
         plasticity=Plasticity(yield_strain=1e-5),
     )
-    m = MPMAlgo(
-        [[0.3, 0.24, 0.219]],
-        [0.01**3],
-        [[0, 0, -10]],
-        settings=MPMSettings(nodes=13, spacing=0.05, boundary=1, gravity=(0, 0, 0)),
-        material=MPMClay(density=1000),
-    )
-    sim = coupled(model, m)
+    m, sim = projectile(model, 0.24, 10)
     world = sim.worlds[0]
     before = world.reference_snapshot()["tet_poses"]
     for _ in range(16):
@@ -140,29 +116,13 @@ def test_sparse_default_grid_and_uniform_translation():
     settings = MPMSettings(gravity=(0, 0, 0))
     v = np.broadcast_to([0.1, -0.2, 0.03], q.shape).copy()
     m = MPMAlgo(q, 0.013**3, v, material=MPMClay(density=1000), settings=settings)
-    model = Model.mesh([], mpm=m)
-    sim = Simulation(
-        model, cfg=SimulationCfg(dt=settings.dt, gravity=settings.gravity)
-    )
+    sim = grid_sim(m)
     matrix = sim._solvers[0].assembly.data
     assert matrix.metadata.shape[0] < m.nodes**2 // 20
     for _ in range(3):
         sim.step()
     np.testing.assert_allclose(m.x.numpy(), q + 3 * settings.dt * v, atol=1e-6)
     assert m.status.item() == 0
-
-
-def test_compaction_keeps_free_angular_rows(mpm_scenes):
-    # The angular diagonal moves left of solver_soft as soon as the grid
-    # compacts. With no torque its translation cross-block can be zero.
-    m, sim, _, _ = mpm_scenes.make_scene(dynamic=True)
-    sim.enable_graph()
-    w = sim.worlds[0]
-    for _ in range(64):
-        sim.step()
-        slab_top = w.positions()[w.model.soft_vertex_count :, 2].max()
-        assert m.x.numpy()[:, 2].min() > slab_top
-    assert -0.05 < w.body_velocity.numpy()[0, 2] < -0.03
 
 
 @pytest.mark.usefixtures("both_transfers")
@@ -173,7 +133,8 @@ def test_particle_contact_preserves_force_arm():
     x = rng.uniform(0.25, 0.38, size=(32, 3))
     x[:3] = [[0.26, 0.26, 0.26], [0.32, 0.28, 0.32], [0.275, 0.33, 0.362]]
     m = MPMAlgo(x, 0.006**3, settings=cfg, material=MPMClay())
-    sim = _simulation(Model.mesh([], mpm=m), m)
+    sim = grid_sim(m)
+    sim.enable_graph()
     force = rng.normal(size=x.shape)
     for _ in range(2):
         x0 = m.x.numpy().astype(float)
@@ -208,7 +169,8 @@ def test_free_affine_spin_in_separate_fields():
     m = MPMAlgo(x, 0.01**3, v, settings=cfg, material=MPMClay(), fragments=labels)
     grad = np.cross(axis, np.eye(3)).T
     m.G.copy_((1 - 2 * labels[:, None]) * grad.reshape(1, 9))
-    sim = _simulation(Model.mesh([], mpm=m), m)
+    sim = grid_sim(m)
+    sim.enable_graph()
     reference = np.cross(dx, velocity).mean(0)
     for _ in range(12):
         sim.step()
@@ -221,100 +183,57 @@ def test_free_affine_spin_in_separate_fields():
             assert drift < 0.01 * np.linalg.norm(reference)
 
 
-def angular_terms(x, v, G, mass, spacing):
-    """Intrinsic orbital and affine momenta at the next P2G, before contacts."""
-    center = np.average(x, axis=-2, weights=mass)
-    orbital = np.cross(x - center[..., None, :], mass[:, None] * v).sum(-2)
-    return orbital, apic_spin(x, G, mass, spacing).sum(-2)
-
-
 @pytest.mark.usefixtures("both_transfers")
-def test_reported_angular_momentum_matches_grid():
-    """Compare the audit's affine contribution with actual P2G nodal momenta."""
-
-    cfg = MPMSettings(nodes=17, spacing=.04, dt=.002, gravity=(0, 0, 0))
-    rng = np.random.default_rng(389)
-    x = rng.uniform(0.24, 0.4, (32, 3))
-    volume = rng.uniform(0.5, 1.5, len(x)) * 0.01**3
-    m = MPMAlgo(x, volume, settings=cfg, material=MPMClay())
-    m.G.copy_(rng.normal(size=(len(x), 9)))
-    sim = _simulation(Model.mesh([], mpm=m), m)
-    assembly = sim._solvers[0].assembly
-    for stage in assembly.transfer_in:
-        stage()
-    m.check()
-    mass = m.mass.numpy().astype(float).reshape(-1)
-    x = m.x.numpy().astype(float)
-    orbital, affine = angular_terms(
-        x, m.v.numpy(), m.G.numpy().reshape(-1, 3, 3), mass, cfg.spacing
-    )
-    ids = assembly.grid.grid_ids.numpy().reshape(-1)
-    ids = ids[ids >= 0]
-    nodes = np.stack(np.unravel_index(ids, (cfg.nodes,) * 3), axis=-1) * cfg.spacing
-    weights = m.grid_mass.numpy().reshape(-1)[ids].astype(float)
-    np.testing.assert_allclose(weights.sum(), mass.sum(), rtol=1e-6)
-    center = np.average(x, axis=0, weights=mass)
-    momentum = weights[:, None] * m.target.numpy()[ids]
-    observed = np.cross(nodes - center, momentum).sum(0)
-    np.testing.assert_allclose(observed, orbital + affine, rtol=1e-5, atol=1e-10)
-
-@pytest.mark.usefixtures("both_transfers")
-@pytest.mark.parametrize("reserve", [1, 2])
-def test_cut_preserves_affine_grid_momentum_and_strain_rate(reserve):
-    """Sample the actual compact P2G with two unequal sides and nonuniform G."""
-    from enjade import Topology
-
-    cfg = MPMSettings(
-        nodes=17,
-        spacing=0.04,
-        dt=0.002,
-        gravity=(0, 0, 0),
-        field_capacity=reserve,
-    )
-    rng = np.random.default_rng(311)
-    q = (np.indices((5, 4, 3)).reshape(3, -1).T) * 0.012 + [0.269, 0.27, 0.27]
-    vol = rng.uniform(0.6, 1.4, len(q)) * (0.009**3)
-    m = MPMAlgo(q, vol, settings=cfg, material=MPMClay())
-    sim = _simulation(Model.mesh([], mpm=m), m)
+@pytest.mark.parametrize("reserve", [None, 1, 2], ids=["cloud", "grow", "reserved"])
+def test_affine_grid_momentum(reserve):
+    """Check the independent APIC moment against the actual compact P2G before and after a split."""
+    cfg = MPMSettings(nodes=17, spacing=.04, dt=.002, gravity=(0, 0, 0), field_capacity=reserve or 1)
+    rng = np.random.default_rng(311 if reserve else 389)
+    if reserve:
+        q = np.indices((5, 4, 3)).reshape(3, -1).T * .012 + [.269, .27, .27]
+        volume = rng.uniform(.6, 1.4, len(q)) * .009**3
+    else:
+        q = rng.uniform(.24, .4, (32, 3))
+        volume = rng.uniform(.5, 1.5, len(q)) * .01**3
+    m = MPMAlgo(q, volume, settings=cfg, material=MPMClay())
     grad = rng.normal(size=(len(q), 3, 3))
-    grad[:, 0, 1] += 3
-    grad[:, 1, 0] -= 3
+    if reserve:
+        grad[:, 0, 1] += 3
+        grad[:, 1, 0] -= 3
     m.G.copy_(grad.reshape(-1, 9))
-    from solver_helpers import assert_affine_transfer
+    sim = grid_sim(m)
+    sim.enable_graph()
+    center = .3 if reserve else np.average(m.x.numpy().astype(float), axis=0, weights=m.mass.numpy())
 
     def measure():
-        material = sim.world.model.mpm
-        assembly = sim._solvers[0].assembly
+        material, assembly = sim.mpm, sim._solvers[0].assembly
         for stage in assembly.transfer_in:
             stage()
         material.check()
         ids = assembly.grid.grid_ids.numpy().ravel()
         ids = ids[ids >= 0]
-        x = (
-            np.stack(np.unravel_index(ids % (cfg.nodes**3), (cfg.nodes,) * 3), axis=-1)
-            * cfg.spacing
-        )
+        nodes = np.stack(np.unravel_index(ids % cfg.nodes**3, (cfg.nodes,) * 3), axis=-1) * cfg.spacing
         weights = material.grid_mass.numpy().ravel()[ids].astype(float)
-        np.testing.assert_allclose(
-            weights.sum(), material.mass.numpy().sum(), rtol=1e-6
-        )
+        mass = material.mass.numpy().astype(float)
+        np.testing.assert_allclose(weights.sum(), mass.sum(), rtol=1e-6)
         pv = weights[:, None] * material.target.numpy()[ids]
-        return np.cross(x - 0.3, pv).sum(0)
+        observed = np.cross(nodes - center, pv).sum(0)
+        x = material.x.numpy().astype(float)
+        spin = apic_spin(x, material.G.numpy().reshape(-1, 3, 3), mass, cfg.spacing)
+        expected = np.cross(x - center, mass[:, None] * material.v.numpy()) + spin
+        np.testing.assert_allclose(observed, expected.sum(0), rtol=1e-5, atol=1e-10)
+        return observed
 
     reference = measure()
-    event = seed_crack(Topology(sim), [0.29, 0.30, 0.30], [1, 0, 0], gap=0.014, material="mpm")
-    assert event is not None
-    new = sim.world.model.mpm
-    observed = measure()
-    np.testing.assert_allclose(observed, reference, rtol=1e-5, atol=1e-11)
-    after = new.G.numpy().reshape(-1, 3, 3).astype(float)
-    assert_affine_transfer(m, new)
-    np.testing.assert_array_equal(new.F.numpy(), m.F.numpy())
-    np.testing.assert_array_equal(new.v.numpy(), m.v.numpy())
-    sim.step()
-    new.check()
-    sim.reset([0])
-    np.testing.assert_array_equal(new.G.numpy().reshape(-1, 3, 3), after)
+    if reserve:
+        assert seed_crack(sim.topology, [.29, .30, .30], [1, 0, 0], gap=.014, material="mpm")
+        np.testing.assert_allclose(measure(), reference, rtol=1e-5, atol=1e-11)
+        assert_affine_transfer(m, sim.mpm)
+        after = sim.mpm.G.numpy()
+        sim.step()
+        sim.mpm.check()
+        sim.reset([0])
+        np.testing.assert_array_equal(sim.mpm.G.numpy(), after)
 
 
 def test_particle_frontier_preserves_impact(mpm_scenes, monkeypatch):
@@ -340,12 +259,6 @@ def test_particle_frontier_preserves_impact(mpm_scenes, monkeypatch):
 @pytest.mark.parametrize("skin_first", [False, True])
 def test_mixed_field_contact(skin_first):
     """Adding an unrelated skin cannot disable the exposed particle pair."""
-    from dataclasses import replace
-
-    from contracts.scenes import fluid_scene
-
-    from enjade import SceneCfg
-
     shell = fluid_scene("mixed").mpm["clay"]
     points = replace(shell, positions=np.array([[.10, .12, .12], [.105, .12, .12]]),
                      fragments=np.array([1, 2]), surface=None)

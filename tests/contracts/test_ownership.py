@@ -5,12 +5,14 @@ from functools import partial
 from types import FunctionType, MemberDescriptorType, MethodType
 from weakref import ReferenceType
 
+import numpy as np
 import pytest
+from cuda.bindings import driver
 from solver_helpers import box, seed_section
 
 from enjade import CudaRod, Simulation, SimulationCfg
 
-from .scenes import make, mixed, solids, strand
+from .scenes import make, mixed, pinned_strand, solids
 
 
 def references(obj):
@@ -83,26 +85,71 @@ def check(sim):
     assert not problems, "\n".join(problems)
 
 
+def graph_storage(sim):
+    # Allocation IDs detect address recycling without keeping the buffers alive.
+    data = sim._solvers[0].assembly.data
+    bindings = []
+    for tensor in (sim._status, data.rows, data.forces, getattr(data, "active", None)):
+        if tensor is None or not tensor.numel():
+            continue
+        pointer = tensor.data_ptr()
+        code, base, length = driver.cuMemGetAddressRange(pointer)
+        assert code == driver.CUresult.CUDA_SUCCESS
+        size = tensor.numel() * tensor.element_size()
+        assert int(base) <= pointer <= int(base) + length - size
+        code, key = driver.cuPointerGetAttribute(driver.CUpointer_attribute.CU_POINTER_ATTRIBUTE_BUFFER_ID, pointer)
+        assert code == driver.CUresult.CUDA_SUCCESS
+        bindings.append((pointer, size, int(key)))
+    return bindings
+
+
+def replay(owner):
+    sim = owner if isinstance(owner, Simulation) else owner.simulation
+    storage = graph_storage(sim)
+    owner.step()
+    assert graph_storage(sim) == storage
+    check(sim)
+
+
 @pytest.mark.parametrize("scene", [mixed, solids])
 def test_ownership(scene):
     model = scene()
     if model.obstacles:
         model.obstacles = (box(mode="static"),)
-    sim = Simulation(model, cfg=SimulationCfg(dt=0.002 if model.fluids else 0.001))
+    cfg = SimulationCfg(dt=.002 if model.fluids else .001)
+    model = model.to_model(cfg)
+    sim, peer = Simulation(model, cfg=cfg), Simulation(model, cfg=cfg)
+    if model.bonded:
+        assert sim.world.bonds.bound is sim.world and peer.world.bonds.bound is peer.world
+        assert model.bonded.bound is None
+        sim.world.set_forces([0, 0, .001], material="rod")
+    assert sim.mpm.x.data_ptr() != peer.mpm.x.data_ptr()
+    initial = {name: peer.positions(name) for name in model.assets}
     sim.enable_graph()
-    sim.step()
-    check(sim)
+    replay(sim)
     assert seed_section(sim.topology, 0, gap=.004)
     check(sim)
+    for name, before in initial.items():
+        np.testing.assert_array_equal(peer.positions(name), before)
 
 
-def test_standalone_controller_stays_outside_world():
-    rod = CudaRod(strand(), 0.002, contact=True)
-    rod.step()
-    check(rod.simulation)
-    seed_section(rod, 5, gap=0.004)
-    rod.step()
-    check(rod.simulation)
+@pytest.mark.parametrize("fraction", [0., .5])
+def test_standalone_controller_stays_outside_world(fraction):
+    strand = pinned_strand()
+    rod = CudaRod(strand, .002, contact=True)
+    load = np.zeros_like(strand.x)
+    load[10, 0] = .01
+    rod.set_load(forces=load, torques=load * .01, gravity=0)
+    mass = rod.mass.sum()
+    replay(rod)
+    assert seed_section(rod, 10, fraction, gap=.0018)
+    assert rod.rods[0].pinned[0] and not rod.rods[1].pinned[0]
+    np.testing.assert_allclose(rod.forces.sum(0), load.sum(0))
+    np.testing.assert_allclose(rod.torques.sum(0), load.sum(0) * .01)
+    assert rod.mass.sum() == pytest.approx(mass)
+    replay(rod)
+    rod.download()
+    assert np.isfinite(rod.fit_error)
 
 
 def test_mesh_ownership():

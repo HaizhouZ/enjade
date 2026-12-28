@@ -65,7 +65,7 @@ class MPMAssemblyAlgo(AssemblyAlgo):
         self.numeric_workers = 0 if grid_only else budget.workers(nodes, 16)
         if not grid_only:
             self.call_numeric = gpu.BoundLaunch(
-                kernels.numeric(width),
+                kernels.numeric(width, self.material.reinforced),
                 *self._body_inputs(contacts=False),
                 self.body.diagonal.as_cute(5) if width == 12 else None,
                 self.body.rhs.as_cute(2) if width == 12 else None,
@@ -155,7 +155,7 @@ class MPMAssemblyAlgo(AssemblyAlgo):
         self.call_columns = self.solid_grid.columns
         if m.fem_count:
             self._fem_diagonal = gpu.BoundLaunch(
-                kernels.bulk_diagonal,
+                kernels.bulk_diagonal(self.material.reinforced),
                 self.data.forces.as_cute(1), self.data.factors.as_cute(1),
                 self.data.inverse.as_cute(1), self.data.rhs.as_cute(0),
                 self.grid.grid_ids.as_cute(0), self.grid.layout.as_cute(0),

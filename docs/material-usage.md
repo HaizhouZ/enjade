@@ -1,10 +1,9 @@
-# Cloth, shell, rod, fiber and ABD materials
+# Cloth, shell, rod and ABD materials
 
 ## Creating a material scene
 
 Pass a `SceneCfg` to `Simulation` to combine cloth, FEM, rods, MPM and water.
-Build the current CUDA modules with
-`cmake --build build/cmake --target rod cohesion mpm_grid stflip`.
+Follow the [build guide](build.md) to compile the CuTe kernels.
 
 ```python
 import numpy as np
@@ -341,7 +340,7 @@ for history and field assignment.
 ## Paper interfaces and fracture
 
 The [solid examples](../examples/solid_materials.py) save trajectories
-in a new output directory. The carton uses a fiber-reinforced shell.
+in a new output directory. The carton uses a `FibericFEM` shell.
 The beam cases compare elastic and J2 plastic responses under the same load.
 
 ```sh
@@ -365,7 +364,7 @@ A stress-initiated mesh fracture or tear is confined to the connected
 component of the failed element. A disconnected piece outside the cut keeps its position and
 velocity.
 
-For FEM, fiber shells and CUDA rods, external nodal forces stay on their
+For FEM (including `FibericFEM`) and CUDA rods, external nodal forces stay on their
 original material points. A cut between two nodes gives the new tips zero
 point load. Copies of a node on the fracture surface share its force in proportion to
 their new masses. The same rule applies to rod couples. For a nodal
@@ -379,7 +378,7 @@ On a partially clamped piece both the current pose and the target of each
 clamp stay fixed during opening. One-sided clamping puts the entire gap
 on the other half of a through cut. With grips on opposite sides,
 a harmonic displacement field extends the lip motion to the clamps in
-material space. This applies to triangle shells, fiber shells and tets.
+material space. This applies to ordinary and reinforced triangle shells and tets.
 An imposed gap still changes strain and can trigger plastic flow.
 An energy-driven edge tear stops at a clamped vertex. A fully prescribed
 component retains its prescribed-motion behavior, including the opening
@@ -520,7 +519,7 @@ For J2 tetrahedra, `Topology(sim).fracture(plastic_limit=...)` tests
 accumulated equivalent plastic strain. Through fractures can specify
 `minimum_span` in metres to limit refinement.
 
-Use `FiberMaterial.box()` for all cartons. The FEM shell vertices carry
+Use `FibericFEM().box(size)` for cartons. The FEM shell vertices carry
 the displacement degrees of freedom. The two reinforcement directions
 are part of the in-plane constitutive law. Creases use shell hinges.
 The model does not resolve individual fibers or corrugations.
@@ -560,30 +559,24 @@ reset rebinds automatically. The constructor `BondedSheets(material, q, tri,
 gap=.003, law=law)` also builds a flat pair. Import both `BondedSheets` and
 `CohesiveLaw` directly from `enjade`.
 
-The built-in interface law evaluates traction and damage on CUDA. Rebuild
-with `cmake --build build/cmake --target cohesion` in a configured checkout.
 Use `CohesiveLaw` for bilinear traction and damage. The GPU retains history
 across steps and publishes it on demand. In a managed scene, `layer.peak`
 is a read-only snapshot. Assign a complete finite, nonnegative array with
 `layer.peak = values` to replace the device history. Use `layer.response(x)` for a
 double-precision CUDA query without committing damage.
-See [equations and transfer limits](math/shell-cohesion.md) and the
-[carton test](records/solid-status.md#分层壳与混合切割).
+See [equations and transfer limits](math/shell-cohesion.md).
 
 ## Rope, carton and plasticity
 
-For reinforced FEM shells, stress-based J2 plasticity
-and runtime cuts, see the [material and fracture guide](records/solid-fracture.md).
-
 ```python
 import numpy as np
-from enjade import FiberMaterial, Plasticity, RodMaterial, Simulation
+from enjade import FibericFEM, Plasticity, RodMaterial, Simulation
 
 flow = Plasticity(yield_strain=0.01, yield_angle=0.04, rate=50)
 rod = RodMaterial(radius=0.004, young=2e6, shear=2e5, density=750)
 line = np.linspace([0, 0, 0.25], [0.2, 0, 0.25], 12)
 rope = rod.create_model(line, pinned=[0], plasticity=flow)
-paper = FiberMaterial(young=1e6, longitudinal=5e6, transverse=1e6,
+paper = FibericFEM(young=1e6, longitudinal=5e6, transverse=1e6,
                       bending_modulus=0.002)
 carton = paper.box([0.15, 0.15, 0.12], origin=[0, 0, 0.03],
                    planes=[[0, 0, 1, 0]], plasticity=flow)
@@ -608,13 +601,19 @@ The second axis is perpendicular in the rest plane. Each fiber adds
 $Et(\|Fa\|^2-1)^2/8$ per rest area with extra modulus $E$ in Pa, thickness
 $t$ and unit material direction $a$. Assembly uses its exact force and
 a positive semidefinite Gauss–Newton tangent. Setting both moduli to zero
-disables reinforcement. The carton shares vertices along all seams, with
+disables reinforcement. The solver selects a precompiled FEM kernel when
+binding each material plan. If any triangle has a positive reinforcement
+modulus, the kernel reads both moduli per triangle. Ordinary triangles
+in the same plan keep zero reinforcement. After calling
+`world.update_material()`, call `sim.reset()` to rebind the plan.
+
+The carton shares vertices along all seams, with
 vertical wall fibers and X-oriented base fibers. Use `closed=True` for a
 lid. Specify plate rigidity separately to represent stiff paperboard.
 Very soft panels may buckle and fold under their own weight.
 
-Pass `plasticity=flow` to `Model.mesh` (including tets), shell, fiber or
-rod construction. Omit the law for elasticity. Each accepted step relaxes
+Pass `plasticity=flow` to `Model.mesh` (including tets), shells (including
+`FibericFEM`) or rods. Omit the law for elasticity. Each accepted step relaxes
 the excess of each absolute principal log stretch over `yield_strain`
 by a fraction $1-\exp(-\mathrm{rate}\,dt)$. Hinge rest angles use the
 same rule with wrapped signed differences and `yield_angle` in radians.
@@ -628,17 +627,22 @@ The live inverse rest matrices and angles belong to each world.
 initial model and law. Use `reference_snapshot()` for live history.
 Independent meshes use the native Hybrid DAT path with unit coordinates.
 Use native FEM without PD cloth or a fixed coarse basis for plasticity.
-See [measurements and controls](records/solid-fracture.md#rod-paperboard-and-fem).
+
+For tetrahedra, `Plasticity(yield_stress=1000, hardening=3000)` selects
+multiplicative J2 plasticity with linear isotropic hardening. The radial
+return preserves the determinant of the plastic deformation. Inspect
+`world.reference_snapshot()["equivalent_plastic_strain"]` for accumulated
+strain. The parameters are illustrative.
 
 ### Directional paper and cutting
 
 ```python
-from enjade import FiberMaterial, Plasticity
+from enjade import FibericFEM, Plasticity
 from enjade import Topology
 
 law = Plasticity(fiber_yield=(.02, .06), yield_angle=.12,
                  crease_softening=1.5, rate=80.)
-paper = FiberMaterial(longitudinal=5e6, transverse=1e6,
+paper = FibericFEM(longitudinal=5e6, transverse=1e6,
                       bending_modulus=.002)
 carton = paper.box([.15, .15, .12], plasticity=law)
 ```
