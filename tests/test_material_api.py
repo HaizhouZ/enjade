@@ -12,6 +12,8 @@ from enjade import (
     PlaneCfg,
     SceneCfg,
     ShellMaterial,
+    SolidCfg,
+    SolidMaterial,
     TriangleMeshCfg,
 )
 from enjade.common.runtime import Tensor
@@ -21,6 +23,40 @@ from enjade.model.cloth import rectangular_cloth_mesh
 def _host(value):
     """Explicit export for the independent host-side oracle."""
     return value.numpy() if isinstance(value, Tensor) else value
+
+
+class SolidApiChecks(unittest.TestCase):
+    def setUp(self):
+        self.q = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, -2]], np.float32)
+        self.cells = np.array([[0, 1, 2, 3], [0, 2, 1, 4]], np.int32)
+
+    def test_incident_volumes_and_explicit_mass_agree(self):
+        material = SolidMaterial(density=24, young=1800, poisson=0.2, damping=0.01)
+        solid = material.create_model(self.q, self.cells, pinned_vertices=[0])
+        expected = np.array([3, 3, 3, 1, 2], np.float32)
+        np.testing.assert_allclose(_host(solid.data.particle_mass), expected)
+        explicit = Model.mesh(self.q, tets=self.cells, mass=expected,
+                              solid=(1800, 0.2, 0.01), pinned=[0])
+        for key in ("particle_mass", "particle_flags", "tet_materials", "tri_indices"):
+            np.testing.assert_array_equal(_host(getattr(solid.data, key)), _host(getattr(explicit.data, key)))
+        self.assertEqual(len(solid.data.tri_indices), 6)
+        self.assertEqual(SolidMaterial(**material.to_dict()), material)
+
+    def test_density_and_scale(self):
+        for scale, density in ((1, 24), (2, 12)):
+            cfg = SolidCfg(vertices=self.q * scale, tets=self.cells, material=SolidMaterial(density=density))
+            model = SceneCfg(solids={"piece": cfg}).to_model()
+            self.assertEqual(model.vertex_slice("piece"), slice(0, 5))
+            self.assertAlmostEqual(float(_host(model.data.particle_mass).sum()), density * scale**3 / 2)
+
+    def test_invalid_solid(self):
+        for density in (0, -1, np.nan, np.inf, True):
+            with self.assertRaises(ValueError):
+                SolidMaterial(density=density)
+        for cells in (self.cells.astype(float), [[0, 1, 2, 2**32 + 3]],
+                      [[0, 1, 2, 4]], [[0, 1, 2, 3]], [[0, 1, 2, 5]]):
+            with self.assertRaises(ValueError):
+                SolidMaterial().create_model(self.q, cells)
 
 
 class ShellApiChecks(unittest.TestCase):

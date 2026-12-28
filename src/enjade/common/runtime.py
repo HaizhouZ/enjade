@@ -13,7 +13,7 @@ import re
 import socket
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
@@ -59,9 +59,52 @@ def _storage_kernels():
     }
 
 
+class CudaExecutionError(RuntimeError):
+    """A device execution fault requiring a CUDA worker restart."""
+
+    def __init__(self, operation, code):
+        self.operation = operation
+        self.code = int(code)
+        super().__init__(f"CUDA execution error {self.code} reported by {operation}")
+
+
+# CUDA driver_types.h marks these errors as requiring process restart.
+# Launch configuration, resource and ordinary argument errors are recoverable.
+_FATAL_CUDA_ERRORS = frozenset(
+    int(code)
+    for code in (
+        cudart.cudaError_t.cudaErrorContained,
+        cudart.cudaError_t.cudaErrorIllegalAddress,
+        cudart.cudaError_t.cudaErrorLaunchTimeout,
+        cudart.cudaError_t.cudaErrorAssert,
+        cudart.cudaError_t.cudaErrorHardwareStackError,
+        cudart.cudaError_t.cudaErrorIllegalInstruction,
+        cudart.cudaError_t.cudaErrorMisalignedAddress,
+        cudart.cudaError_t.cudaErrorInvalidAddressSpace,
+        cudart.cudaError_t.cudaErrorInvalidPc,
+        cudart.cudaError_t.cudaErrorLaunchFailure,
+        cudart.cudaError_t.cudaErrorTensorMemoryLeak,
+        cudart.cudaError_t.cudaErrorMpsClientTerminated,
+        cudart.cudaError_t.cudaErrorExternalDevice,
+    )
+)
+
+
+def _check_execution_error(operation, code):
+    if int(code) in _FATAL_CUDA_ERRORS:
+        raise CudaExecutionError(operation, code)
+
+
+def raise_cuda_error(operation, code):
+    """Report a nonzero cudaError_t returned by a native solver entry."""
+    _check_execution_error(operation, code)
+    raise RuntimeError(f"{operation} failed with CUDA error {code}")
+
+
 def _cuda(function, *args):
     result = function(*args)
     if int(result[0]) != 0:
+        _check_execution_error(getattr(function, "__name__", type(function).__name__), result[0])
         raise RuntimeError(f"CUDA call failed: {result[0]}")
     return result[1] if len(result) == 2 else result[1:]
 
@@ -79,7 +122,7 @@ class Device:
 
 
 _gpu_lock_mutex = Lock()
-_gpu_process_locks: dict[str, object] = {}
+_gpu_process_locks: dict[str, ExitStack] = {}
 
 
 def gpu_pci_bus_id(device: str | Device | None = None) -> str:
@@ -89,13 +132,6 @@ def gpu_pci_bus_id(device: str | Device | None = None) -> str:
     if isinstance(raw, bytes):
         return raw.split(b"\x00", 1)[0].decode("ascii", errors="replace").strip().lower()
     return str(raw).split("\x00", 1)[0].strip().lower()
-
-
-def _release_lock_handle(handle) -> None:
-    if isinstance(handle, int):
-        os.close(handle)
-    else:
-        handle.close()
 
 
 def _acquire_file_lock(bus_id: str) -> int:
@@ -139,37 +175,29 @@ def acquire_gpu_process_lock(device: str | Device | None = None) -> str | None:
     with _gpu_lock_mutex:
         if bus_id in _gpu_process_locks:
             return bus_id
-        handle: object
-        try:
-            handle = _acquire_file_lock(bus_id)
-        except BlockingIOError:
-            raise RuntimeError(
-                f"GPU {bus_id} is already in use by another EnJade process. "
-                "Running multiple EnJade CUDA processes concurrently on the same GPU is disabled "
-                "(NVIDIA R580 driver cross-process CUDA Graph Xid 31 / CUDA 700 fault). "
-                "Use a single process with larger num_envs, assign a separate GPU via "
-                "CUDA_VISIBLE_DEVICES, or set ENJADE_ALLOW_MULTI_PROCESS=1 to override."
-            ) from None
-        except PermissionError:
-            # Multi-user Linux /tmp with fs.protected_regular: fall back to abstract socket.
-            if sys.platform != "linux":
-                raise
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        with ExitStack() as locks:
+            # The Linux socket spans TMPDIRs and users. Keep the file lock for
+            # older processes and for shared directories across network namespaces.
             try:
-                sock.bind(f"\0enjade-gpu-{bus_id}")
+                if sys.platform == "linux":
+                    sock = locks.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+                    sock.bind(f"\0enjade-gpu-{bus_id}")
+                try:
+                    fd = _acquire_file_lock(bus_id)
+                except PermissionError:
+                    if sys.platform != "linux":
+                        raise
+                else:
+                    locks.callback(os.close, fd)
             except OSError as exc:
-                sock.close()
-                if exc.errno == errno.EADDRINUSE:
-                    raise RuntimeError(
-                        f"GPU {bus_id} is already in use by another EnJade process. "
-                        "Running multiple EnJade CUDA processes concurrently on the same GPU is disabled "
-                        "(NVIDIA R580 driver cross-process CUDA Graph Xid 31 / CUDA 700 fault). "
-                        "Use a single process with larger num_envs, assign a separate GPU via "
-                        "CUDA_VISIBLE_DEVICES, or set ENJADE_ALLOW_MULTI_PROCESS=1 to override."
-                    ) from None
-                raise
-            handle = sock
-        _gpu_process_locks[bus_id] = handle
+                if not isinstance(exc, BlockingIOError) and exc.errno != errno.EADDRINUSE:
+                    raise
+                raise RuntimeError(
+                    f"GPU {bus_id} is already in use by another EnJade process. "
+                    "Use a single process with larger num_envs, assign a separate GPU via "
+                    "CUDA_VISIBLE_DEVICES, or set ENJADE_ALLOW_MULTI_PROCESS=1 to override."
+                ) from None
+            _gpu_process_locks[bus_id] = locks.pop_all()
         return bus_id
 
 
@@ -217,6 +245,13 @@ class _Allocation:
             self.address = 0
 
 
+# CUDA graphs store raw addresses. The graph, rather than the transient
+# capture callback, owns the allocations referenced by its commands.
+_capture_storage: ContextVar[set[_Allocation] | None] = ContextVar(
+    "vertex_capture_storage", default=None
+)
+
+
 def strides(shape):
     return _contiguous_strides(tuple(shape))
 
@@ -254,7 +289,13 @@ class Tensor:
     def is_contiguous(self):
         return self.numel() == 0 or all(size <= 1 or step == expected for size, step, expected in zip(self.shape, self.strides, strides(self.shape)))
 
+    def _retain_for_capture(self):
+        resources = _capture_storage.get()
+        if resources is not None:
+            resources.add(self._allocation)
+
     def data_ptr(self):
+        self._retain_for_capture()
         return self._allocation.address + self._offset
 
     def as_cute(self, leading_dim: int | None = None) -> cute.Tensor:
@@ -265,10 +306,33 @@ class Tensor:
             self._cute_views[leading_dim] = cute.runtime.from_dlpack(self).mark_layout_dynamic(
                 leading_dim=leading_dim
             )
+            # BoundLaunch can be constructed before capture and invoked
+            # without another call to Tensor.as_cute().
+            setattr(self._cute_views[leading_dim], "_vertex_allocation", self._allocation)
+        self._retain_for_capture()
         return self._cute_views[leading_dim]
 
+    @property
+    def cute_flat(self) -> cute.Tensor:
+        self._retain_for_capture()
+        return self._cute_flat
+
     @cached_property
+    def _cute_flat(self) -> cute.Tensor:
+        """Share a rank-one AOT descriptor across consumers of this exact view."""
+        # The same allocation can have multiple offsets, shapes and dtypes.
+        # Keep ownership local to the view, including after a solver rebind.
+        if self.strides == (1,):
+            return self.as_cute(0)
+        return self.view(-1).as_cute(0)
+
+    @property
     def cute_pointer(self) -> cute.Pointer:
+        self._retain_for_capture()
+        return self._cute_pointer
+
+    @cached_property
+    def _cute_pointer(self) -> cute.Pointer:
         """Expose the address of this view and keep its allocation alive."""
         dtype = cutlass.Boolean if self.dtype == "bool" else cutlass.dtype(self.dtype.capitalize())
         space = cute.AddressSpace.gmem if self.device.kind == "cuda" else cute.AddressSpace.generic
@@ -811,10 +875,17 @@ class BoundLaunch:
         return submit
 
     def __call__(self) -> None:
+        resources = _capture_storage.get()
+        if resources is not None:
+            for argument in self._arguments:
+                storage = getattr(argument, "_vertex_allocation", None)
+                if storage is not None:
+                    resources.add(storage)
         invoke, argv, status = self._launch_args()
         argv[-2] = current_stream().native_handle.getPtr()
         invoke(argv)
         if status.value:
+            _check_execution_error("AOT kernel launch", status.value)
             from cutlass.base_dsl.runtime.cuda import create_cuda_runtime_error
 
             raise create_cuda_runtime_error(status.value)
@@ -834,7 +905,10 @@ class BoundLaunch:
 
 
 @contextmanager
-def stream(value):
+def stream(value: Stream | int):
+    """Use an EnJade stream or borrow a caller-owned CUDA stream handle."""
+    if not isinstance(value, Stream):
+        value = Stream(handle=int(value))
     token = _active.set(value)
     try:
         yield
@@ -850,10 +924,6 @@ def memory_info():
     return _cuda(cudart.cudaMemGetInfo)
 
 
-def profiler(start):
-    _cuda(cudart.cudaProfilerStart if start else cudart.cudaProfilerStop)
-
-
 def is_current_stream_capturing():
     status = _cuda(cudart.cudaStreamIsCapturing, current_stream().cuda_stream)
     return int(status) != int(cudart.cudaStreamCaptureStatus.cudaStreamCaptureStatusNone)
@@ -863,7 +933,7 @@ def is_current_stream_capturing():
 def _graph_library():
     from enjade.aot.library import load_runtime
 
-    lib = load_runtime()[0]
+    lib = load_runtime()
     lib.vertex_graph_create.restype = ctypes.c_void_p
     lib.vertex_graph_destroy.argtypes = [ctypes.c_void_p]
     lib.vertex_graph_begin.argtypes = [ctypes.c_void_p, ctypes.c_int64]
@@ -879,8 +949,9 @@ def _graph_library():
     return lib
 
 
-def _graph_check(error):
+def _graph_check(error, operation="CUDA graph operation"):
     if error:
+        _check_execution_error(operation, error)
         raise RuntimeError(f"CUDA graph operation failed: {error}")
 
 
@@ -927,10 +998,23 @@ def _suspend_capture_gc():
                 gc.enable()
 
 
+# Child streams record conditional bodies only. Each capture owns its idle
+# streams, so sibling bodies can reuse them without joining world execution.
+_capture_streams: ContextVar[list[Stream] | None] = ContextVar("capture_streams", default=None)
+
+
+def conditional_stream() -> Stream | None:
+    """Defer child stream selection to capture when pooling is enabled."""
+    if os.environ.get("ENJADE_POOL_CAPTURE_STREAMS") == "1":
+        return None
+    return Stream()
+
+
 class Graph:
     """CUDA graph retaining its capture stream and resources."""
 
     def __init__(self):
+        acquire_gpu_process_lock("cuda")
         self.stream = Stream()
         self._library = _graph_library()
         self._graph = self._library.vertex_graph_create()
@@ -947,6 +1031,9 @@ class Graph:
     def capture(self):
         caller = current_stream()
         self.stream.wait_stream(caller)
+        token = _capture_streams.set([])
+        storage = set()
+        scope = _capture_storage.set(storage)
         try:
             with _suspend_capture_gc(), stream(self.stream):
                 _graph_check(self._library.vertex_graph_begin(self._graph, self.stream.cuda_stream))
@@ -957,11 +1044,15 @@ class Graph:
                     raise
                 else:
                     _graph_check(self._library.vertex_graph_end(self._graph, 1))
+                    self._storage = storage
         finally:
+            _capture_storage.reset(scope)
+            _capture_streams.reset(token)
             caller.wait_stream(self.stream)
 
     def replay(self):
-        _graph_check(self._library.vertex_graph_launch(self._graph, current_stream().cuda_stream))
+        _graph_check(self._library.vertex_graph_launch(self._graph, current_stream().cuda_stream),
+                     "cudaGraphLaunch")
 
 
 class ConditionalMode(Enum):
@@ -978,6 +1069,10 @@ _MAX_SWITCH_BRANCHES = 10
 def _capture_conditional(kind, capture_stream, prepare):
     library = _graph_library()
     parent = current_stream().cuda_stream
+    idle = None
+    if capture_stream is None:
+        idle = _capture_streams.get()
+        capture_stream = idle.pop() if idle else Stream(current_stream().device)
     child = capture_stream.cuda_stream
     handle = ctypes.c_uint64()
     _graph_check(library.vertex_conditional_handle(parent, ctypes.byref(handle)))
@@ -995,6 +1090,8 @@ def _capture_conditional(kind, capture_stream, prepare):
         error = library.vertex_conditional_end(parent, child, nodes[0], int(success))
         if success:
             _graph_check(error)
+            if idle is not None:
+                idle.append(capture_stream)
 
 
 @contextmanager
@@ -1013,7 +1110,7 @@ def graph_switch(branch, prepare, calls):
         library = _graph_library()
         for i, call in enumerate(calls):
             if i:
-                _graph_check(library.vertex_conditional_next(branch.cuda_stream, nodes[i]))
+                _graph_check(library.vertex_conditional_next(current_stream().cuda_stream, nodes[i]))
             call()
 
 
@@ -1027,6 +1124,11 @@ def concurrent_worlds():
         yield
     finally:
         _concurrent.reset(token)
+
+
+def is_concurrent_capture() -> bool:
+    """Whether independent worlds are being captured for concurrent replay."""
+    return _concurrent.get() and is_current_stream_capturing()
 
 
 def by_contact_count(status, bind, maximum, *, rows_per_block=128, other=None, grid=None):
@@ -1044,7 +1146,7 @@ def by_contact_count(status, bind, maximum, *, rows_per_block=128, other=None, g
         sizes.append(2 * sizes[-1])
     sizes.append(maximum)
     calls = tuple(map(bind, sizes))
-    branch = Stream()
+    branch = conditional_stream()
 
     def prepare(handle):
         from enjade.aot.dispatch import programs
@@ -1056,7 +1158,7 @@ def by_contact_count(status, bind, maximum, *, rows_per_block=128, other=None, g
 
     def launch():
         # A lone stream cannot hide a graph branch when no other world can use the freed SMs.
-        if not _concurrent.get() or not is_current_stream_capturing():
+        if not is_concurrent_capture():
             return calls[-1]()
         graph_switch(branch, prepare, calls)
 

@@ -6,9 +6,8 @@ never project an accepted affine state onto a rigid pose.
 
 import cutlass
 from cutlass import cute
-import cuda.bindings.driver as cuda
 
-from enjade.aot.declarations import kernel_exports, tensor_arguments, variants
+from enjade.aot.declarations import kernel_exports, tensor_arguments, kernel_launcher, variants
 from enjade.common.views import local_arrays
 from enjade.common.fields import Field
 from enjade.model.data import BodyPhase
@@ -266,20 +265,12 @@ def _energy(State: cute.Tensor, Target: cute.Tensor, Parameters: cute.Tensor, En
 
 
 @variants(())
+@kernel_launcher(_energy)
 @cute.jit
-def energy(
-    State: cute.Tensor,
-    Target: cute.Tensor,
-    Parameters: cute.Tensor,
-    Energy: cute.Tensor,
-    Gradient: cute.Tensor,
-    Hessian: cute.Tensor,
-    Positive: cute.Tensor,
-    dt: cutlass.Float32,
-    stream: cuda.CUstream,
-):
-    if cute.size(State, mode=[0]) > 0:
-        _energy(State, Target, Parameters, Energy, Gradient, Hessian, Positive, dt).launch(grid=[cute.ceil_div(cute.size(State, mode=[0]), 32), 1, 1], block=[32, 1, 1], stream=stream)
+def energy(*args):
+    a = energy.arguments(*args)
+    if cute.size(a.State, mode=[0]) > 0:
+        _energy(*args[:-1]).launch(grid=[cute.ceil_div(cute.size(a.State, mode=[0]), 32), 1, 1], block=[32, 1, 1], stream=a.stream)
 
 @cute.kernel
 def _initialize_affine(initial_pose: cute.Tensor, initial_twist: cute.Tensor, committed: cute.Tensor, prior: cute.Tensor, trial: cute.Tensor, anchor: cute.Tensor, target: cute.Tensor, inertia: cute.Tensor, motion: cute.Tensor, velocity: cute.Tensor, basis: cute.Tensor, factor: cute.Tensor, ranges: cute.Tensor, chunks: cute.Tensor, integers: cute.Tensor):
@@ -330,27 +321,12 @@ def _initialize_affine(initial_pose: cute.Tensor, initial_twist: cute.Tensor, co
 
 
 @variants(())
+@kernel_launcher(_initialize_affine)
 @cute.jit
-def initialize_affine(
-    initial_pose: cute.Tensor,
-    initial_twist: cute.Tensor,
-    committed: cute.Tensor,
-    prior: cute.Tensor,
-    trial: cute.Tensor,
-    anchor: cute.Tensor,
-    target: cute.Tensor,
-    inertia: cute.Tensor,
-    motion: cute.Tensor,
-    velocity: cute.Tensor,
-    basis: cute.Tensor,
-    factor: cute.Tensor,
-    ranges: cute.Tensor,
-    chunks: cute.Tensor,
-    integers: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(initial_pose, mode=[0]) > 0 and cute.size(initial_pose, mode=[1]) > 0:
-        _initialize_affine(initial_pose, initial_twist, committed, prior, trial, anchor, target, inertia, motion, velocity, basis, factor, ranges, chunks, integers).launch(grid=[cute.ceil_div(cute.size(initial_pose, mode=[0]) * cute.size(initial_pose, mode=[1]), 32), 1, 1], block=[32, 1, 1], stream=stream)
+def initialize_affine(*args):
+    a = initialize_affine.arguments(*args)
+    if cute.size(a.initial_pose, mode=[0]) > 0 and cute.size(a.initial_pose, mode=[1]) > 0:
+        _initialize_affine(*args[:-1]).launch(grid=[cute.ceil_div(cute.size(a.initial_pose, mode=[0]) * cute.size(a.initial_pose, mode=[1]), 32), 1, 1], block=[32, 1, 1], stream=a.stream)
 
 @cute.jit
 def _update_affine(mode: cutlass.Constexpr, w, body, committed: cute.Tensor, prior: cute.Tensor, anchor: cute.Tensor, trial: cute.Tensor, target: cute.Tensor, velocity: cute.Tensor, inertia: cute.Tensor, force: cute.Tensor, parameters: cute.Tensor, mode_tensor: cute.Tensor, basis: cute.Tensor, factor: cute.Tensor, motion: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, status: cute.Tensor, gravity: cute.Tensor, displacement: cute.Tensor, diagnostic: cute.Tensor):
@@ -429,32 +405,12 @@ def _state(mode: cutlass.Constexpr, committed: cute.Tensor, prior: cute.Tensor, 
 
 
 @variants((0,), (1,), (2,), (3,), (4,))
+@kernel_launcher(_state)
 @cute.jit
-def state(
-    mode: cutlass.Constexpr,
-    committed: cute.Tensor,
-    prior: cute.Tensor,
-    anchor: cute.Tensor,
-    trial: cute.Tensor,
-    target: cute.Tensor,
-    velocity: cute.Tensor,
-    inertia: cute.Tensor,
-    force: cute.Tensor,
-    parameters: cute.Tensor,
-    mode_tensor: cute.Tensor,
-    basis: cute.Tensor,
-    factor: cute.Tensor,
-    motion: cute.Tensor,
-    integers: cute.Tensor,
-    scalars: cute.Tensor,
-    status: cute.Tensor,
-    gravity: cute.Tensor,
-    displacement: cute.Tensor,
-    diagnostic: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(trial, mode=[0]) > 0 and cute.size(trial, mode=[1]) > 0:
-        _state(mode, committed, prior, anchor, trial, target, velocity, inertia, force, parameters, mode_tensor, basis, factor, motion, integers, scalars, status, gravity, displacement, diagnostic).launch(grid=[cute.ceil_div(cute.size(trial, mode=[0]) * cute.size(trial, mode=[1]), 32), 1, 1], block=[32, 1, 1], stream=stream)
+def state(*args):
+    a = state.arguments(*args)
+    if cute.size(a.trial, mode=[0]) > 0 and cute.size(a.trial, mode=[1]) > 0:
+        _state(*args[:-1]).launch(grid=[cute.ceil_div(cute.size(a.trial, mode=[0]) * cute.size(a.trial, mode=[1]), 32), 1, 1], block=[32, 1, 1], stream=a.stream)
 
 def aot_exports():
     return kernel_exports("model_affine", energy, initialize_affine, state)

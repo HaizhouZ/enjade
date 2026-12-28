@@ -205,7 +205,7 @@ def check_modes(owners, original, rhs, ties, candidate, result, rows, points, er
             cute.arch.atomic_or(error.iterator + 2, cutlass.Int32(32))
 
 
-def _bind_folded(owners, values, rhs, count, source, x, status, tol, bind, ties):
+def _bind_folded(owners, values, rhs, count, source, x, status, tol, bind, ties, budget=None):
     """Keep the reduction and its errors private until the original rows pass."""
     from enjade.common import runtime as gpu
     from enjade.contact.dat_rows import _simplex_bank, bind_admission, state_gate
@@ -224,9 +224,9 @@ def _bind_folded(owners, values, rhs, count, source, x, status, tol, bind, ties)
     # Both admissions have identical dimensions and run in sequence. A
     # fallback starts cold and never needs the reduced inverse or row table.
     bank = _simplex_bank(points, rows)
-    reduced, solve = bind_admission(owners, compact, rhs, count, cost, candidate, error, tol, bind, bank=bank)
-    cold, fallback = bind_admission(owners, values, rhs, count, source, x, status, tol, bind, bank=bank)
-    retry = gpu.Stream()
+    reduced, solve = bind_admission(owners, compact, rhs, count, cost, candidate, error, tol, bind, bank=bank, budget=budget)
+    cold, fallback = bind_admission(owners, values, rhs, count, source, x, status, tol, bind, bank=bank, budget=budget)
+    retry = gpu.conditional_stream()
     failed = bind(state_gate, error[2:], cutlass.Int32(32), blocks=1, threads=1, conditional=True)
 
     def enqueue():
@@ -248,13 +248,11 @@ def _motion_shapes(model):
 
     shapes, owners = [], []
     for i, body in enumerate(model.bodies):
-        if body.convex_parts or len(body.collision_surface):
+        if body.has_nonround_geometry:
             raise ValueError("Primitive motion bounds require sphere/capsule collision geometry only")
         points = np.asarray(body.points, dtype=np.float64)
         covered = np.zeros(len(points), dtype=bool)
         for shape in body.primitives:
-            if shape.kind not in (PrimitiveKind.SPHERE, PrimitiveKind.CAPSULE):
-                raise ValueError("Expected sphere or capsule motion geometry")
             axis = np.zeros(3)
             if shape.kind == PrimitiveKind.CAPSULE:
                 axis = shape.rotation[:, 2].astype(float) * shape.size[1]
@@ -326,11 +324,12 @@ def bind_spatial(solver, model, record_stats, *, motion_bounds=False):
     x = gpu.zeros(7 * nb)
     caps = arr(np.ones(7 * nb))
     ties = gpu.zeros(nb, dtype="int32")
+    budget = solver.contact.world_group[0].mesh_budget
     inputs = owners, vals, rhs, count, source, x, st, 8e-7, bind
     if motion_bounds:
-        device, solve, cold = _bind_folded(*inputs, ties)
+        device, solve, cold = _bind_folded(*inputs, ties, budget)
     else:
-        device, solve = bind_admission(*inputs)
+        device, solve = bind_admission(*inputs, budget=budget)
     steps = [
         bind(dk.decompose_velocity, a, t, I(nb), m, st, blocks=(nb + 3) // 4),
         bind(

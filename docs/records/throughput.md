@@ -47,6 +47,14 @@ Grid routes require both query sets to fit the world capacity and have at least 
 
 The grid_queries report gives bin count, cell width and warps per query for vertex–triangle and edge–edge tests. Zero bins selects grouped traversal and ignores cell width. MeshBudget computes the per-world launch budget from device thread limits and concurrency. The query grid selects one, two, four or eight warps per query by rounding the available warps per query down to a power of two within those limits. Compact sparse frontiers use one warp and sparse hash searches use at most two. Sparse here means at most one page of shared pairs per query on average.
 
+For mesh queries, a single world launches one block per four query warps so the GPU can balance uneven bucket loads. Concurrent worlds cap the launch at each world's share and cover the remaining queries by grid stride. Each warp packs its bins into a single sequence using prefix sums and visits up to 32 entries at a time. Spill groups are still traversed separately.
+
+MPM Lite uses the same `MeshBudget` at world binding. The contact work estimate excludes the masked MPM grid prefix, so reserving more solver rows does not increase the estimated collision frontier. Mesh response, history, recovery and the local DAT row pass use the response budget. The local row estimate counts four endpoints per sample plus the independent columns. One-block Jacobi also requires space for both column vectors in device shared memory. The support and mixed PCG product kernels use the per-world warp budget. The particle transfer policy uses the occupied stencil count at initialization and the cost of scanning all reserved fields. The active node reservation does not affect that choice. No decision depends on a scene name or a material label.
+
+These widths limit the workers in grid-stride kernels. They do not limit queue lengths, reduce contact coverage or change the PCG iteration count. Direct one-thread-per-item launches must still cover the entire array. Sharing a budget does not enable the incremental mesh cache or early exit for MPM. Its embedded trajectories still require swept queries.
+
+Inspect `sim.execution_report()[i]["mpm"]` for the bound share, concurrency, response width and, where applicable, support and product widths, sorted transfer, local row width and shared relaxation. The top-level `grid` is the contact width. After a topology replacement the new binding reports its own widths. Unchanged worlds retain their bindings.
+
 Cell sizing evaluates the median, 75th percentile, 95th percentile and maximum Cartesian span plus four times the cache slack. At capture, the host hashes actual centers from one pose in Morton order with the device hash and slot cap. The estimate counts spill groups plus the minimum eight neighboring cells times the size-biased mean occupied bucket length. It ignores future deformation, swept motion and query correlations. Both sizing and warp choices are performance heuristics. The actual live search rebuilds spill groups on each pass. The template owns the immutable order. Serial passes share scratch within each world. A hash bin has 64 slots. Its zero-based leaf indices use 16 bits through 65,536 leaves and 32 bits above that. Counts and BVH node IDs stay full width. Each query distributes cells round-robin across its warps. Each lane probes a different cell, up to 32 cells per warp per round. A ballot identifies occupied bins and the whole warp reads each selected bin in consecutive groups of up to 32 slots. Excess entries remain in the overflow groups.
 
 Each query distributes whole Morton groups across its warps before loading their bounds. For forced EE searches, an eligible target must have a greater BVH node ID than the query. The packed edge item uses the unused third vertex field for the first group whose prefix maximum can exceed that ID. This skip applies only to the complete ordered list. Overflow groups have no guaranteed order. The final candidate test uses the original leaf bounds and paired lower and upper DOP values. The edge search reuses both loaded leaf boxes in the directional tests, swapping their roles along with the pair when only the higher node moved. The edge filter accepts either orientation. It skips the reverse test only when the first orientation already passed.
@@ -59,7 +67,140 @@ Search queues, contact inputs, temporary sort and assembly storage, and simplex 
 
 A pure soft mesh has at most four 3-vector nodes per contact. Its sparse matrix bound accounts for their full 4 by 4 block product, row growth and static material support. Rigid and MPM scenes keep their generalized bound. The encoded coefficient limit is checked after sizing.
 
+For BSR arenas of at least 2²⁰ blocks, a full square capacity is an upper
+bound only. The prefix kernel appends rows from the beginning of the arena,
+reserving at least 32 slots and rounding twice the requested width up to a
+multiple of eight. Rows keep their slots until they outgrow them. If the
+append would exceed the pool, the kernel repacks all live rows at exact
+widths before publishing matrix entries. This keeps sparse accesses together
+without moving the underlying CUDA allocations or changing the graph.
+Smaller full square matrices keep their fixed row strides.
+
 ## Assembly and intermediate acceptance
+
+### Analytic spheres and capsules
+
+The 6D and 12D transition kernels share the body update and surface
+publication schedule. For an analytic affine scene without soft vertices,
+the fused path requires at most 256 threads after rounding the vertex
+range to a warp, adding the body count and rounding up to a power of two.
+Larger or mixed affine scenes keep separate body and surface passes.
+Affine commit has no surface pass and stays on the parallel kernel.
+
+For compact affine Joint DAT with dynamic primitive pairs, one block per
+world computes the trial minus anchor increment once for both the sweep
+and the maximal path. A block barrier precedes the surface update.
+After the solve, a second launch applies the accepted fractions, updates
+the surface points and binds the new anchor. Intermediate and terminal
+solvers each supply their own fractions. This changes launch boundaries
+only. The distance certificate and the joint constraints remain unchanged.
+
+Concurrent 6D and 12D affine bodies share the scalar DAT page cache for
+rigid-only sphere and capsule scenes. The scheduler can reuse the matrix
+pattern when both the search and the previous contact history are empty.
+Plane contacts remain active. Single-world search provides an uncached
+reference. Rigid Joint DAT uses the same candidate search for sphere and
+capsule pairs. With a live self-contact route, Hybrid Joint DAT uses one
+motion fraction per moving body in the coupled final LP. Its diagnostic
+report identifies this as `final_motion="body_fraction"`. The default
+plane-only G1 path retains seven motion variables per body.
+
+The rigid page cache stores the current capsule endpoints and swept
+radius separately from the BVH bounds. A sphere has coincident endpoints.
+The page filter checks a separating axis for the current swept segments
+without the cache slack. It keeps the larger contact margin, the motion
+bound and the numerical padding. A failed separation test always falls
+through to the original distance solver. The additional storage costs
+seven FP32 values per vertex in a cached rigid world.
+
+Within one response pass the persistent kernel runs before the queue.
+For two primitives, the queue can reuse a positive-distance packet
+when the first hash slot already holds that exact pair from the same
+anchor. Collisions in the hash table, mixed mesh contacts and overlapping
+pairs follow the ordinary distance path. This lookup never reuses
+a DAT witness after motion. The affine response shares each point
+Jacobian across the normal and both tangent directions.
+
+### Rigid Joint DAT scheduling
+
+The binding step selects one rigid schedule from topology, concurrent
+world count, contact capacity and solver settings. The policy lives in
+`solver/_schedule/policy.py`. The single-world, mixed, unsupported and
+low-concurrency cases keep the general schedule. Mesh scheduling has
+its own coverage and audit requirements.
+
+For fixed-budget batches of at least eight concurrent affine worlds
+with sphere or capsule proxies, plane-only and compact pair scenes share
+short-loop inlining and eligible Hybrid DAT assembly parallelism. The
+plane-only path retains its original matrix, contact recovery and LP.
+Adaptive plane-only batches retain the general assembly order. PCG
+packing still checks thread limits, memory and SM demand separately.
+
+Trial line search keeps the same rigid scheduling and contact cache.
+The conditional empty-contact branch can still skip assembly work.
+When line search is active, only assembly runs inside that branch.
+The common solve then scales the PCG direction before mesh and plane
+multiplier recovery. Without line search, the branch may fuse the
+solve and mesh recovery and skip recovery on empty contact lists.
+
+With at least eight concurrent worlds, the cached Joint DAT path can use
+a flat list for two to forty sphere or capsule proxies. Each world must
+own one vertex-triangle tree of proxy faces and have room for all
+`n * (n - 1) / 2` unordered pairs. Mixed geometry, larger sets and
+smaller capacities keep the normal BVH path.
+
+On a coverage miss one block rebuilds the list in the existing query
+buffer from the saved swept bounds. Each pair must pass the ownership,
+body exclusion and separation tests. Both hits and misses check the
+live swept segments. The distance kernel remains separate. Coverage
+resets both the integration counter and the packed Joint DAT count.
+Each accepted row updates the latter before any downstream reader runs.
+
+The graph records up to four fixed intermediate sweeps inline. Adaptive
+and longer loops retain their device control flow. Compact worlds use
+the full assembly schedule on every sweep, including empty generations.
+One block initializes the contact history and processes previous contacts.
+After the separate geometry pass, one block publishes matches, retires
+stale slots and allocates births in order. Block barriers separate these
+stages. All row loops keep their stride and the original error checks.
+
+For a timeline comparison, replay the same prefix before starting the
+profiler, then capture an equal window with CUDA graph node tracing.
+Compare per-world dependent work with the union of active kernel intervals
+on the GPU. The sum of kernel durations across worlds double-counts overlap.
+Use separate unprofiled long runs for throughput.
+
+Measure both the default plane-only control and `--g1-scalar-final` on
+the same frozen input when comparing self-contact costs. The second
+control keeps the final LP parameterization the same. Use identical
+time steps, iteration settings, joint targets and frame counts. A
+24-frame 6D candidate-search window cannot measure sustained ABD contact.
+
+The page cache derives a response grid from the collision topology and
+the device share of each world. Cached rigid worlds use the same limit as
+mesh worlds for candidate geometry and contact force recovery. Both kernels
+advance by the grid width until they exhaust the live rows. The limit changes
+the number of blocks launched and leaves the pair and history capacities
+unchanged.
+
+For an affine map with linear part A, transform the capsule endpoints by A
+and expand the ball radius by an upper bound on the largest singular value,
+`sqrt(||A^T A||_inf)`. Bound the motion of a point within distance R of the
+body origin by `||delta t|| + R ||delta A||_F`. These bounds feed the same
+coverage check and invalidation rules as the 6D rotational sweep. Both
+search paths account for the expansion of the offset between a proxy and
+the shape. The page filter already includes the rest extent E, so add
+`max(0, sqrt(||A^T A||_inf) - 1) E` to the motion bound used by that filter.
+
+For two affine primitives, try up to 16 shifted-axis steps before projected
+gradient. Accept only a strictly separated pair with a support lower bound
+above the zero threshold and a certificate gap at most one quarter of the
+usual tolerance. Keep the full projected iteration and its final 16 axis
+attempts for unresolved pairs. Each attempt evaluates feasible points on the
+full affine shapes and the original support bound. The distance tolerance and
+failure status are unchanged. To measure cache reuse, read the two counts
+in `execution_report()` after replay and compare contact snapshots against
+the single-world reference outside timed runs.
 
 Intermediate mesh DAT uses the per-world contact grid for page commits, scatter and filtering. Each 128-thread block corresponds to four single-warp geometry scan blocks, subject to the geometry kernel's row limit. All passes retain grid-stride loops. The coverage pass packs the current position and motion bound into four floats per vertex. The filter reuses the decoded indices for the radius and projection. Analytic contacts still use the shape-aware radius. A half warp processes the occupied entries of one 16-row page, loading primary coordinates directly. This lets half warps finish without waiting for the entire block at each page.
 
@@ -81,6 +222,18 @@ Each evaluated mesh slot publishes a four-bit mask of soft corners with nonzero 
 
 Each numerical contact row keeps its diagonal block in warp-local shared memory until the plane contribution is complete. Rows with no numerical contributions start with the material diagonal. The warp then reuses the contact tile for material forces. Up to 32 incident elements load in parallel and the three component owners sum them in incidence order.
 
+The line-search launch grid is fixed when the solver is bound. Concurrent
+endpoint replay assigns one contact worker per 32 geometry vertices, rounded
+up and bounded by the per-world share and 128 logical tiles. Vector and
+plane work keep their own launch slots. Workers traverse logical jobs with
+a grid stride. The live row count determines only how many contact tiles
+are valid, with one tile through 16 rows, then powers of two up to 128.
+Each tile keeps the existing row assignment and reduction order. Both
+evaluation and the final reduction read the same live count, so rows left
+over from a longer previous step are ignored. No contact-count graph
+switch or host readback is needed for line search. Eager, serial and
+quadrature evaluations keep the full logical layout.
+
 For endpoint line search on a soft mesh, the launch budget can split the nine step lengths into three groups of three. Each group reads the same contact row and writes disjoint scores. Vector blocks still supply the initial slope. The grouping preserves the original reduction order for each step length. It applies when the per-world share can cover three copies of the 128-block mesh contact grid. Worlds with a smaller share, mixed systems and integral line search keep the single evaluation of each row for all step lengths. Rebuild solver_soft_linesearch with its Python binding when changing this specialization.
 
 Publication assigns eight lanes to the first sixteen entries of each prescribed row. The entire block shares remaining entries. The lower endpoint clears a fixed/fixed pair and the prescribed endpoint clears a mixed pair. This keeps one writer per packed block.
@@ -97,6 +250,36 @@ Point projection follows the last refinement gather or joint commit. Its inciden
 
 ### Joint graphs and empty contact rows
 
+Joint DAT keeps the logical shape `(worlds, columns, rows)` in `row_shape`.
+The FP32 `Local` and `Raw` arrays store two 32-row spans per tile regardless of body count.
+The physical index is `[world, row // 32, endpoint * 32 + row % 32]`.
+The owner ID at that endpoint identifies the motion column.
+Only the final tile can contain padding. The exact length of `Bound` limits
+row publication and the scalar joint append uses the same logical capacity.
+The final LP still uses the flat arena after local propagation completes.
+Rebuild native AOT artifacts together with the Python bindings when changing
+this layout, including the analytic rigid row packer.
+
+### Joint DAT scheduling
+
+Plain and Hybrid maximal Jacobi share the propagation scheduler. A resident
+grid owns one world and alternates buffers in pairs. Odd pass counts, primal
+simplex and batches with multiple worlds per grid keep separate offer and
+commit launches. Hybrid binding selects the intermediate schedule after
+applying its pass budget. Terminal LP storage remains independent.
+
+* With no soft points, the resident block uses 128, 256, 512 or 1024 threads.
+  A plane-only analytic world uses its capacity bound directly. Concurrent
+  captured worlds with dynamic pairs or mesh rows select the width from the
+  live row count. The maximum is capped by the logical capacity. The 1024
+  variant retains the tiled overflow path.
+* Soft points require separate workers. Their resident grid still scales by
+  point count, active pairs and joint rows. The split path uses the existing
+  point-worker schedule.
+* Analytic plane and sphere/capsule pair constraints share a launch. Each
+  warp appends its own rows. The terminal packer restores deterministic
+  source order before pivot selection.
+
 The dynamic solver stores one motion column per moving body. Each joint contributes rows indexed by its two endpoints. The incidence list, matrix assembly and both DAT passes use every edge, including closures and joints that share a child. A static body has no motion column. The publication kernel reads the same column map as the motion kernel. No traversal order is required. The existing limit of 2 to 30 bodies for joint DAT still applies.
 
 The scalar final LP stores a seven-entry span per endpoint. Short motion vectors use zero caps and zero objective weights for padding, and only the physical entries are published. The spatial LP already stores seven modes per body. Its primitive motion bounds require floating bodies on horizontal ground. For prescribed controls, tree forward kinematics and subtree gravity compensation have separate assumptions. For a dynamic loop, use explicit joint endpoints with `Model.with_joints`.
@@ -111,9 +294,62 @@ When mesh contacts cannot add matrix entries, binding constructs the sparse colu
 
 ### Resident PCG partitions
 
-The FP32 block-Jacobi solver can place two or three logical 288-thread partitions in one CUDA block. It keeps the original partition boundaries, reduction order, history and iteration budget. A block barrier and shared memory then suffice for crossing partition boundaries. Admission uses the thread limit, shared memory and the matrix support bound. The bound must fit the aggregate cache target at maximum residency. The kernel uses the usual direct reads for individual rows that extend beyond the cache. Larger systems and the other preconditioners continue to use the cooperative grid. The packing decision is independent of world count and joint topology.
+The material topology selects the cache policy. Surface and rigid systems
+keep the same partition boundaries and cache cutoffs to preserve FP32
+reduction order. Tetrahedral systems size the cache in warp multiples
+after reserving static shared memory. They may add partitions within the
+same resident wave to cover static BSR entries. Packing is evaluated
+after that expansion.
+
+Surface assembly writes contiguous components across elements and sums
+each vertex in incidence order. Volume assembly writes contiguous fields
+within each element and splits high-valence diagonal rows across eight
+lanes. Both expose the same logical element and field indices. Force-only
+refinement uses one local row per thread.
+
+Packed PCG and the six-column specialization store block indices in the
+cache and convert them to scalar offsets on read. Wider cooperative solves
+store scalar offsets directly and omit zero-inverse rigid rows. All
+widths omit zero-inverse prescribed vertices. These choices are fixed
+at compile time and do not depend on the robot or task.
+
+The FP32 block-Jacobi solver can place two or three logical 288-thread
+partitions in one CUDA block. It keeps the partition boundaries, reduction
+order, history and iteration budget. A block barrier and shared memory then
+suffice for crossing partition boundaries. Both schedules read entries
+beyond the cache directly in row order.
+
+Admission checks the device thread limit, shared memory and aggregate
+cache target at maximum residency. Normally the matrix support bound
+must fit this target. Rigid-only batches may use the fixed matrix work
+for this check when the number of concurrent worlds is at least the
+partition count and the unpacked grid across those worlds has at most
+one block per SM. This lets small batches share the packed schedule
+even when contact reserves a dense matrix. The full support bound still
+controls cache sizing. Larger dynamic batches retain the cooperative
+grid when the reserve exceeds the target. No matrix entries are dropped.
+
+The G1 production impact runner records PCG launch sizes and the final
+partition entry counts of the first world in `run.json`. The counts are
+read after timing and do not represent peak occupancy.
 
 ## Final Hybrid DAT spatial LP
+
+The full solver for ordered rigid body fractions uses the same schedule
+with and without dynamic pairs. For up to 40 padded columns and capacity
+below 4096, a failed upper-corner check on at most 1024 live rows leads
+straight to full preparation. This avoids speculative subset retries.
+The component solve and final certificate still run. Concurrent captured
+worlds can price up to 256 retained rows in one block with both inverse
+banks in shared memory. More retained rows use cooperative pricing.
+Only the ordered packer guarantees at most two coefficients per row.
+Seven-mode spatial rows, folded models and mixed meshes keep their
+general admission and certification logic.
+
+For a reserve of 1025–4095 rows the same graph can run compact full
+preparation or Direct depending on the live count. Direct retains its
+own pricing and retry policy. Capacities of 4096 or more keep the large
+admission graph. The counters below only track Direct attempts.
 
 The direct solver uses one CUDA Graph loop per world. Subset and full passes share the same parallel component solve, pricing kernels, row numbering and scratch storage. A pass runs once per attempt. A world never races a speculative solution against a full solve. The small upper-corner screen and the large working-set policy keep their own admission rules.
 

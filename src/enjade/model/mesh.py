@@ -15,6 +15,10 @@ from enjade.common import prepare as device
 from enjade.common import runtime as gpu
 
 
+class NonmanifoldEdge(ValueError):
+    """More than two incident faces would share a surface edge."""
+
+
 class SurfaceTopologyAlgo:
     positions: gpu.Tensor
     triangles: gpu.Tensor
@@ -106,10 +110,12 @@ class MeshGeometryAlgo(Generic[MeshTensor]):
             # mesh_edge_publish already leaves the second opposite vertex unset
             # for an ambiguous hinge. The triangles and collision edge remain.
             status &= ~1
+        if status & 1:
+            raise NonmanifoldEdge("Nonmanifold surface edge")
+        if status & 4:
+            raise ValueError("Degenerate rest triangle")
         for bit, message in (
-            (1, "Nonmanifold surface edge"),
             (2, "Surface winding must be consistent"),
-            (4, "Degenerate rest triangle"),
             (8, "Tetrahedra require positive nonzero rest volume"),
         ):
             if status & bit:
@@ -272,17 +278,29 @@ def rigid_edges(triangles, offset):
     return result
 
 
-def shell_mass(q, faces, density):
-    q, faces = tensor(q, "float32"), tensor(faces, gpu.int32)
-    validate_array(faces, lower=0, upper=len(q) - 1)
-    offsets, entries = incidence(faces, len(q))
+def _lumped_mass(q, elements, density, kernel):
+    """Accumulate incident element masses in stable vertex order on device."""
+    validate_array(elements, lower=0, upper=len(q) - 1)
+    offsets, entries = incidence(elements, len(q))
     mass = gpu.empty(len(q))
-    programs().model.preparation.shell_mass(
-        q.as_cute(1), faces.as_cute(1), offsets.as_cute(0), entries.as_cute(0), mass.as_cute(0), float(density),
-        cuda.CUstream(gpu.current_stream().cuda_stream),
+    kernel(
+        q.as_cute(1), elements.as_cute(1), offsets.as_cute(0), entries.as_cute(0),
+        mass.as_cute(0), float(density), cuda.CUstream(gpu.current_stream().cuda_stream),
     )
     validate_array(mass, lower=1e-45)
     return mass
+
+
+def shell_mass(q, faces, density):
+    return _lumped_mass(tensor(q, "float32"), tensor(faces, gpu.int32), density,
+                       programs().model.preparation.shell_mass)
+
+
+def solid_mass(q, tets, density):
+    preparation = programs().model.preparation
+    if not hasattr(preparation, "solid_mass"):
+        raise RuntimeError("Rebuild EnJade native artifacts for tetrahedral density support")
+    return _lumped_mass(q, tets, density, preparation.solid_mass)
 
 
 def gather(value, order):
@@ -371,7 +389,7 @@ def tet_boundary(tets):
     faces = gpu.empty((4 * len(tets), 3), dtype=gpu.int32)
     keys = gpu.empty(faces.shape, dtype=gpu.uint32)
     metadata = gpu.zeros(1, dtype=gpu.int32)
-    flags = gpu.empty(len(faces), dtype=gpu.int32)
+    flags = gpu.zeros(len(faces), dtype=gpu.int32)
     error = gpu.zeros(1, dtype=gpu.int32)
     programs().model.preparation.tet_boundary_faces(
         tets.as_cute(1), faces.as_cute(1), keys.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream),
@@ -383,9 +401,8 @@ def tet_boundary(tets):
     kernels.tet_boundary_count(
         inverse.as_cute(0), counts.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
     )
-    representatives = reps[:count]
     kernels.tet_boundary_keep(
-        representatives.as_cute(0), inverse.as_cute(0), counts.as_cute(0), flags.as_cute(0), error.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
+        reps.as_cute(0), inverse.as_cute(0), counts.as_cute(0), flags.as_cute(0), error.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
     )
     if int(error.numpy()[0]):
         raise ValueError("Nonmanifold tetrahedral boundary")

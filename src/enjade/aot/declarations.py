@@ -1,24 +1,10 @@
 """Explicit native specializations, normalized without Cartesian expansion."""
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Protocol, get_args
-import importlib
+from typing import get_args
 import inspect
 
 import cutlass
 from cutlass import cute
 import cuda.bindings.driver as cuda
-
-
-class VariantFactory(Protocol):
-    def __call__(self, *args, **kwargs): ...
-
-
-def variant_suffix(choices):
-    values = [str(value).lower() for value in choices]
-    if any(not value.replace("_", "").isalnum() for value in values):
-        raise ValueError(f"Unsupported variant filename: {choices}")
-    return "__" + "_".join(values) if values else ""
 
 
 def kernel_launcher(kernel, *, omit=()):
@@ -41,6 +27,38 @@ def kernel_launcher(kernel, *, omit=()):
         return launcher
 
     return decorate
+
+
+def worker_kernel(kernel, threads, *choices):
+    @variants(*(choices or ((),)))
+    @kernel_launcher(kernel)
+    @cute.jit
+    def launch(*args):
+        a = launch.arguments(*args)
+        kernel(*args[:-1]).launch(grid=(a.workers, 1, 1), block=(threads, 1, 1), stream=a.stream)
+
+    launch.__name__ = kernel.__name__.lstrip("_")
+    launch.__module__ = kernel.__module__
+    return launch
+
+
+def linear_kernel(kernel, count, *choices, tile=128):
+    """Launch 128 threads per block over a tensor's first dimension or a computed count."""
+    @kernel_launcher(kernel)
+    @cute.jit
+    def launch(*args):
+        a = launch.arguments(*args)
+        if cutlass.const_expr(isinstance(count, str)):
+            n = cute.size(getattr(a, count), mode=[0])
+        else:
+            n = count(a)
+        if n > 0:
+            blocks = n if cutlass.const_expr(tile == 1) else cute.ceil_div(n, tile)
+            kernel(*args[:-1]).launch(grid=[blocks, 1, 1], block=[128, 1, 1], stream=a.stream)
+
+    launch.__name__ = kernel.__name__.lstrip("_")
+    launch.__module__ = kernel.__module__
+    return variants(*(choices or ((),)))(launch)
 
 
 def batched_kernel(kernel, tensor, *choices, jobs=None, tile=128, threads=128, guard=False):
@@ -72,6 +90,31 @@ def kernel_exports(prefix, *functions):
             yield function, choices, "_".join((prefix, function.__name__, *(str(v).lower() for v in choices)))
 
 
+def _tensor(dtype, rank):
+    return cute.runtime.make_fake_tensor(
+        dtype, tuple(cute.sym_int32() for _ in range(rank)),
+        (*[cute.sym_int64() for _ in range(rank - 1)], 1),
+    )
+
+
+def descriptor_arguments(choices, descriptors):
+    """Build positional AOT arguments from scalar types and (dtype, rank) entries."""
+    from cutlass.runtime import make_fake_stream
+
+    dtypes = {"int32": cutlass.Int32, "uint32": cutlass.Uint32, "int64": cutlass.Int64,
+              "float32": cutlass.Float32, "float64": cutlass.Float64}
+    values = list(choices)
+    for entry in descriptors:
+        if isinstance(entry, tuple):
+            dtype, rank = entry
+            if dtype == "variant":
+                dtype = choices[0]
+            values.append(_tensor(dtypes[dtype] if isinstance(dtype, str) else dtype, rank))
+        else:
+            values.append(entry(0))
+    return (*values, make_fake_stream())
+
+
 def tensor_arguments(function, choices, layout, enabled=None):
     """Build row-major AOT descriptors in declaration order, omitting inactive optional tensors."""
     from cutlass.runtime import make_fake_stream
@@ -86,13 +129,12 @@ def tensor_arguments(function, choices, layout, enabled=None):
                 values.append(None)
                 continue
             dtype, = (item for item in members if item is not type(None))
-        if dtype is cute.Tensor:
+        if dtype in (cute.Tensor, cute.Pointer):
             rank, kind = layout(name)
-            values.append(cute.runtime.make_fake_tensor(
-                {"i": cutlass.Int32, "u": cutlass.Uint32, "f": cutlass.Float32, "i64": cutlass.Int64}[kind],
-                tuple(cute.sym_int32() for _ in range(rank)),
-                (*[cute.sym_int64() for _ in range(rank - 1)], 1),
-            ))
+            scalar = {"i": cutlass.Int32, "u": cutlass.Uint32, "f": cutlass.Float32, "d": cutlass.Float64,
+                      "i64": cutlass.Int64, "b": cutlass.Uint8, "u64": cutlass.Uint64}[kind]
+            values.append(_tensor(scalar, rank) if dtype is cute.Tensor else
+                          cute.runtime.make_ptr(scalar, 0, cute.AddressSpace.gmem))
         elif dtype is cuda.CUstream:
             values.append(make_fake_stream())
         else:
@@ -100,7 +142,7 @@ def tensor_arguments(function, choices, layout, enabled=None):
     return tuple(values)
 
 
-def variants(*choices, policy="jit"):
+def variants(*choices):
     def declare(factory):
         # Omitted defaults and explicit defaults describe the same specialization.
         # Only declared compile-time arguments participate in this key.
@@ -113,7 +155,6 @@ def variants(*choices, policy="jit"):
             key = tuple((type(value), value) for value in normalized)
             unique.setdefault(key, normalized)
         factory.aot_choices = tuple(unique.values())
-        factory.aot_policy = policy
         return factory
     return declare
 
@@ -136,52 +177,3 @@ def compile_signature(factory):
         if name not in ("self", "this")
         and not runtime(parameter.annotation)
     ])
-
-
-@dataclass(frozen=True)
-class Entry:
-    choices: tuple
-    policy: str
-    operation: str
-    factory: VariantFactory
-
-    def lower(self):
-        """Return the original native callable and its compile-time arguments."""
-        return self.factory, self.choices
-
-    @property
-    def name(self):
-        return self.operation.replace(".", "_") + variant_suffix(self.choices)
-
-    @property
-    def signature(self):
-        parameters = compile_signature(self.factory).parameters
-        result: dict[str, object] = dict(parameters=list(parameters), defaults={
-            name: p.default for name, p in parameters.items()
-            if p.default is not inspect.Parameter.empty
-        })
-        return result
-
-
-def entries(module_names=None):
-    root = Path(__file__).resolve().parents[1]
-    result = []
-    for path in sorted(root.rglob("*.py")):
-        module_name = ".".join(path.relative_to(root).with_suffix("").parts)
-        if module_names is not None and module_name not in module_names:
-            continue
-        if "@variants(" not in path.read_text():
-            continue
-        module = importlib.import_module("enjade." + module_name)
-        for name, factory in tuple(vars(module).items()):
-            if not hasattr(factory, "aot_choices"):
-                continue
-            if factory.__module__ != module.__name__:
-                continue
-            seen = set()
-            for choices in factory.aot_choices:
-                if choices in seen:
-                    raise ValueError(f"Duplicate variant: {module_name}.{name} {choices}")
-                seen.add(choices)
-                result.append(Entry(choices, factory.aot_policy, module_name + "." + name, factory))
-    return result

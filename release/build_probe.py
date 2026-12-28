@@ -6,6 +6,61 @@ import cutlass
 from cutlass import cute
 import cuda.bindings.driver as cuda
 from enjade.contact.contact_area import _normal_compliance
+from enjade.contact.geometry import pair_distance
+from enjade.contact.views import ShapeStateData, _feature_ids, canonical_distance
+from enjade.common.fields import Field
+
+
+@cute.kernel
+def _distance(I: cute.Tensor, F: cute.Tensor, pose: cute.Tensor, points: cute.Tensor, queries: cute.Tensor,
+              result: cute.Tensor, status: cute.Tensor, normal: cute.Tensor):
+    w = cute.arch.block_idx()[0] * 32 + cute.arch.thread_idx()[0]
+    if w < cute.size(queries, mode=[0]):
+        state = ShapeStateData.from_packed(I, F, pose, positions=points)
+        ids = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Int32)
+        for i in cutlass.range_constexpr(4):
+            ids[i] = queries[w, i+1]
+        a, b = queries[w, 0], queries[w, 1]
+        if cute.size(queries, mode=[1]) == 5:
+            pair_distance(state, result, status, w, 0, a, b, normal, ids)
+        else:
+            packed = cute.make_tensor(I.iterator, cute.make_layout((1, cute.size(I)), stride=(cute.size(I), 1)))
+            key = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Int32)
+            weights = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
+            shapes = I[I[Field.contact_features]+2]
+            key[0], key[1] = shapes+a, queries[w, 5] if b < 0 else shapes+b
+            _feature_ids(0, key[0], key[1], ids, analytic=True, source_integers=packed)
+            canonical_distance(state, result, status, w, a, b, normal, (packed, 0, key, ids, weights))
+            for h in cutlass.range_constexpr(2):
+                status[w, 0, 2+h] = key[h]
+            for h in cutlass.range_constexpr(4):
+                status[w, 0, 4+h] = ids[h]
+                result[w, 0, 7+h] = weights[h]
+
+
+@cute.jit
+def distance_probe(I: cute.Tensor, F: cute.Tensor, pose: cute.Tensor, points: cute.Tensor, queries: cute.Tensor,
+                   result: cute.Tensor, status: cute.Tensor, normal: cute.Tensor, stream: cuda.CUstream):
+    _distance(I, F, pose, points, queries, result, status, normal).launch(
+        grid=[cute.ceil_div(cute.size(queries, mode=[0]), 32), 1, 1], block=[32, 1, 1], stream=stream)
+
+
+@cute.kernel
+def _box_probe(pose: cute.Tensor, shapes: cute.Tensor, data: cute.Tensor,
+               points: cute.Tensor, faces: cute.Tensor, result: cute.Tensor,
+               status: cute.Tensor, normal: cute.Tensor):
+    w = cute.arch.block_idx()[0]
+    if cute.arch.thread_idx()[0] == 0:
+        state = ShapeStateData(pose, shapes, data, points, faces)
+        pair_distance(state, result, status, w, 0, 0, -1, normal)
+
+
+@cute.jit
+def box_probe(pose: cute.Tensor, shapes: cute.Tensor, data: cute.Tensor,
+              points: cute.Tensor, faces: cute.Tensor, result: cute.Tensor,
+              status: cute.Tensor, normal: cute.Tensor, stream: cuda.CUstream):
+    _box_probe(pose, shapes, data, points, faces, result, status, normal).launch(
+        grid=[cute.size(pose, mode=[0]), 1, 1], block=[32, 1, 1], stream=stream)
 
 
 @cute.kernel
@@ -81,6 +136,14 @@ if __name__ == "__main__":
     dest = Path(sys.argv[1])
     dest.mkdir(parents=True, exist_ok=True)
     i, f = cutlass.Int32, cutlass.Float32
+    geometry = [tensor(t, n) for t, n in (
+        (f, 3), (i, 2), (f, 2), (f, 3), (i, 2), (f, 3), (i, 3), (f, 3)
+    )]
+    cute.compile(box_probe, *geometry, cute.runtime.make_fake_stream(),
+                 options=f"--gpu-arch {sys.argv[2]} --opt-level 2").export_to_c(str(dest), "box_mesh")
+    cute.compile(distance_probe, tensor(i, 1), tensor(f, 1), geometry[0], *geometry[3:],
+                 cute.runtime.make_fake_stream(), options=f"--gpu-arch {sys.argv[2]} --opt-level 2"
+                 ).export_to_c(str(dest), "shape_distance")
     args = [tensor(t, n) for t, n in ((i, 2), (f, 2), (f, 3), (f, 4), (f, 3), (i, 2), (f, 2), (f, 2))]
     for dofs in (0, 6, 12):
         cute.compile(_launch_probe, dofs, *args, cute.runtime.make_fake_stream(),

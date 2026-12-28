@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from operator import attrgetter
 from typing import TYPE_CHECKING
+from weakref import proxy
 
 import cuda.bindings.driver as cuda
 from enjade.aot.dispatch import programs
@@ -91,8 +92,8 @@ class ContactRecoveryAlgo:
 
         calls = []
         if contact.mesh_contacts:
-            schedule = contact.search_pages.world.contact_schedule
-            limit = schedule.response_grid if schedule else max(8, 128 // state.status.shape[0])
+            world = contact.search_pages.world
+            limit = world.response_grid or max(8, 128 // state.status.shape[0])
             recovery_jobs = min((history.rows.shape[1] + 127) // 128, limit)
             calls.append(gpu.BoundLaunch.from_arguments(native.mesh(dofs, analytic), mesh_args))
         self.mesh_calls = tuple(calls)
@@ -130,7 +131,10 @@ class ContactAlgo:
 
         self.search_pages = SearchData()
         data = self.search_pages
-        w = data.world = worlds[0]
+        w = worlds[0]
+        # world_group owns the worlds. The search schedule on the world
+        # also retains SearchData, so its back-reference must be non-owning.
+        data.world = proxy(w)
         self.world_group = worlds
         data.worlds = len(worlds)
         data.rest = w.rest.view(1, w.n, 3)
@@ -173,11 +177,12 @@ class ContactAlgo:
         self.compliance = gpu.zeros((self.search_pages.worlds, w.cap), device="cuda")
         self.tangent_compliance = gpu.zeros((self.search_pages.worlds, w.cap, 2), device="cuda")
 
-    def bind(self, retire, fb_kernels=None):
+    def bind(self, retire, fb_kernels=None, *, rigid_schedule):
         w, worlds = self.search_pages.world, self.search_pages.worlds
         from enjade.contact import contact_area, mpm_response
 
         analytic = w.model.analytic_collision
+        geometry = w.model.contact_geometry
         sites = ContactSites.shared(self.world_group)
         self.plane_vertices = sites.vertices if sites is not None else gpu.empty((0,), dtype=gpu.int32)
         assembly = self.assembly_data
@@ -192,7 +197,7 @@ class ContactAlgo:
 
         def bind(name, *scalars, options=(analytic,), module=contact_area):
             kernels = getattr(programs().contact, module.__name__.split(".")[-1])
-            return _bind_fields(self, module, kernels, name, options, scalars, disabled=disabled)
+            return _bind_fields(proxy(self), module, kernels, name, options, scalars, disabled=disabled)
 
         # Only these two geometry stages use the physical gap. Admission,
         # search and DAT keep the original settings tensor.
@@ -203,7 +208,7 @@ class ContactAlgo:
             self.force_settings = w._surface_settings().view(1, -1)
 
             def publish(name, *scalars):
-                return _bind_fields(self, contact_area, fb_kernels, name, (), scalars,
+                return _bind_fields(proxy(self), contact_area, fb_kernels, name, (), scalars,
                                     disabled=disabled, settings_field="force_settings")
 
         grid = w.contact_grid
@@ -217,9 +222,9 @@ class ContactAlgo:
         else:
             self.area_weight = gpu.ones((1, 1))
         self.trial_pose = self.body.trial if w.model.bodies else self.body.anchor
-        # Mesh worlds share a device budget. Other solvers still launch one
-        # batch across the world dimension and split their original grid.
-        limit = w.contact_schedule.response_grid if w.contact_schedule else max(1, 128 // worlds)
+        # Cached rigid and mesh worlds share the device budget. Grid-stride
+        # loops still cover every row, including queues larger than the grid.
+        limit = w.response_grid or max(1, 128 // worlds)
         history_jobs = max(1, min((w.cap + 127) // 128, limit))
         vertex_jobs = (w.n + 127) // 128
         if grid:
@@ -254,9 +259,16 @@ class ContactAlgo:
             self.publication_calls = [(), ()]
             return
 
+        if rigid_schedule.flat_pairs and fb_kernels is None:
+            self.geometry_calls = [
+                (bind("round_history", first, options=(analytic, geometry[2])), bind("response_geometry", limit, first, options=geometry))
+                for first in (0, 1)
+            ]
+            self.publication_calls = [(bind("round_publish", first),) for first in (0, 1)]
+            return
         self.geometry_calls = [
-            (clear, gpu.by_contact_count(self.history.control, lambda jobs, first=first: bind("persistent_geometry", jobs, first), history_jobs, grid=grid),
-             bind("response_geometry", limit, first))
+            (clear, gpu.by_contact_count(self.history.control, lambda jobs, first=first: bind("persistent_geometry", jobs, first, options=geometry), history_jobs, grid=grid),
+             bind("response_geometry", limit, first, options=geometry))
             for first in (0, 1)
         ]
         self.publication_calls = [

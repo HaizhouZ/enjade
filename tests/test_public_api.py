@@ -46,7 +46,7 @@ class PublicApiTests(unittest.TestCase):
         with self.assertRaises(AttributeError):
             getattr(enjade, "unknown_option")
 
-    def test_settings_snapshot(self):
+    def test_edit_solver_settings(self):
         settings = enjade.SolverSettings()
         settings.inner = 10
         sim = enjade.Simulation(
@@ -57,9 +57,6 @@ class PublicApiTests(unittest.TestCase):
         self.assertEqual(sim.effective_pcg_options[0].inner, 10)
         sim.solver_options = settings
         self.assertEqual(sim.effective_pcg_options[0].inner, 20)
-
-    def test_edit_solver_settings(self):
-        sim = enjade.Simulation(enjade.SceneCfg(cloth={"sheet": enjade.ClothCfg()}).to_model())
         options = sim.solver_options
         self.assertEqual(sim.dat_report()["cloth_final_lp"], "scalar")
         options.cloth_final_lp = "component"
@@ -106,9 +103,6 @@ class PublicApiTests(unittest.TestCase):
                 enjade.Simulation(model, num_envs=n)
         with self.assertRaises(TypeError):
             enjade.Simulation([model], num_envs=2)
-
-    def test_single_model_only(self):
-        model = enjade.SceneCfg(cloth={"sheet": enjade.ClothCfg()}).to_model()
         for invalid in ([model], [model, model], iter([model]), lambda i: model):
             with self.subTest(value=invalid), self.assertRaisesRegex(TypeError, "one SceneCfg or Model"):
                 enjade.Simulation(invalid)

@@ -22,6 +22,7 @@ def _check_contact_schedule(bodies, mesh):
         return call
 
     assembly = AssemblyAlgo.__new__(AssemblyAlgo)
+    assembly.world = SimpleNamespace(mesh_budget=SimpleNamespace(overlap_bulk=True))
     assembly.dynamic_pattern = mesh
     assembly.analytic_collision = True
     assembly.initial_dt = 0.02
@@ -120,6 +121,8 @@ def check_batch(b, separated_trial=False, thickness=0.0):
     meta = int(I[0, Field.contact_features])
     face = int(I[0, meta + 1])
     cap = h.ids.shape[2]
+    assert h.births.shape == h.rows.shape
+    assert h.births.data_ptr() == h.order_work.data_ptr()
     h.keys[:, :, 0] = np.array([[point, face]], np.int32)
     h.ids[:, :, 0] = np.r_[point, tri].astype(np.int32)[None]
     h.weights[:, :, 0] = np.array([[1, -0.5, -0.25, -0.25]], np.float32)
@@ -192,6 +195,8 @@ def check_batch(b, separated_trial=False, thickness=0.0):
     slots.search_pages.Queue[:, 0, 1] = 0
     refresh(0.0008 + thickness)
     np.testing.assert_array_equal(b.integration.status[:, 1].numpy(), 0)
+    # A new contact must overwrite the previous sort's scratch before use.
+    h.order_work.fill_(-1)
     refresh(0.0004 + thickness)
     np.testing.assert_array_equal(b.integration.status[:, 1].numpy(), 1)
     np.testing.assert_array_equal(b.integration.status[:, 2].numpy(), 0)
@@ -225,24 +230,3 @@ def test_contact_retirement():
         _check_contact_retirement(form)
         _check_contact_retirement(form, True)
         _check_contact_retirement(form, True, 0.0005)
-
-
-class Solver:
-    def __init__(self):
-        self.calls = []
-
-    def advance(self, sweeps):
-        self.calls.append(sweeps)
-
-
-def test_step_dat_schedule():
-    simulation = Simulation.__new__(Simulation)
-    simulation.batch_execution = "serial"
-    simulation.runtime_batches = [object(), object()]
-    simulation._solvers = [Solver(), Solver()]
-    simulation.sweeps = 3
-    simulation._advance()
-    expected = [3]
-    assert all(solver.calls == expected for solver in simulation._solvers)
-    simulation._advance()
-    assert all(solver.calls == expected * 2 for solver in simulation._solvers)

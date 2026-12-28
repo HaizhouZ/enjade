@@ -5,14 +5,12 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import Enum, auto
-from functools import lru_cache
-from inspect import get_annotations, signature
-from typing import ClassVar, Protocol, TypeVar, runtime_checkable
+from inspect import get_annotations
+from typing import ClassVar, Protocol, TypeVar
 
 Snapshot = TypeVar("Snapshot")
 
 
-@runtime_checkable
 class ManagedState(Protocol[Snapshot]):
     """A binding transaction must be able to round-trip the same snapshot type."""
 
@@ -21,33 +19,12 @@ class ManagedState(Protocol[Snapshot]):
     def validate_bindings(self) -> None: ...
 
 
-@lru_cache(maxsize=256)
-def _check_method(function, arity: int) -> None:
-    signature(function).bind(*([None] * arity))
-
-
-def require_state(owner: ManagedState[Snapshot]) -> None:
-    # runtime_checkable only checks names. Check callable shapes before the
-    # first write, including the restore method that only runs on failure.
-    if not isinstance(owner, ManagedState):
-        raise TypeError(f"{type(owner).__name__} does not implement ManagedState")
-    for method, arity in ((owner.save_bindings, 0), (owner.restore_bindings, 1),
-                          (owner.validate_bindings, 0)):
-        function = getattr(method, "__func__", None)
-        if function is None:
-            signature(method).bind(*([None] * arity))
-        else:
-            _check_method(function, arity + 1)
-
-
 @contextmanager
 def binding_change(*owners: ManagedState[Snapshot]) -> Iterator[None]:
     """Validate before publication. Restore host references in reverse order.
 
     Stage new buffers privately. A snapshot cannot undo writes to live GPU memory.
     """
-    for owner in owners:
-        require_state(owner)
     saved = [(owner, owner.save_bindings()) for owner in owners]
     try:
         yield
@@ -119,7 +96,6 @@ class StateLayout(ManagedState[Snapshot], Protocol[Snapshot]):
 
 
 def validate_layout(record: StateLayout[Snapshot], lifetime: Lifetime) -> None:
-    require_state(record)
     if getattr(record, "lifetime", None) is not lifetime:
         raise TypeError(f"{type(record).__name__} must have {lifetime.name} lifetime")
     record.validate_bindings()

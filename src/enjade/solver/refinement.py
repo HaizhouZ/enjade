@@ -48,7 +48,7 @@ class Refinement:
         self.force = None
         if a.data.nt:
             self.force = gpu.BoundLaunch(
-                native.forces,
+                native.forces(a.material.reinforced),
                 a.data.forces.as_cute(1),
                 a.local.plan.elements.as_cute(1),
                 g.aligned.as_cute(2),

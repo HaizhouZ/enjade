@@ -8,7 +8,7 @@ from cutlass import cute
 from cutlass.utils import SmemAllocator
 
 from enjade.contact.views import element_ptr
-from enjade.aot.declarations import kernel_exports, kernel_launcher, tensor_arguments, variants
+from enjade.aot.declarations import kernel_exports, linear_kernel, tensor_arguments
 from enjade.common.fields import Field
 from enjade.common.preparation import block_sort
 
@@ -232,29 +232,15 @@ def _query_plan(kind: cutlass.Constexpr, I: cute.Tensor, Tree: cute.Tensor, Leav
             Plan[row, 0] = node
             Plan[row, 1] = (Tree[min(node, cute.size(Tree, mode=[0]) - 1), 2] if node < cute.size(Tree, mode=[0]) else cute.size(Tree, mode=[0]))
 
-def _launch(kernel, grid, *choices):
-    @kernel_launcher(kernel)
-    @cute.jit
-    def launch(*args):
-        blocks = grid(launch.arguments(*args))
-        if blocks > 0:
-            kernel(*args[:-1]).launch(grid=[blocks, 1, 1], block=[128, 1, 1], stream=args[-1])
-
-    launch.__name__ = kernel.__name__.lstrip("_")
-    return variants(*(choices or ((),)))(launch)
-
-
-def _tiles(tensor, extra=0):
-    return cute.ceil_div(cute.size(tensor, mode=[0]) + extra, 128)
-
-
-initial_overlaps = _launch(_initial_overlaps, lambda a: a.count)
-centers = _launch(_centers, lambda a: _tiles(a.Primitives))
-bvh_level = _launch(_bvh_level, lambda a: 1 << a.level)
-leaf_ranks = _launch(_leaf_ranks, lambda a: _tiles(a.Leaves))
-query_extent = _launch(_query_extent, lambda a: 1)
-query_keys = _launch(_query_keys, lambda a: _tiles(a.Order))
-query_plan = _launch(_query_plan, lambda a: _tiles(a.Order, 8 if a.kind == 0 else 2), (0,), (1,))
+initial_overlaps = linear_kernel(_initial_overlaps, lambda a: a.count, tile=1)
+centers = linear_kernel(_centers, "Primitives")
+bvh_level = linear_kernel(_bvh_level, lambda a: 1 << a.level, tile=1)
+leaf_ranks = linear_kernel(_leaf_ranks, "Leaves")
+query_extent = linear_kernel(_query_extent, lambda a: 1, tile=1)
+query_keys = linear_kernel(_query_keys, "Order")
+query_plan = linear_kernel(
+    _query_plan, lambda a: cute.size(a.Order, mode=[0]) + (8 if a.kind == 0 else 2), (0,), (1,),
+)
 
 
 def aot_exports():

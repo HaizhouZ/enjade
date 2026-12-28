@@ -6,10 +6,9 @@ from typing import Optional
 
 import cutlass
 from cutlass import cute
-from cutlass.runtime import make_fake_stream
 import cuda.bindings.driver as cuda
 
-from enjade.aot.declarations import batched_kernel, variants
+from enjade.aot.declarations import batched_kernel, tensor_arguments, variants
 from enjade.common.views import local_arrays
 from enjade.model.body_math import inverse_frame, pose_matrix, quaternion_matrix, quaternion_multiply
 
@@ -189,7 +188,7 @@ def _joint_transform(target, joint_frames, w, joint, parent, child, kind, angle,
     )
     for k in cutlass.range_constexpr(4):
         parent_q[k] = cutlass.Float32(k == 0)
-        if parent >= 0:
+        if parent >= 0 and cute.size(target, mode=[2]) == 7:
             parent_q[k] = target[w, parent, 3 + k]
         temporary[k] = cutlass.Float32(
             (joint_frames)[w, joint, 0, 3 + k]
@@ -213,8 +212,28 @@ def _joint_transform(target, joint_frames, w, joint, parent, child, kind, angle,
     )
     for k in cutlass.range_constexpr(4):
         child_q[k] /= norm
-        target[w, child, 3 + k] = cutlass.Float32(child_q[k])
     quaternion_matrix(child_q, child_r)
+    if cute.size(target, mode=[2]) == 12:
+        # The joint frames above are parent-local for ABD. Compose with
+        # the full parent map, preserving shear and stretch along the chain.
+        if parent >= 0:
+            pose_matrix(target, w, parent, parent_r)
+            for j in cutlass.range_constexpr(3):
+                for k in cutlass.range_constexpr(3):
+                    temporary[k] = frame_r[k, j]
+                    inverse[k] = child_r[k, j]
+                for k in cutlass.range_constexpr(3):
+                    frame_r[k, j] = 0.0
+                    child_r[k, j] = 0.0
+                    for a in cutlass.range_constexpr(3):
+                        frame_r[k, j] += parent_r[k, a] * temporary[a]
+                        child_r[k, j] += parent_r[k, a] * inverse[a]
+        for j in cutlass.range_constexpr(3):
+            for k in cutlass.range_constexpr(3):
+                target[w, child, 3 + 3 * j + k] = child_r[k, j]
+    else:
+        for k in cutlass.range_constexpr(4):
+            target[w, child, 3 + k] = cutlass.Float32(child_q[k])
     for k in cutlass.range_constexpr(3):
         value = cutlass.Float32(0)
         if parent >= 0:
@@ -478,8 +497,6 @@ def aot_exports():
 
 
 def aot_arguments(function, choices):
-    import inspect
-    from typing import get_args
     integers = {"order", "owners", "joints", "joint_ids", "scratch", "descendants", "status", "clock"}
     ranks = {
         "reset_joints": dict(target=3, joint_ids=2, joint_frames=4, order=1, qpos=2,
@@ -492,36 +509,11 @@ def aot_arguments(function, choices):
         "kinematic_drive": {'target': 3, 'joint_ids': 2, 'joint_frames': 4, 'joint_control': 3, 'status': 2, 'targets': 2, 'clock': 1},
     }
     ranks["recorded_drive_io"] = dict(ranks["joint_drive"], action=2)
-    values = list(choices)
-    for name, parameter in list(inspect.signature(function, eval_str=True).parameters.items())[len(choices):]:
-        annotation = parameter.annotation
-        members = get_args(annotation)
-        if type(None) in members:
-            needed = not choices[1] if name.startswith("keys") else choices[0]
-            if not needed:
-                values.append(None)
-                continue
-            annotation, = (member for member in members if member is not type(None))
-        if annotation is cute.Pointer:
-            dtype = cutlass.Int32 if name == "clock" else cutlass.Float32
-            values.append(cute.runtime.make_ptr(dtype, 0, cute.AddressSpace.gmem))
-        elif annotation is cute.Tensor:
-            rank = ranks[function.__name__][name]
-            dtype = cutlass.Int32 if name in integers else cutlass.Float32
-            values.append(cute.runtime.make_fake_tensor(
-                dtype, tuple(cute.sym_int32() for _ in range(rank)),
-                tuple(cute.sym_int64() if i < rank - 1 else 1 for i in range(rank)),
-            ))
-        elif annotation is cutlass.Boolean:
-            values.append(cutlass.Boolean(False))
-        elif annotation is cutlass.Int32:
-            values.append(cutlass.Int32(0))
-        elif annotation is cutlass.Int64:
-            values.append(cutlass.Int64(0))
-        elif annotation is cutlass.Float32:
-            values.append(cutlass.Float32(0))
-        elif annotation is cuda.CUstream:
-            values.append(make_fake_stream())
-        else:
-            raise TypeError(f"Unsupported AOT argument: {function.__name__}.{name}")
-    return tuple(values)
+
+    def layout(name):
+        return ranks[function.__name__][name], "i" if name in integers else "f"
+
+    def enabled(name):
+        return not choices[1] if name.startswith("keys") else choices[0]
+
+    return tensor_arguments(function, choices, layout, enabled)

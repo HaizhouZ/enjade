@@ -72,5 +72,5 @@ class ContactWrench:
         if stream is None:
             self.graph.replay()
         else:
-            with gpu.stream(gpu.Stream(handle=stream)):
+            with gpu.stream(stream):
                 self.graph.replay()

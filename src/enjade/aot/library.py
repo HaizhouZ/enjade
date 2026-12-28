@@ -7,19 +7,23 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Protocol
 
-from cutlass.runtime import load_module
+from cutlass.runtime import ExternalBinaryModule, load_module
 
 from enjade.aot.install import ARTIFACT_ABI, artifact_path
 
 
-@lru_cache(maxsize=1)
-def load_runtime():
+def load_support(name, *, mode=ctypes.DEFAULT_MODE):
     from enjade.aot.dispatch import artifact_directory
 
     support = artifact_directory("pcg_artifacts")
-    info = json.loads((support / "manifest.json").read_text())["kernels"]["runtime"]
+    info = json.loads((support / "manifest.json").read_text())["kernels"][name]
     path = artifact_path(support, info)
-    return [ctypes.CDLL(str(path.resolve()), mode=ctypes.RTLD_GLOBAL)]
+    return ctypes.CDLL(str(path.resolve()), mode=mode)
+
+
+@lru_cache(maxsize=1)
+def load_runtime():
+    return load_support("runtime", mode=ctypes.RTLD_GLOBAL)
 
 
 class NativeKernel(Protocol):
@@ -31,7 +35,6 @@ class Library:
 
     directory: Path
     manifest: dict
-    runtime_libraries: list[ctypes.CDLL]
     modules: list[object]
     kernels: list[NativeKernel]
 
@@ -55,10 +58,10 @@ class Library:
             from enjade.aot.hybrid_inventory import verify_hybrid_inventory
 
             verify_hybrid_inventory(self.directory, self.manifest, arch)
-        self.runtime_libraries = load_runtime()
+        load_runtime()
         self.modules = []
         self.kernels = []
-        loaded = {}
+        loaded: dict[str, tuple[ExternalBinaryModule, tuple[str, int | None]]] = {}
         for entry in self.manifest["kernels"].values():
             filename = entry["file"]
             signature = (entry["sha256"], entry.get("bytes"))

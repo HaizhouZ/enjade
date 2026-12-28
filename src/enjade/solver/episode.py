@@ -1,14 +1,11 @@
 """In-place resets for fixed-topology environments. No solver or graph rebuild."""
 from __future__ import annotations
 
-import ctypes
 from dataclasses import dataclass
-from functools import lru_cache
 
 import numpy as np
 
 from enjade.aot.dispatch import programs
-from enjade.aot.library import load_runtime
 from enjade.common import runtime as gpu
 from enjade.common.fields import Field
 
@@ -73,17 +70,15 @@ def selection(sim, env_ids, mask):
     return selected
 
 
-@lru_cache(maxsize=1)
-def _kernel():
-    fn = load_runtime()[0].vertex_reset_episodes
-    ptr, integer = ctypes.c_void_p, ctypes.c_int
-    fn.argtypes = (ptr, integer, ptr, integer, ptr)
-    fn.restype = integer
-    return fn
+def _apply(table, mask, workers):
+    byte = mask.element_size() == 1
+    kernel = programs().solver.segments.segments(False, byte)
+    kernel(table.cute_flat, mask.view("uint8").cute_flat if byte else mask.cute_flat,
+           len(table), min(len(table), workers), gpu.current_stream().native_handle)
 
 
 class _Segments:
-    """Build the reset.cu table once per binding. All counts are in 32-bit words."""
+    """Build the segment table once per binding. All counts are in 32-bit words."""
 
     def __init__(self):
         self.rows: list[tuple[int, ...]] = []
@@ -118,7 +113,7 @@ class _Segments:
     def ones(self, buf):
         self.write(buf, first=0x3f800000)  # float32 1
 
-    def contacts(self, w, solver):
+    def contacts(self, w, solver, *, snapshot=False):
         h, p = w.contact_history, solver.plane.data
         cap = w.cap
         self.zero(h.control, h.seen, h.state, h.previous, h.numeric_counts, h.corner_masks,
@@ -131,9 +126,17 @@ class _Segments:
         self.write(h.free, first=cap - 1, increment=-1)
         self.write(h.response_heads[3 * cap:4 * cap], increment=1)
         self.zero(h.response_heads[4 * cap:])
+        if snapshot:
+            # A replay can reuse live contact slots. Preserve their payload,
+            # including the geometry referenced by response_heads.
+            self.zero(h.keys, h.weights, h.data, h.response_geometry)
+            return
         for col in (8, 9):
             self.write(h.response_geometry[:, col], first=-1)
 
+        self.invalidate_caches(solver)
+
+    def invalidate_caches(self, solver):
         # Keep the arena reservations. Empty every incident range, then epoch
         # one rebuilds the active sparsity pattern from the next contact set.
         starts = solver.local.data.contact_offsets[0]
@@ -149,6 +152,8 @@ class _Segments:
                       pages.node_dirty, pages.vertex_dirty, pages.query_sizes)
 
     def motion(self, w, batch, solver, io=None):
+        for dst, initial in solver.plastic_reset:
+            self.write(dst, initial)
         position, velocity = w.initial
         x = batch.integration
         for dest in (x.positions, x.trial, x.anchor, x.target):
@@ -158,9 +163,10 @@ class _Segments:
             self.write(w.scalars[start:start + position.numel()], position)
         self.write(x.velocity, velocity)
         self.zero(x.force, x.displacement, x.status, w.cursor, w.degrees,
-                  solver.assembly.data.diagnostic, solver.pcg.history)
+                  solver.assembly.data.diagnostic)
+        if solver.pcg.history is not None:
+            self.zero(solver.pcg.history)
         self.ones(x.factors)
-        self.write(x.keys, first=-1)
         self.zero(w.integers[Field.candidate_count:Field.contact_count + 1],
                   w.integers[Field.dat_vertex_count:Field.dat_vertex_count + 1])
         start = solver.initial_motion
@@ -183,19 +189,31 @@ class _Segments:
                 for field in range(3):
                     self.write(io.planes[field, self.world], io.initial[field, self.world])
             self.zero(joint.multiplier, joint.error, joint.response)
+        if w.rod is not None:
+            self.write(w.rod.nodes, w.rod.initial)
+            self.write(w.rod.rest, w.rod.original)
+            self.zero(w.rod.status)
+        if w.bonds is not None:
+            self.zero(w.bonds._device.peak, w.bonds._device.error)
         mpm = w.model.mpm
         if mpm is not None:
-            self.write(mpm.x, mpm.initial_x)
-            self.write(mpm.v, mpm.initial_v)
-            self.write(mpm.F, mpm.initial_F)
-            self.write(mpm.G, mpm.initial_G)
-            if mpm.is_plastic:
-                self.write(mpm.plastic_volume, mpm.initial_plastic_volume)
+            for dst, src in mpm.reset_pairs():
+                self.write(dst, src)
             self.zero(mpm.centers, mpm.status)
+            if mpm.fracture is not None:
+                for dst, value in mpm.fracture.reset_values(w):
+                    if isinstance(value, int):
+                        self.write(dst, first=value)
+                    else:
+                        self.write(dst, value)
 
     def recording(self, w, start, record, io=None):
         # Only the prefix through the device clock is valid. Row zero starts
         # the new episode, subsequent launches overwrite the old suffix.
+        for dst, src in record.origins.values():
+            self.write(dst, src)
+        if start is None:
+            return
         self.write(record.positions[0], w.initial[0])
         if start.pose is not None:
             self.write(record.poses[0], start.pose)
@@ -206,35 +224,70 @@ class _Segments:
                   record.body_contacts[0], record.reactions[0], record.plane_load[0])
 
 
+class StepCheckpoint:
+    """Snapshot a coupled world between fixed-point trials, without host transfers."""
+
+    def __init__(self, sim, *extra, index=0):
+        self.workers = sim.worlds[index].mesh_budget.share
+        solver = sim._solvers[index]
+        plan = _Segments()
+        plan.motion(sim.worlds[index], sim.runtime_batches[index], solver)
+        plan.contacts(sim.worlds[index], solver, snapshot=True)
+        plan.zero(sim._execution.counters[index], *(x for x in extra if x is not None))
+        self.count = len(plan.rows)
+        # Restore live state and invalidate overwritten search pages in one launch.
+        plan.invalidate_caches(solver)
+        rows = np.asarray(plan.rows, np.int64)
+        live = rows[:self.count]
+        words = live[:, 2]
+        self.data = gpu.empty(int(words.sum()), dtype="int32")
+        live[:, 1] = self.data.data_ptr() + 4 * (np.cumsum(words) - words)
+        self.table = gpu.tensor(rows)
+        self.mask = gpu.ones(1, dtype="int32")
+        self.save_kernel = gpu.BoundLaunch(
+            programs().solver.segments.segments(True, False), self.table.cute_flat,
+            self.mask.cute_flat, self.count, min(self.count, self.workers),
+        )
+
+    def save(self):
+        self.save_kernel()
+
+    def restore(self):
+        _apply(self.table, self.mask, self.workers)
+
+
 class EpisodeReset:
     """The table borrows pointers from one solver generation and optional run."""
 
     def __init__(self, sim, run):
         plan = _Segments()
-        for i, (w, batch, solver) in enumerate(zip(sim.worlds, sim.runtime_batches, sim._solvers, strict=True)):
+        self.workers = sim.worlds[0].mesh_budget.blocks
+        for i, w in enumerate(sim.worlds):
             plan.world = i
-            plan.motion(w, batch, solver, run.joint_io if run is not None else None)
-            plan.contacts(w, solver)
-            plan.zero(sim._execution.counters[i])
+            if w.has_solid:
+                solver = sim._solvers[i]
+                plan.motion(w, sim.runtime_batches[i], solver, run.joint_io if run is not None else None)
+                plan.contacts(w, solver)
+                plan.zero(sim._execution.counters[i])
+            else:
+                plan.zero(w.count)
+            if w.flow is not None:
+                w.flow._reset_plan(plan)
             if run is not None:
                 if run.independent or i == 0:
                     plan.zero(run.state[i])
                 if run.records:
-                    plan.recording(w, solver.initial_motion, run.records[i], run.joint_io)
+                    plan.recording(w, solver.initial_motion if w.has_solid else None, run.records[i], run.joint_io)
         self.table = gpu.tensor(np.asarray(plan.rows, dtype=np.int64))
         self._host_mask = gpu.empty(sim.num_envs, dtype="uint8")
         self.done = gpu.zeros(sim.num_envs, dtype="bool")
-        self.kernel = _kernel()
 
     def launch(self, selected):
         if isinstance(selected, gpu.Tensor):
             mask = selected
         else:
             mask = self._host_mask.copy_(selected)
-        code = self.kernel(self.table.data_ptr(), len(self.table), mask.data_ptr(),
-                           mask.element_size(), gpu.current_stream().cuda_stream)
-        if code:
-            raise RuntimeError(f"CUDA episode reset failed ({code})")
+        _apply(self.table, mask, self.workers)
         return mask
 
 
@@ -251,6 +304,7 @@ class ArticulationReset:
         if run.joint_io is None or run.records or run.controller is not None:
             raise ValueError("Articulation reset requires joint_io without recording or controllers")
         first = sim.worlds[0]
+        self.workers = first.mesh_budget.blocks
         if any(w.body_dofs != 6 or w.model.mpm is not None or w.n != first.n or
                w.model.body_names != first.model.body_names or
                w.model.soft_vertex_count != first.model.soft_vertex_count for w in sim.worlds):
@@ -360,16 +414,10 @@ class ArticulationReset:
         self._projection.replay()
         self.commit()
 
-    def _apply(self, table, mask):
-        code = _kernel()(table.data_ptr(), len(table), mask.data_ptr(),
-                         mask.element_size(), gpu.current_stream().cuda_stream)
-        if code:
-            raise RuntimeError(f"CUDA articulation reset failed ({code})")
-
     def restore_defaults(self, mask):
-        self._apply(self.defaults, mask)
+        _apply(self.defaults, mask, self.workers)
 
     def commit(self):
         """Submit the staged state on the current stream using the full boolean mask."""
         self.run.reset(mask=self.mask)
-        self._apply(self.table, self.mask)
+        _apply(self.table, self.mask, self.workers)

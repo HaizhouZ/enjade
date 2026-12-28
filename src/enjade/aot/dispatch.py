@@ -1,6 +1,6 @@
 """Compiler-free kernel selection using generated artifact metadata."""
-from __future__ import annotations
 
+from __future__ import annotations
 
 import os
 from functools import lru_cache
@@ -11,15 +11,18 @@ if TYPE_CHECKING:
     from enjade.aot._program_types import Programs
 
 
-def artifact_directory(kind="artifacts"):
+def _native_build():
+    """Return the active build root, or None for a packaged installation."""
     override = os.getenv("VERTEX_NATIVE_DIR")
     if override:
-        return Path(override) / kind
-    # A source checkout uses the same CMake output as the wheel build.
+        return Path(override)
     root = Path(__file__).resolve().parents[3]
-    if (root / "pyproject.toml").is_file():
-        return root / "build/native" / kind
-    return Path(__file__).with_name(kind)
+    return root / "build/native" if (root / "pyproject.toml").is_file() else None
+
+
+def artifact_directory(kind="artifacts"):
+    build = _native_build()
+    return build / kind if build is not None else Path(__file__).with_name(kind)
 
 
 @lru_cache(maxsize=1)
@@ -50,9 +53,7 @@ def programs() -> Programs:
     except KeyError:
         raise RuntimeError("Typed native exports are missing; rebuild the library")
     path = artifact_path(library.directory, bindings)
-    spec = importlib.util.spec_from_file_location(
-        "enjade.aot._native_programs", path
-    )
+    spec = importlib.util.spec_from_file_location("enjade.aot._native_programs", path)
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load native kernel bindings from {path}")
     module = importlib.util.module_from_spec(spec)

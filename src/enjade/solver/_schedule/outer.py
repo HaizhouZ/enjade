@@ -1,10 +1,29 @@
 # SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Frame boundaries and device control flow for the Newton iterations."""
 
+from __future__ import annotations
+
 from functools import partial
+from typing import TYPE_CHECKING
 
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
+
+
+if TYPE_CHECKING:
+    from ..dual_state_step import DualStateSolve
+    from .execution import OuterExit
+
+
+def _direction(solver: DualStateSolve) -> None:
+    """All solid operators contribute to one resident solve per direction."""
+    solver._reset_predictor(False)
+    rod = solver.assembly.world.rod
+    if rod is not None:
+        rod.assemble()
+    solver.pcg.solve()
+    if solver._mpm is not None:
+        solver._mpm.finish_solve()
 
 
 def _control(counter, count, repeat, following=0):
@@ -14,13 +33,13 @@ def _control(counter, count, repeat, following=0):
 
 
 class OuterSchedule:
-    def __init__(self):
+    def __init__(self) -> None:
         self.counter = gpu.empty(1, dtype=gpu.int32)
-        self.loop_stream = gpu.Stream()
-        self.branch_stream = gpu.Stream()
-        self.exit_test = None
+        self.loop_stream = gpu.conditional_stream()
+        self.branch_stream = gpu.conditional_stream()
+        self.exit_test: OuterExit | None = None
 
-    def run(self, solver, sweeps):
+    def run(self, solver: DualStateSolve, sweeps: int) -> None:
         adaptive = self.exit_test is not None and sweeps > 2
         capture = gpu.is_current_stream_capturing()
         if adaptive and not capture:
@@ -31,7 +50,9 @@ class OuterSchedule:
         # its terminal direction inside the loop, before multiplier recovery.
         terminal = solver.final_accept is not None and not adaptive
         count = sweeps - int(terminal)
-        if capture and count > 2 and solver.refinement is None:
+        # Inline short, fixed sweeps to avoid a nested device loop per world.
+        inline = solver.dat.schedule.inline(count, adaptive)
+        if capture and count > 2 and solver.refinement is None and not inline:
             self._capture(solver, count, self.exit_test if adaptive else None)
         else:
             for outer in range(count):
@@ -40,13 +61,15 @@ class OuterSchedule:
                     solver.prepare_outer(first)
                 else:
                     solver.refinement.prepare(outer, first)
-                solver.solve_outer()
+                _direction(solver)
+                solver.finish_outer()
         if terminal:
             solver.prepare_outer(int(count == 0))
-            solver.solve_outer(solver.final_accept)
+            _direction(solver)
+            solver.finish_outer(solver.final_accept)
         solver.commit_frame()
 
-    def _capture(self, solver, count, exit_test):
+    def _capture(self, solver: DualStateSolve, count: int, exit_test: OuterExit | None) -> None:
         # Only a distinct response or an adaptive warm start needs another
         # solver body. A geometry-only difference can reuse the loop solve.
         regular, initial = solver.contact.response_calls
@@ -54,27 +77,39 @@ class OuterSchedule:
         refresh_ahead = not solve_first and solver.assembly_plan.first_differs
         if solve_first:
             solver.prepare_outer(1)
-            solver.solve_outer()
+            _direction(solver)
+            solver.finish_outer()
         elif refresh_ahead:
             solver.refresh_outer(1)
 
         counter = self.counter if exit_test is None else exit_test.count
         start = partial(_control, counter, count - int(solve_first))
         with gpu.conditional(gpu.ConditionalMode.WHILE, self.loop_stream, start) as repeat:
-            capture_solve = solver.assembly_plan.capture_solve
-            if capture_solve is not None:
-                capture_solve(solver)
-            else:
+            # Recover mesh multipliers only after line search scales the direction.
+            branches = solver.assembly_plan.capture_branches if solver.linesearch is None else None
+            if branches is None:
                 if not refresh_ahead:
                     solver.refresh_outer(0)
                 solver.assemble_outer(0)
-                solver.solve_direction()
+                _direction(solver)
+            else:
+                stream, choose, calls = branches
+
+                def solve(index):
+                    calls[index]()
+                    _direction(solver)
+                    # Stable empty rows need no mesh force writeback.
+                    if index:
+                        for recover in solver.contact_recovery.mesh_calls:
+                            recover()
+
+                gpu.graph_switch(stream, choose, tuple(partial(solve, i) for i in range(len(calls))))
             if exit_test is not None:
                 decide = partial(exit_test.decide, solver.pcg, count, repeat)
                 with gpu.conditional(gpu.ConditionalMode.IF, self.branch_stream, decide):
                     solver.finish_outer()
             else:
-                solver.finish_outer(mesh_recovered=capture_solve is not None)
+                solver.finish_outer(mesh_recovered=branches is not None)
                 if refresh_ahead:
                     # Refresh only if the countdown requests another sweep.
                     follow = partial(_control, counter, 0, repeat)

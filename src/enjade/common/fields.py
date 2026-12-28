@@ -15,6 +15,9 @@ class Field:
     edge_indices = 10
     tri_offsets = 11
     tri_inc = 12
+    section_start = 13
+    section_end = 14
+    section_width = 15
     contact_offsets = 18
     contact_inc = 19
     dat_candidates = 20

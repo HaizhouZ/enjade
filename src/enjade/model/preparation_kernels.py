@@ -5,9 +5,9 @@ from cutlass import cute
 from cutlass.utils import SmemAllocator
 import cuda.bindings.driver as cuda
 
-from enjade.aot.declarations import kernel_exports, variants
+from enjade.aot.declarations import descriptor_arguments, kernel_exports, linear_kernel, variants
 from enjade.common.device import key_lower_bound
-from enjade.common.math import nextafter
+from enjade.common.math import determinant, nextafter
 from enjade.common.views import local_arrays
 from enjade.model.body_math import quaternion_matrix
 
@@ -18,7 +18,7 @@ def _components(TriIndices: cute.Tensor, Parent: cute.Tensor):
     for _lane in range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
         triangle = _block * 128 + _lane
         if triangle < cute.size(TriIndices, mode=[0]):
-            for corner in cutlass.range_constexpr(1, 3):
+            for corner in cutlass.range(1, cute.size(TriIndices, mode=[1])):
                 a = cutlass.Int32(TriIndices[triangle, 0])
                 b = cutlass.Int32(TriIndices[triangle, corner]
                 )
@@ -87,59 +87,9 @@ def _plate_bending_kernel(TriIndices: cute.Tensor, TriAreas: cute.Tensor, EdgeIn
             )
 
 
-
-@variants(())
-@cute.jit
-def components(
-    triindices: cute.Tensor,
-    parent: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(triindices, mode=[0]) > 0:
-        _components(triindices, parent).launch(
-            grid=[cute.ceil_div(cute.size(triindices, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def contact_area_initial(
-    triareas: cute.Tensor,
-    offsets: cute.Tensor,
-    entries: cute.Tensor,
-    owners: cute.Tensor,
-    meta: cute.Tensor,
-    result: cute.Tensor,
-    labels: cute.Tensor,
-    error: cute.Tensor,
-    soft: cutlass.Int32,
-    reference: cutlass.Float32,
-    stream: cuda.CUstream,
-):
-    if cute.size(result, mode=[0]) > 0:
-        _contact_area_initial(triareas, offsets, entries, owners, meta, result, labels, error, soft, reference).launch(
-            grid=[cute.ceil_div(cute.size(result, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def plate_bending_kernel(
-    triindices: cute.Tensor,
-    triareas: cute.Tensor,
-    edgeindices: cute.Tensor,
-    edgerestlength: cute.Tensor,
-    edgebendingproperties: cute.Tensor,
-    offsets: cute.Tensor,
-    entries: cute.Tensor,
-    modulus: cutlass.Float32,
-    damping: cutlass.Float32,
-    stream: cuda.CUstream,
-):
-    if cute.size(edgeindices, mode=[0]) > 0:
-        _plate_bending_kernel(triindices, triareas, edgeindices, edgerestlength, edgebendingproperties, offsets, entries, modulus, damping).launch(
-            grid=[cute.ceil_div(cute.size(edgeindices, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
+components = linear_kernel(_components, "TriIndices")
+contact_area_initial = linear_kernel(_contact_area_initial, "Result")
+plate_bending_kernel = linear_kernel(_plate_bending_kernel, "EdgeIndices")
 
 
 @cute.kernel
@@ -179,6 +129,20 @@ def _incidence_offsets(
 
 
 @cute.kernel
+def _tag_components(parent: cute.Tensor, flags: cute.Tensor):
+    vertex = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+    if vertex < cute.size(parent, mode=[0]):
+        root = cutlass.Int32(vertex)
+        while parent[root] != root:
+            root = parent[root]
+        # Runtime only. Leave the free and prescribed flags unchanged.
+        flags[vertex] = (flags[vertex] & 3) | ((root + 1) << 2)
+
+
+tag_components = linear_kernel(_tag_components, "parent")
+
+
+@cute.kernel
 def _component_keys(
     Parent: cute.Tensor,
     Keys: cute.Tensor,
@@ -205,39 +169,11 @@ def _topology_keys(
         )
 
 
-@variants(("float32",))
-@cute.jit
-def scale(dtype: cutlass.Constexpr, data: cute.Tensor, factor: cutlass.Float32, stream: cuda.CUstream):
-    if cute.size(data, mode=[0]) > 0:
-        _scale(dtype, data, factor).launch(grid=[cute.ceil_div(cute.size(data, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream)
-
-
-@variants(())
-@cute.jit
-def incidence_keys(rows: cute.Tensor, keys: cute.Tensor, stream: cuda.CUstream):
-    if cute.size(rows, mode=[0]) > 0:
-        _incidence_keys(rows, keys).launch(grid=[cute.ceil_div(cute.size(rows, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream)
-
-
-@variants(())
-@cute.jit
-def incidence_offsets(rows: cute.Tensor, offsets: cute.Tensor, stream: cuda.CUstream):
-    if cute.size(rows, mode=[0]) > 0:
-        _incidence_offsets(rows, offsets).launch(grid=[cute.ceil_div(cute.size(rows, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream)
-
-
-@variants(())
-@cute.jit
-def component_keys(parent: cute.Tensor, keys: cute.Tensor, stream: cuda.CUstream):
-    if cute.size(parent, mode=[0]) > 0:
-        _component_keys(parent, keys).launch(grid=[cute.ceil_div(cute.size(parent, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream)
-
-
-@variants(())
-@cute.jit
-def topology_keys(edges: cute.Tensor, keys: cute.Tensor, stream: cuda.CUstream):
-    if cute.size(edges, mode=[0]) > 0:
-        _topology_keys(edges, keys).launch(grid=[cute.ceil_div(cute.size(edges, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream)
+scale = linear_kernel(_scale, "A", ("float32",))
+incidence_keys = linear_kernel(_incidence_keys, "Rows")
+incidence_offsets = linear_kernel(_incidence_offsets, "Rows")
+component_keys = linear_kernel(_component_keys, "Parent")
+topology_keys = linear_kernel(_topology_keys, "Edges")
 
 
 @cute.kernel
@@ -476,8 +412,6 @@ def _validate_integer(
             cute.arch.atomic_or(Error.iterator, cutlass.Int32(1))
 
 
-
-
 @cute.kernel
 def _validate_indices(
     Rows: cute.Tensor,
@@ -554,6 +488,32 @@ def _rigid_edges(
             Edges[index, 0], Edges[index, 1] = -1, -1
             Edges[index, 2] = cutlass.Int32(Keys[cutlass.Int32(Reps[index]), 0]) + offset
             Edges[index, 3] = cutlass.Int32(Keys[cutlass.Int32(Reps[index]), 1]) + offset
+
+
+@cute.kernel
+def _solid_mass(
+    Q: cute.Tensor,
+    Tet: cute.Tensor,
+    Offsets: cute.Tensor,
+    Entries: cute.Tensor,
+    Mass: cute.Tensor,
+    density: cutlass.Float32,
+):
+    vertex = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+    if vertex < cute.size(Mass, mode=[0]):
+        # Each incident tet contributes rho * det(Dm) / (6 * 4).
+        value = cutlass.Float64(0)
+        edges = cute.make_rmem_tensor((3, 3), cutlass.Float64)
+        entry = cutlass.Int32(Offsets[vertex])
+        while entry < cutlass.Int32(Offsets[vertex + 1]):
+            cell = cutlass.Int32(Entries[entry]) // 4
+            for i in cutlass.range_constexpr(3):
+                origin = cutlass.Float64(Q[Tet[cell, 0], i])
+                for j in cutlass.range_constexpr(3):
+                    edges[i, j] = cutlass.Float64(Q[Tet[cell, j + 1], i]) - origin
+            value += determinant(edges)
+            entry += 1
+        Mass[vertex] = cutlass.Float32(value * cutlass.Float64(density) / 24.0)
 
 
 @cute.kernel
@@ -656,32 +616,10 @@ def _proxy_faces(
                 Tri[index, i] = cutlass.Int32(Proxies[index])
 
 
-@variants(())
-@cute.jit
-def pack_vertices(mask: cute.Tensor, prefix: cute.Tensor, vertices: cute.Tensor, meta: cute.Tensor, slot: cutlass.Int32, stream: cuda.CUstream):
-    if cute.size(mask, mode=[0]) > 0:
-        _pack_vertices(mask, prefix, vertices, meta, slot).launch(grid=[cute.ceil_div(cute.size(mask, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream)
-
-
-@variants(())
-@cute.jit
-def body_points(points: cute.Tensor, pose: cute.Tensor, result: cute.Tensor, stream: cuda.CUstream):
-    if cute.size(points, mode=[0]) > 0:
-        _body_points(points, pose, result).launch(grid=[cute.ceil_div(cute.size(points, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream)
-
-
-@variants(())
-@cute.jit
-def offset_indices(rows: cute.Tensor, indices: cute.Tensor, offset: cutlass.Int32, stream: cuda.CUstream):
-    if cute.size(rows, mode=[0]) > 0:
-        _offset_indices(rows, indices, offset).launch(grid=[cute.ceil_div(cute.size(rows, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream)
-
-
-@variants(())
-@cute.jit
-def collision_filter(ids: cute.Tensor, filter: cute.Tensor, stream: cuda.CUstream):
-    if cute.size(ids, mode=[0]) > 0:
-        _collision_filter(ids, filter).launch(grid=[cute.ceil_div(cute.size(ids, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream)
+pack_vertices = linear_kernel(_pack_vertices, "Mask")
+body_points = linear_kernel(_body_points, "Points")
+offset_indices = linear_kernel(_offset_indices, "Rows")
+collision_filter = linear_kernel(_collision_filter, "Ids")
 
 
 @variants(())
@@ -700,137 +638,17 @@ def topology_features(
         _topology_features(Triangles, Keys, Order, Features, Error, vertex_count).launch(grid=[cute.ceil_div(count, 128), 1, 1], block=[128, 1, 1], stream=stream)
 
 
-@variants(())
-@cute.jit
-def mesh_edge_second(
-    Reps: cute.Tensor,
-    Inverse: cute.Tensor,
-    Second: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    count = cute.size(Inverse, mode=[0])
-    if count > 0:
-        _mesh_edge_second(Reps, Inverse, Second).launch(grid=[cute.ceil_div(count, 128), 1, 1], block=[128, 1, 1], stream=stream)
-
-
-@variants(())
-@cute.jit
-def mesh_edge_publish(
-    Tri: cute.Tensor,
-    Reps: cute.Tensor,
-    Order: cute.Tensor,
-    Second: cute.Tensor,
-    Result: cute.Tensor,
-    Error: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    count = cute.size(Order, mode=[0])
-    if count > 0:
-        _mesh_edge_publish(Tri, Reps, Order, Second, Result, Error).launch(grid=[cute.ceil_div(count, 128), 1, 1], block=[128, 1, 1], stream=stream)
-
-
-@variants(("float32",))
-@cute.jit
-def validate(
-    dtype: cutlass.Constexpr,
-    A: cute.Tensor,
-    Error: cute.Tensor,
-    lower: cutlass.Float32,
-    upper: cutlass.Float32,
-    binary: cutlass.Int32,
-    stream: cuda.CUstream,
-):
-    count = cute.size(A, mode=[0])
-    if count > 0:
-        _validate(dtype, A, Error, lower, upper, binary).launch(grid=[cute.ceil_div(count, 128), 1, 1], block=[128, 1, 1], stream=stream)
-
-
-@variants(("int32",), ("int64",))
-@cute.jit
-def validate_integer(
-    dtype: cutlass.Constexpr,
-    A: cute.Tensor,
-    Error: cute.Tensor,
-    lower: cutlass.Int64,
-    upper: cutlass.Int64,
-    binary: cutlass.Int32,
-    stream: cuda.CUstream,
-):
-    count = cute.size(A, mode=[0])
-    if count > 0:
-        _validate_integer(dtype, A, Error, lower, upper, binary).launch(grid=[cute.ceil_div(count, 128), 1, 1], block=[128, 1, 1], stream=stream)
-
-
-@variants(())
-@cute.jit
-def validate_indices(
-    Rows: cute.Tensor,
-    Error: cute.Tensor,
-    vertices: cutlass.Int32,
-    lower: cutlass.Int32,
-    stream: cuda.CUstream,
-):
-    count = cute.size(Rows, mode=[0])
-    if count > 0:
-        _validate_indices(Rows, Error, vertices, lower).launch(grid=[cute.ceil_div(count, 128), 1, 1], block=[128, 1, 1], stream=stream)
-
-
-@variants(())
-@cute.jit
-def rigid_edges(
-    Keys: cute.Tensor,
-    Reps: cute.Tensor,
-    Edges: cute.Tensor,
-    offset: cutlass.Int32,
-    stream: cuda.CUstream,
-):
-    count = cute.size(Edges, mode=[0])
-    if count > 0:
-        _rigid_edges(Keys, Reps, Edges, offset).launch(grid=[cute.ceil_div(count, 128), 1, 1], block=[128, 1, 1], stream=stream)
-
-
-@variants(())
-@cute.jit
-def shell_mass(
-    Q: cute.Tensor,
-    Tri: cute.Tensor,
-    Offsets: cute.Tensor,
-    Entries: cute.Tensor,
-    Mass: cute.Tensor,
-    density: cutlass.Float32,
-    stream: cuda.CUstream,
-):
-    count = cute.size(Mass, mode=[0])
-    if count > 0:
-        _shell_mass(Q, Tri, Offsets, Entries, Mass, density).launch(grid=[cute.ceil_div(count, 128), 1, 1], block=[128, 1, 1], stream=stream)
-
-
-@variants(("float32",), ("int32",))
-@cute.jit
-def equal(
-    dtype: cutlass.Constexpr,
-    A: cute.Tensor,
-    B: cute.Tensor,
-    Error: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    count = cute.size(A, mode=[0])
-    if count > 0:
-        _equal(dtype, A, B, Error).launch(grid=[cute.ceil_div(count, 128), 1, 1], block=[128, 1, 1], stream=stream)
-
-
-@variants(())
-@cute.jit
-def membership_initialize_geometry(mask: cute.Tensor, soft: cutlass.Int32, stream: cuda.CUstream):
-    if cute.size(mask, mode=[0]) > 0:
-        _membership_initialize_geometry(mask, soft).launch(grid=[cute.ceil_div(cute.size(mask, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream)
-
-
-@variants(())
-@cute.jit
-def membership_tetrahedra(tet: cute.Tensor, mask: cute.Tensor, stream: cuda.CUstream):
-    if cute.size(tet, mode=[0]) > 0:
-        _membership_tetrahedra(tet, mask).launch(grid=[cute.ceil_div(cute.size(tet, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream)
+mesh_edge_second = linear_kernel(_mesh_edge_second, "Inverse")
+mesh_edge_publish = linear_kernel(_mesh_edge_publish, "Order")
+validate = linear_kernel(_validate, "A", ("float32",))
+validate_integer = linear_kernel(_validate_integer, "A", ("int32",), ("int64",))
+validate_indices = linear_kernel(_validate_indices, "Rows")
+rigid_edges = linear_kernel(_rigid_edges, "Edges")
+solid_mass = linear_kernel(_solid_mass, "Mass")
+shell_mass = linear_kernel(_shell_mass, "Mass")
+equal = linear_kernel(_equal, "A", ("float32",), ("int32",))
+membership_initialize_geometry = linear_kernel(_membership_initialize_geometry, "Mask")
+membership_tetrahedra = linear_kernel(_membership_tetrahedra, "Tet")
 
 
 @variants(())
@@ -841,11 +659,7 @@ def membership_geometry_surface(tri: cute.Tensor, edge: cute.Tensor, mask: cute.
         _membership_geometry_surface(tri, edge, mask).launch(grid=[cute.ceil_div(count, 128), 1, 1], block=[128, 1, 1], stream=stream)
 
 
-@variants(())
-@cute.jit
-def membership_explicit(explicit: cute.Tensor, mask: cute.Tensor, stream: cuda.CUstream):
-    if cute.size(explicit, mode=[0]) > 0:
-        _membership_explicit(explicit, mask).launch(grid=[cute.ceil_div(cute.size(explicit, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream)
+membership_explicit = linear_kernel(_membership_explicit, "Explicit")
 
 
 @variants(())
@@ -854,18 +668,8 @@ def contact_counts(prefix: cute.Tensor, counts: cute.Tensor, soft: cutlass.Int32
     _contact_counts(prefix, counts, soft).launch(grid=[1, 1, 1], block=[128, 1, 1], stream=stream)
 
 
-@variants(())
-@cute.jit
-def soft_faces(tri: cute.Tensor, flags: cute.Tensor, soft: cutlass.Int32, stream: cuda.CUstream):
-    if cute.size(tri, mode=[0]) > 0:
-        _soft_faces(tri, flags, soft).launch(grid=[cute.ceil_div(cute.size(tri, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream)
-
-
-@variants(())
-@cute.jit
-def proxy_faces(proxies: cute.Tensor, tri: cute.Tensor, stream: cuda.CUstream):
-    if cute.size(proxies, mode=[0]) > 0:
-        _proxy_faces(proxies, tri).launch(grid=[cute.ceil_div(cute.size(proxies, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream)
+soft_faces = linear_kernel(_soft_faces, "Tri")
+proxy_faces = linear_kernel(_proxy_faces, "Proxies")
 
 
 @cute.kernel
@@ -1369,311 +1173,27 @@ def _grid(
                 Tri[index, 2] = c if side == 0 else d
 
 
-@variants(())
-@cute.jit
-def collision_edges(
-    edges: cute.Tensor,
-    keys: cute.Tensor,
-    order: cute.Tensor,
-    flags: cute.Tensor,
-    soft: cutlass.Int32,
-    stream: cuda.CUstream,
-):
-    if cute.size(edges, mode=[0]) > 0:
-        _collision_edges(edges, keys, order, flags, soft).launch(
-            grid=[cute.ceil_div(cute.size(edges, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def shape_routes_mark(
-    tri: cute.Tensor,
-    mask: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(tri, mode=[0]) > 0:
-        _shape_routes_mark(tri, mask).launch(
-            grid=[cute.ceil_div(cute.size(tri, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def shape_routes_publish(
-    mask: cute.Tensor,
-    prefix: cute.Tensor,
-    samples: cute.Tensor,
-    plane: cute.Tensor,
-    proxies: cute.Tensor,
-    offset: cutlass.Int32,
-    stream: cuda.CUstream,
-):
-    if cute.size(mask, mode=[0]) > 0:
-        _shape_routes_publish(mask, prefix, samples, plane, proxies, offset).launch(
-            grid=[cute.ceil_div(cute.size(mask, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def polygon_points(
-    raw: cute.Tensor,
-    owners: cute.Tensor,
-    data: cute.Tensor,
-    result: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(raw, mode=[0]) > 0:
-        _polygon_points(raw, owners, data, result).launch(
-            grid=[cute.ceil_div(cute.size(raw, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def polygon_normals(
-    points: cute.Tensor,
-    faces: cute.Tensor,
-    corners: cute.Tensor,
-    normals: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(points, mode=[0]) > 0:
-        _polygon_normals(points, faces, corners, normals).launch(
-            grid=[cute.ceil_div(cute.size(points, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def shape_radii(
-    shapes: cute.Tensor,
-    data: cute.Tensor,
-    vertices: cute.Tensor,
-    radii: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(shapes, mode=[0]) > 0:
-        _shape_radii(shapes, data, vertices, radii).launch(
-            grid=[cute.ceil_div(cute.size(shapes, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def shape_tags_native(
-    tri: cute.Tensor,
-    tags: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(tri, mode=[0]) > 0:
-        _shape_tags_native(tri, tags).launch(
-            grid=[cute.ceil_div(cute.size(tri, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def shape_tags_proxy(
-    shapes: cute.Tensor,
-    proxies: cute.Tensor,
-    radii: cute.Tensor,
-    origins: cute.Tensor,
-    rest: cute.Tensor,
-    tags: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(shapes, mode=[0]) > 0:
-        _shape_tags_proxy(shapes, proxies, radii, origins, rest, tags).launch(
-            grid=[cute.ceil_div(cute.size(shapes, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(("float32",))
-@cute.jit
-def sum(
-    dtype: cutlass.Constexpr,
-    a: cute.Tensor,
-    result: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(a, mode=[0]) > 0:
-        _sum(dtype, a, result).launch(
-            grid=[cute.ceil_div(cute.size(a, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def translate(
-    q: cute.Tensor,
-    translation: cute.Tensor,
-    result: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(q, mode=[0]) > 0:
-        _translate(q, translation, result).launch(
-            grid=[cute.ceil_div(cute.size(q, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def tet_boundary_faces(
-    tet: cute.Tensor,
-    faces: cute.Tensor,
-    keys: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if 4 * cute.size(tet, mode=[0]) > 0:
-        _tet_boundary_faces(tet, faces, keys).launch(
-            grid=[cute.ceil_div(4 * cute.size(tet, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def tet_boundary_count(
-    inverse: cute.Tensor,
-    counts: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(inverse, mode=[0]) > 0:
-        _tet_boundary_count(inverse, counts).launch(
-            grid=[cute.ceil_div(cute.size(inverse, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def tet_boundary_keep(
-    reps: cute.Tensor,
-    inverse: cute.Tensor,
-    counts: cute.Tensor,
-    keep: cute.Tensor,
-    error: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(reps, mode=[0]) > 0:
-        _tet_boundary_keep(reps, inverse, counts, keep, error).launch(
-            grid=[cute.ceil_div(cute.size(reps, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(("float32",), ("int32",))
-@cute.jit
-def broadcast(
-    dtype: cutlass.Constexpr,
-    values: cute.Tensor,
-    result: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(result, mode=[0]) * cute.size(result, mode=[1]) > 0:
-        _broadcast(dtype, values, result).launch(
-            grid=[cute.ceil_div(cute.size(result, mode=[0]) * cute.size(result, mode=[1]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def pins(
-    pins: cute.Tensor,
-    flags: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(pins, mode=[0]) > 0:
-        _pins(pins, flags).launch(
-            grid=[cute.ceil_div(cute.size(pins, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def normalize_planes(
-    raw: cute.Tensor,
-    planes: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(raw, mode=[0]) > 0:
-        _normalize_planes(raw, planes).launch(
-            grid=[cute.ceil_div(cute.size(raw, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def scale_planes(
-    planes: cute.Tensor,
-    factor: cutlass.Float32,
-    stream: cuda.CUstream,
-):
-    if cute.size(planes, mode=[0]) > 0:
-        _scale_planes(planes, factor).launch(
-            grid=[cute.ceil_div(cute.size(planes, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def validate_ownership(
-    owners: cute.Tensor,
-    ranges: cute.Tensor,
-    mass: cute.Tensor,
-    flags: cute.Tensor,
-    rest: cute.Tensor,
-    expected: cute.Tensor,
-    groups: cute.Tensor,
-    error: cute.Tensor,
-    soft: cutlass.Int32,
-    check_groups: cutlass.Int32,
-    tolerance: cutlass.Float32,
-    stream: cuda.CUstream,
-):
-    if cute.size(owners, mode=[0]) > 0:
-        _validate_ownership(owners, ranges, mass, flags, rest, expected, groups, error, soft, check_groups, tolerance).launch(
-            grid=[cute.ceil_div(cute.size(owners, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def validate_planes(
-    planes: cute.Tensor,
-    error: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(planes, mode=[0]) > 0:
-        _validate_planes(planes, error).launch(
-            grid=[cute.ceil_div(cute.size(planes, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def scale_columns(
-    values: cute.Tensor,
-    columns: cutlass.Int32,
-    factor: cutlass.Float32,
-    stream: cuda.CUstream,
-):
-    if cute.size(values, mode=[0]) > 0:
-        _scale_columns(values, columns, factor).launch(
-            grid=[cute.ceil_div(cute.size(values, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
-
-
-@variants(())
-@cute.jit
-def validate_matrices(
-    values: cute.Tensor,
-    error: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(values, mode=[0]) > 0:
-        _validate_matrices(values, error).launch(
-            grid=[cute.ceil_div(cute.size(values, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
-        )
+collision_edges = linear_kernel(_collision_edges, "Edges")
+shape_routes_mark = linear_kernel(_shape_routes_mark, "Tri")
+shape_routes_publish = linear_kernel(_shape_routes_publish, "Mask")
+polygon_points = linear_kernel(_polygon_points, "Raw")
+polygon_normals = linear_kernel(_polygon_normals, "Points")
+shape_radii = linear_kernel(_shape_radii, "Shapes")
+shape_tags_native = linear_kernel(_shape_tags_native, "Tri")
+shape_tags_proxy = linear_kernel(_shape_tags_proxy, "Shapes")
+sum = linear_kernel(_sum, "A", ("float32",))
+translate = linear_kernel(_translate, "Q")
+tet_boundary_faces = linear_kernel(_tet_boundary_faces, lambda a: 4 * cute.size(a.Tet, mode=[0]))
+tet_boundary_count = linear_kernel(_tet_boundary_count, "Inverse")
+tet_boundary_keep = linear_kernel(_tet_boundary_keep, "Inverse")
+broadcast = linear_kernel(_broadcast, lambda a: cute.size(a.Result, mode=[0]) * cute.size(a.Result, mode=[1]), ("float32",), ("int32",))
+pins = linear_kernel(_pins, "Pins")
+normalize_planes = linear_kernel(_normalize_planes, "Raw")
+scale_planes = linear_kernel(_scale_planes, "Planes")
+validate_ownership = linear_kernel(_validate_ownership, "Owners")
+validate_planes = linear_kernel(_validate_planes, "Planes")
+scale_columns = linear_kernel(_scale_columns, "Values")
+validate_matrices = linear_kernel(_validate_matrices, "Values")
 
 
 @variants(())
@@ -1698,6 +1218,7 @@ def grid(
 # One entry per operation; choices remain on the function's variants declaration.
 _AOT_ENTRIES = (
     (components, (("int32", 2), ("int32", 1))),
+    (tag_components, (("int32", 1), ("int32", 1))),
     (contact_area_initial, (("float32", 1), ("int32", 1), ("int32", 1), ("int32", 1), ("int32", 1), ("float32", 1), ("int32", 1), ("int32", 1), cutlass.Int32, cutlass.Float32)),
     (plate_bending_kernel, (("int32", 2), ("float32", 1), ("int32", 2), ("float32", 1), ("float32", 2), ("int32", 1), ("int32", 1), cutlass.Float32, cutlass.Float32)),
     (scale, (("float32", 1), cutlass.Float32)),
@@ -1716,6 +1237,7 @@ _AOT_ENTRIES = (
     (validate_integer, (("variant", 1), ("int32", 1), cutlass.Int64, cutlass.Int64, cutlass.Int32)),
     (validate_indices, (("int32", 2), ("int32", 1), cutlass.Int32, cutlass.Int32)),
     (rigid_edges, (("uint32", 2), ("int32", 1), ("int32", 2), cutlass.Int32)),
+    (solid_mass, (("float32", 2), ("int32", 2), ("int32", 1), ("int32", 1), ("float32", 1), cutlass.Float32)),
     (shell_mass, (("float32", 2), ("int32", 2), ("int32", 1), ("int32", 1), ("float32", 1), cutlass.Float32)),
     (equal, (("variant", 1), ("variant", 1), ("int32", 1))),
     (contact_flags, (("int32", 2), ("int32", 1), ("int32", 1))),
@@ -1757,22 +1279,4 @@ def aot_exports():
 
 
 def aot_arguments(function, choices):
-    from cutlass.runtime import make_fake_stream
-
-    dtypes = {"int32": cutlass.Int32, "int64": cutlass.Int64,
-              "uint32": cutlass.Uint32, "float32": cutlass.Float32}
-    descriptors_by_function = dict(_AOT_ENTRIES)
-    arguments = []
-    for descriptor in descriptors_by_function[function]:
-        if isinstance(descriptor, tuple):
-            dtype, rank = descriptor
-            dtype = choices[0] if dtype == "variant" else dtype
-            shape = tuple(cute.sym_int32() for _ in range(rank))
-            stride = tuple(cute.sym_int64() for _ in range(rank - 1)) + (1,)
-            arguments.append(cute.runtime.make_fake_tensor(dtypes[dtype], shape, stride))
-        elif isinstance(descriptor, str):
-            dtype = choices[0] if descriptor == "variant" else descriptor
-            arguments.append(cute.runtime.make_ptr(dtypes[dtype], 0, cute.AddressSpace.gmem))
-        else:
-            arguments.append(descriptor(0))
-    return (*choices, *arguments, make_fake_stream())
+    return descriptor_arguments(choices, dict(_AOT_ENTRIES)[function])

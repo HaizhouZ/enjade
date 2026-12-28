@@ -2,13 +2,16 @@
 
 # ruff: noqa: E402
 import argparse
+import importlib.util
 from dataclasses import asdict
 import json
 from pathlib import Path
 import sys
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+# A paired experiment may select a different checkout through PYTHONPATH.
+if importlib.util.find_spec("enjade") is None:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
 import trimesh
 from enjade.model.particles import MPMAlgo, MPMSettings

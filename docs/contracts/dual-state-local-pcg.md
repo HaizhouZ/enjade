@@ -109,7 +109,7 @@ Run `python -m mypy --config-file tests/typing/mypy.ini` to check the binding
 entry points. The negative examples in `tests/typing/state_contract.py` use
 `warn_unused_ignores` so accepting an invalid implementation fails the check.
 The CPU contract tests run with
-`python -m pytest --noconftest tests/test_state_contract.py`.
+`python -m pytest --noconftest tests/contracts/test_state.py`.
 
 ## Optional refinement
 

@@ -118,7 +118,8 @@ def generate(manifest, *, type_stub=False):
                 zip(variants, conditions, strict=True)
             ):
                 field = f"_{name}_{index}"
-                fields.append(f"    {field}: {variant_types[index]}")
+                if not type_stub:
+                    fields.append(f"    {field}: {variant_types[index]}")
                 initializers.append(
                     f"{field}=library.kernels[{indices[(operation, tuple(choices))]}]"
                 )
@@ -130,7 +131,6 @@ def generate(manifest, *, type_stub=False):
             )
             methods.append("")
         if type_stub:
-            fields = [field for field in fields if not field.lstrip().startswith("_")]
             methods = [line + " ..." if line.startswith("    def ") else line
                        for line in methods if line.startswith(("    def ", "    @overload"))]
         classes.append(

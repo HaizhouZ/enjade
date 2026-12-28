@@ -19,7 +19,7 @@ from enjade.contact.views import (
 )
 from enjade.common.math import cross, dot, sym_index
 from enjade.contact.response import mesh_soft_contact_width, projected_force, warmstart_force, contact_frame
-from enjade.model.body_math import quaternion_matrix, relative_position
+from enjade.model.body_math import pose_matrix, relative_position
 from enjade.contact import response as contact_response
 from enjade.contact.response import affine_point_jacobian, _mpm_compliance, rigid_jacobian, diagonal_compliance
 
@@ -111,7 +111,16 @@ def _stage_response(pair, key, distance, w, first: cutlass.Int32, known_slot=Non
     if cutlass.const_expr(known_slot is not None):
         assert known_slot is not None
         admitted = admitted or first == 0
-    if admitted:
+    # A negative membership reserves clearance for a dependent sample
+    # without duplicating the current proxy's compliant response.
+    mask = arg_integration_integers[w, Field.collision_vertex_mask]
+    if mask != 0:
+        for j in cutlass.range_constexpr(4):
+            vertex = pair.ids[j]
+            if vertex >= 0 and vertex < arg_integration_integers[w, Field.soft_vertex_count]:
+                admitted = admitted and arg_integration_integers[w, mask + vertex] > 0
+    # Zero-width contacts have only the unilateral DAT constraint.
+    if admitted and radius > 0:
         _stage_active_response(pair, key, distance, w, known_slot, support_given, arg_history_data=arg_history_data, arg_history_keys=arg_history_keys, arg_history_response_geometry=arg_history_response_geometry, arg_history_response_heads=arg_history_response_heads, arg_integration_integers=arg_integration_integers, arg_integration_status=arg_integration_status)
 
 
@@ -191,7 +200,7 @@ def _stage_active_response(pair, key, distance, w, known_slot=None, support_give
 
 
 @cute.jit
-def _emit_pair(kind, left, right, world, analytic, first: cutlass.Int32, *, arg_body_anchor: cute.Tensor, arg_history_data: cute.Tensor, arg_history_keys: cute.Tensor, arg_history_response_geometry: cute.Tensor, arg_history_response_heads: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor):
+def _emit_pair(kind, left, right, world, analytic, mesh_support, extended, first: cutlass.Int32, *, arg_body_anchor: cute.Tensor, arg_history_data: cute.Tensor, arg_history_keys: cute.Tensor, arg_history_response_geometry: cute.Tensor, arg_history_response_heads: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor):
     from enjade.contact.geometry import primitive_pair
     from enjade.contact.geometry import vertex_shape
 
@@ -204,7 +213,22 @@ def _emit_pair(kind, left, right, world, analytic, first: cutlass.Int32, *, arg_
     if analytic and shape:
         pair, = local_arrays(1, (2,), cutlass.Int32)
         primitive_pair(I, left, right, pair, canonical=True)
-        _emit_pair_geometry(2, pair[0], pair[1], world, first, primitive=True, arg_body_anchor=arg_body_anchor, arg_history_data=arg_history_data, arg_history_keys=arg_history_keys, arg_history_response_geometry=arg_history_response_geometry, arg_history_response_heads=arg_history_response_heads, arg_integration_integers=arg_integration_integers, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_settings=arg_integration_settings, arg_integration_status=arg_integration_status)
+        # Persistent geometry runs first at this same anchor. A pair of
+        # primitives has a unique carrier and cannot change feature. Reuse
+        # only a successfully separated pair, falling back on a hash miss,
+        # a different carrier, an overlap or any mixed mesh pair.
+        reuse = cutlass.Boolean(False)
+        if pair[1] >= 0:
+            base = I[I[Field.contact_features] + 2]
+            a, b = base + pair[0], base + pair[1]
+            cap = cute.size(arg_history_response_geometry, mode=[1])
+            at = _key_hash(a, b, arg_history_response_geometry=arg_history_response_geometry)
+            heads = arg_history_response_heads
+            if heads[world, 2 * cap + at] >= 0:
+                reuse = (heads[world, 2 * at] == a and heads[world, 2 * at + 1] == b
+                         and arg_history_response_geometry[world, at, 7] > 0)
+        if not reuse:
+            _emit_pair_geometry(2, pair[0], pair[1], world, first, primitive=True, mesh_support=mesh_support, extended=extended, arg_body_anchor=arg_body_anchor, arg_history_data=arg_history_data, arg_history_keys=arg_history_keys, arg_history_response_geometry=arg_history_response_geometry, arg_history_response_heads=arg_history_response_heads, arg_integration_integers=arg_integration_integers, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_settings=arg_integration_settings, arg_integration_status=arg_integration_status)
     elif kind == 0 or left < right:
         _emit_pair_geometry(kind, left, right, world, first, arg_body_anchor=arg_body_anchor, arg_history_data=arg_history_data, arg_history_keys=arg_history_keys, arg_history_response_geometry=arg_history_response_geometry, arg_history_response_heads=arg_history_response_heads, arg_integration_integers=arg_integration_integers, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_settings=arg_integration_settings, arg_integration_status=arg_integration_status)
 
@@ -222,7 +246,7 @@ def _pair_workspace(key, kind, left, right, primitive):
 
 
 @cute.jit
-def _emit_pair_geometry(kind, left, right, world, first: cutlass.Int32, primitive: cutlass.Constexpr = False, *, arg_body_anchor: cute.Tensor, arg_history_data: cute.Tensor, arg_history_keys: cute.Tensor, arg_history_response_geometry: cute.Tensor, arg_history_response_heads: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor):
+def _emit_pair_geometry(kind, left, right, world, first: cutlass.Int32, primitive: cutlass.Constexpr = False, *, mesh_support=False, extended=False, arg_body_anchor: cute.Tensor, arg_history_data: cute.Tensor, arg_history_keys: cute.Tensor, arg_history_response_geometry: cute.Tensor, arg_history_response_heads: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor):
     """Queue filtering already checked rest distance; only current geometry lives here."""
     from enjade.contact.geometry import primitive_ids
 
@@ -236,7 +260,7 @@ def _emit_pair_geometry(kind, left, right, world, first: cutlass.Int32, primitiv
     valid = cutlass.Boolean(True)
     if cutlass.const_expr(primitive):
         primitive_ids(I, left, right, ids)
-        _primitive_distance(world, left, right, pair, source_integers=arg_integration_integers,
+        _primitive_distance(world, left, right, pair, mesh_support=mesh_support, extended=extended, source_integers=arg_integration_integers,
                             source_scalars=arg_integration_scalars, source_positions=arg_integration_positions,
                             source_pose=arg_body_anchor)
         valid = status[0] == 1
@@ -404,7 +428,7 @@ def _mesh_geometry(w, key, ids, weights, normal, distance, *, arg_integration_in
 
 
 @cute.jit
-def _persistent_contact(w, row, first: cutlass.Int32, primitive: cutlass.Constexpr = False, *, arg_body_anchor: cute.Tensor, arg_history_data: cute.Tensor, arg_history_ids: cute.Tensor, arg_history_keys: cute.Tensor, arg_history_previous: cute.Tensor, arg_history_response_geometry: cute.Tensor, arg_history_response_heads: cute.Tensor, arg_history_state: cute.Tensor, arg_history_weights: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor):
+def _persistent_contact(w, row, first: cutlass.Int32, primitive: cutlass.Constexpr = False, *, mesh_support=False, extended=False, arg_body_anchor: cute.Tensor, arg_history_data: cute.Tensor, arg_history_ids: cute.Tensor, arg_history_keys: cute.Tensor, arg_history_previous: cute.Tensor, arg_history_response_geometry: cute.Tensor, arg_history_response_heads: cute.Tensor, arg_history_state: cute.Tensor, arg_history_weights: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor):
     I = leading_slice(arg_integration_integers, w)
     slot = cutlass.Int32(arg_history_previous[w, row])
     key, support = local_arrays(2, (2,), cutlass.Int32)
@@ -422,14 +446,23 @@ def _persistent_contact(w, row, first: cutlass.Int32, primitive: cutlass.Constex
     if cutlass.const_expr(primitive):
         _feature_ids(w, key[0], key[1], ids, analytic=True, source_integers=arg_integration_integers)
         _primitive_distance(w, key[0] - shape, key[1] - shape if key[1] >= shape else -1,
-                            pair, feature=ids, source_integers=arg_integration_integers,
+                            pair, feature=ids, mesh_support=mesh_support, extended=extended, source_integers=arg_integration_integers,
                             source_scalars=arg_integration_scalars, source_positions=arg_integration_positions,
                             source_pose=arg_body_anchor)
         if status[0] == 3:
             cute.arch.atomic_or(element_ptr(arg_integration_status, w, 2), cutlass.Int32(32))
     else:
         _mesh_geometry(w, key, ids, weights, normal, distance, arg_integration_integers=arg_integration_integers, arg_integration_positions=arg_integration_positions)
-    if status[0] != 3 and (
+    # Persistent rows bypass the broad phase. Retire disabled supports
+    # through the same free list as contacts that have left the radius.
+    active = cutlass.Boolean(True)
+    mask = I[Field.collision_vertex_mask]
+    if mask != 0:
+        for h in cutlass.range_constexpr(4):
+            vertex = arg_history_ids[w, h, slot]
+            if vertex >= 0 and vertex < I[Field.soft_vertex_count]:
+                active = active and I[mask + vertex] > 0
+    if active and status[0] != 3 and (
         first == 0 or distance[0] < cutlass.Float32(arg_integration_settings[w, 1])
     ):
         scale = arg_integration_scalars[w, arg_integration_integers[0, Field.length_scale]]
@@ -504,11 +537,10 @@ def _publish_geometry(world, pair, slot, born, first: cutlass.Int32, *, arg_body
                 if corner == 0 or (corner == 1 and arg_history_keys[world, 1, slot] >= I[world, I[world, Field.contact_features] + 2]):
                     body = I[world, I[world, Field.vertex_body] + vertex]
                     marker = body + 1
-                    quat, = local_arrays(1, (4,))
                     rotation, = local_arrays(1, (3, 3))
-                    for k in cutlass.range_constexpr(4):
-                        quat[k] = arg_body_prior[world, body, 3 + k]
-                    quaternion_matrix(quat, rotation)
+                    # Reconstruct the same material point in the prior pose,
+                    # including the full affine frame for ABD contacts.
+                    pose_matrix(arg_body_prior, world, body, rotation)
                     for k in cutlass.range_constexpr(3):
                         position[k] = arg_body_prior[world, body, k]
                         for j in cutlass.range_constexpr(3):
@@ -668,7 +700,7 @@ def _axis_compliance(world, ids, weights, axis, points, material, dofs, bulk, ba
                      body, integers, trial, mapped, embedding, grid, layout):
     if cutlass.const_expr(mapped is not None):
         assert embedding is not None and grid is not None and layout is not None
-        result = _mpm_compliance(world, ids, weights, axis, points, dofs, mapped, embedding, grid, layout,
+        result = _mpm_compliance(world, ids, weights, axis, points, material, basis, dofs, mapped, embedding, grid, layout,
                                  bulk, body, integers)
     else:
         result = _normal_compliance(world, ids, weights, axis, points, material, dofs,
@@ -833,7 +865,7 @@ def _evaluate_mesh(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_are
             inputs = (points, material, dofs, arg_assembly_data_bulk_diagonal, arg_body_basis,
                       arg_body_trial, arg_integration_integers, arg_integration_trial,
                       arg_mpm_mapped, arg_mpm_weights, arg_mpm_grid_ids, arg_mpm_layout)
-            if cutlass.const_expr(dofs == 12 and not analytic and arg_mpm_mapped is None):
+            if cutlass.const_expr(dofs == 12 and arg_mpm_mapped is None):
                 axes, = local_arrays(1, (3,))
                 _mesh_axes(world, ids, weights, normal, material, arg_assembly_data_bulk_diagonal,
                            arg_body_basis, arg_integration_integers, soft, axes)
@@ -844,7 +876,7 @@ def _evaluate_mesh(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_are
             response.fill(0.)
             if compliance > 0 and area > 0 and cute.math.isfinite(compliance):
                 st, = local_arrays(1, (2,))
-                if cutlass.const_expr(dofs == 12 and not analytic and arg_mpm_mapped is None):
+                if cutlass.const_expr(dofs == 12 and arg_mpm_mapped is None):
                     for j in cutlass.range_constexpr(2):
                         st[j] = area * axes[j+1]
                         if not cute.math.isfinite(st[j]) or st[j] < 0:
@@ -876,8 +908,7 @@ def _evaluate_mesh(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_are
 
 def response_launchers(*, mpm):
     modes = ((0, False), (6, False), (6, True))
-    if not mpm:
-        modes += ((12, False), (12, True))
+    modes += ((12, False), (12, True))
     omit = () if mpm else MPM_FIELDS
 
     @variants(*modes)
@@ -971,18 +1002,22 @@ def _contact_area(arg_area_weight: cute.Tensor, arg_assembly_data_contact_ends: 
 contact_area = batched_kernel(_contact_area, "arg_integration_status", jobs="area_jobs")
 
 @cute.kernel
-def _response_geometry(analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_history_data: cute.Tensor, arg_history_keys: cute.Tensor, arg_history_response_geometry: cute.Tensor, arg_history_response_heads: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, arg_search_pages_Queue: cute.Tensor, arg_search_pages_Sizes: cute.Tensor, jobs_limit: cutlass.Int32, first: cutlass.Int32):
+def _response_geometry(analytic: cutlass.Constexpr, mesh_support: cutlass.Constexpr, extended: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_history_data: cute.Tensor, arg_history_keys: cute.Tensor, arg_history_response_geometry: cute.Tensor, arg_history_response_heads: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, arg_search_pages_Queue: cute.Tensor, arg_search_pages_Sizes: cute.Tensor, jobs_limit: cutlass.Int32, first: cutlass.Int32):
     block, world, _ = cute.arch.block_idx()
     capacity = cute.size(arg_search_pages_Queue, mode=[1])
     vt, ee = arg_search_pages_Sizes[world, 0], arg_search_pages_Sizes[world, 1]
     queue = leading_slice(arg_search_pages_Queue, world)
     for slot in cutlass.range(block * 128 + cute.arch.thread_idx()[0], vt + ee, cute.arch.grid_dim()[0] * 128):
         source = slot if slot < vt else capacity - 1 - (slot - vt)
-        _emit_pair(cutlass.Int32(slot >= vt), queue[source, 0], queue[source, 1], world, analytic,
+        _emit_pair(cutlass.Int32(slot >= vt), queue[source, 0], queue[source, 1], world, analytic, mesh_support, extended,
                 first, arg_body_anchor=arg_body_anchor, arg_history_data=arg_history_data, arg_history_keys=arg_history_keys, arg_history_response_geometry=arg_history_response_geometry, arg_history_response_heads=arg_history_response_heads, arg_integration_integers=arg_integration_integers, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_settings=arg_integration_settings, arg_integration_status=arg_integration_status)
 
 
-@variants((False,), (True,))
+_GEOMETRY = ((False, False, False), (True, False, False), (True, True, False),
+             (True, False, True), (True, True, True))
+
+
+@variants(*_GEOMETRY)
 @kernel_launcher(_response_geometry)
 @cute.jit
 def response_geometry(*args):
@@ -992,6 +1027,11 @@ def response_geometry(*args):
 
 @cute.kernel
 def _response_publish_fused(analytic: cutlass.Constexpr, arg_body_prior: Optional[cute.Tensor], arg_degrees: cute.Tensor, arg_history_births: cute.Tensor, arg_history_control: cute.Tensor, arg_history_data: cute.Tensor, arg_history_ids: cute.Tensor, arg_history_keys: cute.Tensor, arg_history_corner_masks: cute.Tensor, arg_history_response_geometry: cute.Tensor, arg_history_response_heads: cute.Tensor, arg_history_rows: cute.Tensor, arg_history_seen: cute.Tensor, arg_history_state: cute.Tensor, arg_history_weights: cute.Tensor, arg_inputs: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, arg_integration_trial: cute.Tensor, arg_trial_pose: cute.Tensor, publish_jobs: cutlass.Int32, first: cutlass.Int32):
+    _response_publish_fused_rows(analytic, arg_body_prior, arg_degrees, arg_history_births, arg_history_control, arg_history_data, arg_history_ids, arg_history_keys, arg_history_corner_masks, arg_history_response_geometry, arg_history_response_heads, arg_history_rows, arg_history_seen, arg_history_state, arg_history_weights, arg_inputs, arg_integration_integers, arg_integration_scalars, arg_integration_settings, arg_integration_status, arg_integration_trial, arg_trial_pose, publish_jobs, first)
+
+
+@cute.jit
+def _response_publish_fused_rows(analytic: cutlass.Constexpr, arg_body_prior: Optional[cute.Tensor], arg_degrees: cute.Tensor, arg_history_births: cute.Tensor, arg_history_control: cute.Tensor, arg_history_data: cute.Tensor, arg_history_ids: cute.Tensor, arg_history_keys: cute.Tensor, arg_history_corner_masks: cute.Tensor, arg_history_response_geometry: cute.Tensor, arg_history_response_heads: cute.Tensor, arg_history_rows: cute.Tensor, arg_history_seen: cute.Tensor, arg_history_state: cute.Tensor, arg_history_weights: cute.Tensor, arg_inputs: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, arg_integration_trial: cute.Tensor, arg_trial_pose: cute.Tensor, publish_jobs: cutlass.Int32, first: cutlass.Int32):
     block, w, _ = cute.arch.block_idx()
     capacity = cute.size(arg_history_rows, mode=[1])
     count = min(arg_history_response_heads[w, 4 * capacity], capacity)
@@ -1005,6 +1045,11 @@ response_publish_fused = batched_kernel(_response_publish_fused, "arg_integratio
 
 @cute.kernel
 def _clear_reset(arg_cursor: cute.Tensor, arg_degrees: cute.Tensor, arg_history_control: cute.Tensor, arg_history_numeric_counts: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_status: cute.Tensor, arg_integration_trial: cute.Tensor, jobs: cutlass.Int32):
+    _clear_reset_rows(arg_cursor, arg_degrees, arg_history_control, arg_history_numeric_counts, arg_integration_integers, arg_integration_status, arg_integration_trial, jobs)
+
+
+@cute.jit
+def _clear_reset_rows(arg_cursor: cute.Tensor, arg_degrees: cute.Tensor, arg_history_control: cute.Tensor, arg_history_numeric_counts: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_status: cute.Tensor, arg_integration_trial: cute.Tensor, jobs: cutlass.Int32):
     n = cute.size(arg_integration_trial, mode=[1])
     bx, w, _ = cute.arch.block_idx()
     for v in cutlass.range(bx * 128 + cute.arch.thread_idx()[0], n, jobs * 128):
@@ -1043,6 +1088,11 @@ finish = batched_kernel(_finish, "arg_integration_status", (False,), (True,), jo
 
 @cute.kernel
 def _response_birth(analytic: cutlass.Constexpr, arg_body_prior: Optional[cute.Tensor], arg_degrees: cute.Tensor, arg_history_births: cute.Tensor, arg_history_control: cute.Tensor, arg_history_data: cute.Tensor, arg_history_free: cute.Tensor, arg_history_free_count: cute.Tensor, arg_history_ids: cute.Tensor, arg_history_keys: cute.Tensor, arg_history_corner_masks: cute.Tensor, arg_history_response_geometry: cute.Tensor, arg_history_response_heads: cute.Tensor, arg_history_rows: cute.Tensor, arg_history_seen: cute.Tensor, arg_history_state: cute.Tensor, arg_history_weights: cute.Tensor, arg_inputs: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, arg_integration_trial: cute.Tensor, arg_trial_pose: cute.Tensor, birth_jobs: cutlass.Int32, first: cutlass.Int32):
+    _response_birth_rows(analytic, arg_body_prior, arg_degrees, arg_history_births, arg_history_control, arg_history_data, arg_history_free, arg_history_free_count, arg_history_ids, arg_history_keys, arg_history_corner_masks, arg_history_response_geometry, arg_history_response_heads, arg_history_rows, arg_history_seen, arg_history_state, arg_history_weights, arg_inputs, arg_integration_integers, arg_integration_scalars, arg_integration_settings, arg_integration_status, arg_integration_trial, arg_trial_pose, birth_jobs, first)
+
+
+@cute.jit
+def _response_birth_rows(analytic: cutlass.Constexpr, arg_body_prior: Optional[cute.Tensor], arg_degrees: cute.Tensor, arg_history_births: cute.Tensor, arg_history_control: cute.Tensor, arg_history_data: cute.Tensor, arg_history_free: cute.Tensor, arg_history_free_count: cute.Tensor, arg_history_ids: cute.Tensor, arg_history_keys: cute.Tensor, arg_history_corner_masks: cute.Tensor, arg_history_response_geometry: cute.Tensor, arg_history_response_heads: cute.Tensor, arg_history_rows: cute.Tensor, arg_history_seen: cute.Tensor, arg_history_state: cute.Tensor, arg_history_weights: cute.Tensor, arg_inputs: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, arg_integration_trial: cute.Tensor, arg_trial_pose: cute.Tensor, birth_jobs: cutlass.Int32, first: cutlass.Int32):
     bx = cute.arch.block_idx()[0]
     world = cute.arch.block_idx()[1]
     heads, Counts = arg_history_response_heads, arg_integration_status
@@ -1071,20 +1121,106 @@ def _response_birth(analytic: cutlass.Constexpr, arg_body_prior: Optional[cute.T
 response_birth = batched_kernel(_response_birth, "arg_integration_status", (False,), (True,), jobs="birth_jobs")
 
 @cute.kernel
-def _persistent_geometry(analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_history_control: cute.Tensor, arg_history_data: cute.Tensor, arg_history_ids: cute.Tensor, arg_history_keys: cute.Tensor, arg_history_previous: cute.Tensor, arg_history_response_geometry: cute.Tensor, arg_history_response_heads: cute.Tensor, arg_history_state: cute.Tensor, arg_history_weights: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, history_jobs: cutlass.Int32, first: cutlass.Int32):
+def _persistent_geometry(analytic: cutlass.Constexpr, mesh_support: cutlass.Constexpr, extended: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_history_control: cute.Tensor, arg_history_data: cute.Tensor, arg_history_ids: cute.Tensor, arg_history_keys: cute.Tensor, arg_history_previous: cute.Tensor, arg_history_response_geometry: cute.Tensor, arg_history_response_heads: cute.Tensor, arg_history_state: cute.Tensor, arg_history_weights: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, history_jobs: cutlass.Int32, first: cutlass.Int32):
+    _persistent_geometry_rows(analytic, mesh_support, extended, arg_body_anchor, arg_history_control, arg_history_data, arg_history_ids, arg_history_keys, arg_history_previous, arg_history_response_geometry, arg_history_response_heads, arg_history_state, arg_history_weights, arg_integration_integers, arg_integration_positions, arg_integration_scalars, arg_integration_settings, arg_integration_status, history_jobs, first)
+
+
+@cute.jit
+def _persistent_geometry_rows(analytic: cutlass.Constexpr, mesh_support: cutlass.Constexpr, extended: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_history_control: cute.Tensor, arg_history_data: cute.Tensor, arg_history_ids: cute.Tensor, arg_history_keys: cute.Tensor, arg_history_previous: cute.Tensor, arg_history_response_geometry: cute.Tensor, arg_history_response_heads: cute.Tensor, arg_history_state: cute.Tensor, arg_history_weights: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, history_jobs: cutlass.Int32, first: cutlass.Int32):
     block, w, _ = cute.arch.block_idx()
     shape = arg_integration_integers[w, arg_integration_integers[w, Field.contact_features] + 2]
     for row in cutlass.range(block * 128 + cute.arch.thread_idx()[0], arg_history_control[w, 1], history_jobs * 128):
         if analytic and arg_history_keys[w, 0, arg_history_previous[w, row]] >= shape:
-            _persistent_contact(w, row, first, True, arg_body_anchor=arg_body_anchor, arg_history_data=arg_history_data, arg_history_ids=arg_history_ids, arg_history_keys=arg_history_keys, arg_history_previous=arg_history_previous, arg_history_response_geometry=arg_history_response_geometry, arg_history_response_heads=arg_history_response_heads, arg_history_state=arg_history_state, arg_history_weights=arg_history_weights, arg_integration_integers=arg_integration_integers, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_settings=arg_integration_settings, arg_integration_status=arg_integration_status)
+            _persistent_contact(w, row, first, True, mesh_support=mesh_support, extended=extended, arg_body_anchor=arg_body_anchor, arg_history_data=arg_history_data, arg_history_ids=arg_history_ids, arg_history_keys=arg_history_keys, arg_history_previous=arg_history_previous, arg_history_response_geometry=arg_history_response_geometry, arg_history_response_heads=arg_history_response_heads, arg_history_state=arg_history_state, arg_history_weights=arg_history_weights, arg_integration_integers=arg_integration_integers, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_settings=arg_integration_settings, arg_integration_status=arg_integration_status)
         else:
             _persistent_contact(w, row, first, False, arg_body_anchor=arg_body_anchor, arg_history_data=arg_history_data, arg_history_ids=arg_history_ids, arg_history_keys=arg_history_keys, arg_history_previous=arg_history_previous, arg_history_response_geometry=arg_history_response_geometry, arg_history_response_heads=arg_history_response_heads, arg_history_state=arg_history_state, arg_history_weights=arg_history_weights, arg_integration_integers=arg_integration_integers, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_settings=arg_integration_settings, arg_integration_status=arg_integration_status)
 
 
-persistent_geometry = batched_kernel(_persistent_geometry, "arg_integration_integers", (False,), (True,), jobs="history_jobs")
+persistent_geometry = batched_kernel(_persistent_geometry, "arg_integration_integers", *_GEOMETRY, jobs="history_jobs")
+
+@cute.kernel
+def _round_history(
+    analytic: cutlass.Constexpr, extended: cutlass.Constexpr,
+    arg_cursor: cute.Tensor,
+    arg_degrees: cute.Tensor,
+    arg_history_control: cute.Tensor,
+    arg_history_numeric_counts: cute.Tensor,
+    arg_integration_integers: cute.Tensor,
+    arg_integration_status: cute.Tensor,
+    arg_integration_trial: cute.Tensor,
+    arg_body_anchor: cute.Tensor,
+    arg_history_data: cute.Tensor,
+    arg_history_ids: cute.Tensor,
+    arg_history_keys: cute.Tensor,
+    arg_history_previous: cute.Tensor,
+    arg_history_response_geometry: cute.Tensor,
+    arg_history_response_heads: cute.Tensor,
+    arg_history_state: cute.Tensor,
+    arg_history_weights: cute.Tensor,
+    arg_integration_positions: cute.Tensor,
+    arg_integration_scalars: cute.Tensor,
+    arg_integration_settings: cute.Tensor,
+    first: cutlass.Int32,
+):
+    # One block owns all rows. Preserve the original stage barriers.
+    _clear_reset_rows(
+        arg_cursor, arg_degrees, arg_history_control, arg_history_numeric_counts, arg_integration_integers, arg_integration_status, arg_integration_trial, 1)
+    cute.arch.sync_threads()
+    _persistent_geometry_rows(
+        analytic, False, extended, arg_body_anchor, arg_history_control, arg_history_data, arg_history_ids, arg_history_keys, arg_history_previous, arg_history_response_geometry, arg_history_response_heads, arg_history_state, arg_history_weights, arg_integration_integers, arg_integration_positions, arg_integration_scalars, arg_integration_settings, arg_integration_status, 1, first)
+
+
+round_history = batched_kernel(_round_history, "arg_integration_status", (True, False), (True, True), tile=None, threads=128)
+
+
+@cute.kernel
+def _round_publish(
+    analytic: cutlass.Constexpr,
+    arg_body_prior: cute.Tensor,
+    arg_degrees: cute.Tensor,
+    arg_history_births: cute.Tensor,
+    arg_history_control: cute.Tensor,
+    arg_history_data: cute.Tensor,
+    arg_history_ids: cute.Tensor,
+    arg_history_keys: cute.Tensor,
+    arg_history_corner_masks: cute.Tensor,
+    arg_history_response_geometry: cute.Tensor,
+    arg_history_response_heads: cute.Tensor,
+    arg_history_rows: cute.Tensor,
+    arg_history_seen: cute.Tensor,
+    arg_history_state: cute.Tensor,
+    arg_history_weights: cute.Tensor,
+    arg_inputs: cute.Tensor,
+    arg_integration_integers: cute.Tensor,
+    arg_integration_scalars: cute.Tensor,
+    arg_integration_settings: cute.Tensor,
+    arg_integration_status: cute.Tensor,
+    arg_integration_trial: cute.Tensor,
+    arg_trial_pose: cute.Tensor,
+    arg_assembly_data_contact_sources: cute.Tensor,
+    arg_history_order_rank: cute.Tensor,
+    arg_history_previous: cute.Tensor,
+    arg_history_free: cute.Tensor,
+    arg_history_free_count: cute.Tensor,
+    first: cutlass.Int32,
+):
+    from enjade.assembly.bsr.runtime import _retire_rows
+    # One block owns all rows. Preserve the original stage barriers.
+    _response_publish_fused_rows(
+        analytic, arg_body_prior, arg_degrees, arg_history_births, arg_history_control, arg_history_data, arg_history_ids, arg_history_keys, arg_history_corner_masks, arg_history_response_geometry, arg_history_response_heads, arg_history_rows, arg_history_seen, arg_history_state, arg_history_weights, arg_inputs, arg_integration_integers, arg_integration_scalars, arg_integration_settings, arg_integration_status, arg_integration_trial, arg_trial_pose, 1, first)
+    cute.arch.sync_threads()
+    _retire_rows(
+        arg_assembly_data_contact_sources, arg_integration_status, arg_history_control, arg_history_order_rank, arg_history_previous, arg_history_seen, arg_history_free, arg_history_free_count, arg_history_ids)
+    cute.arch.sync_threads()
+    _response_birth_rows(
+        analytic, arg_body_prior, arg_degrees, arg_history_births, arg_history_control, arg_history_data, arg_history_free, arg_history_free_count, arg_history_ids, arg_history_keys, arg_history_corner_masks, arg_history_response_geometry, arg_history_response_heads, arg_history_rows, arg_history_seen, arg_history_state, arg_history_weights, arg_inputs, arg_integration_integers, arg_integration_scalars, arg_integration_settings, arg_integration_status, arg_integration_trial, arg_trial_pose, 1, first)
+
+
+round_publish = batched_kernel(_round_publish, "arg_integration_status", (True,), tile=None, threads=128)
+
 
 def aot_exports():
-    return kernel_exports("contact_contact_area", evaluate_planes, evaluate_mesh, contact_area, response_geometry, response_publish_fused, clear_reset, finish, response_birth, persistent_geometry)
+    return kernel_exports("contact_contact_area", round_publish, round_history, evaluate_planes, evaluate_mesh, contact_area, response_geometry, response_publish_fused, clear_reset, finish, response_birth, persistent_geometry)
 
 
 def aot_arguments(function, choices):
@@ -1097,4 +1233,7 @@ def aot_arguments(function, choices):
             return choices[0] != 0
         return choices[0] == 12
 
-    return tensor_arguments(function, choices, contact_layout, enabled)
+    def layout(name):
+        return (2, "i") if name == "arg_history_order_rank" else contact_layout(name)
+
+    return tensor_arguments(function, choices, layout, enabled)

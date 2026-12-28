@@ -15,6 +15,19 @@ Consult these maintained documents instead of re-deriving conventions or workflo
 - **Modeling & usage guides**: `docs/material-usage.md` (cloth & ABD materials), `docs/robot-usage.md` (URDF & joint control), `docs/mpm-lite-usage.md` (MPM Lite)
 - **Release & known issues**: `docs/release.md`, `docs/release-checklist.md`, `docs/sphinx/known_issues.rst`
 
+## Architecture changes
+
+Follow [ownership and extension contracts](docs/contracts/architecture.md).
+Run the CPU workflow in .github/workflows/runtime-state.yml when changing an
+owner or planner. Use CrossHair for deterministic integer bounds and Hypothesis
+for generated operation sequences. Use `python -m pytest -q tests/contracts` on GPU. Extend the shared
+scene inputs for new domains. Keep behavioral instrumentation in tests. Treat manual observations as leads. Before fixing a bug, reproduce it with an
+automated check on the affected path. Prefer an existing contract or generated
+property. Retain a minimized failing input when needed. Rerun the same check
+after the fix and report the failing and passing evidence. If reproduction
+is blocked, report the gap explicitly. Preserve full queue
+coverage and bidirectional reactions when changing schedules or operators.
+
 ## Test and AOT Selection
 
 - Current contact-investigation executable allowlist is in `experiments/contact/README.md`.

@@ -116,9 +116,13 @@ def pair_ownership(I, ids, result):
     # Keep cloth–collider contact while omitting constraints with no free side.
     flags = I[Field.particle_flags]
     prescribed = cutlass.Boolean(True)
+    group = I[flags + ids[0]] >> 2
+    internal = group != 0
     for h in cutlass.range_constexpr(4):
-        prescribed = prescribed and (I[flags + ids[h]] & 2 != 0)
-    if prescribed:
+        value = I[flags + ids[h]]
+        prescribed = prescribed and (value & 2 != 0)
+        internal = internal and (value >> 2 == group)
+    if prescribed or internal:
         result[0] = 1
     if I[Field.collision_vertex_mask] != 0:
         for h in cutlass.range_constexpr(4):

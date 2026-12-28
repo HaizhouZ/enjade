@@ -115,7 +115,7 @@ class MeshAdjoint:
         # EnJade and PyTorch must submit to the same stream, including capture.
         handle = torch.cuda.current_stream(self.device).cuda_stream
         last = self.sim._access.stream
-        with gpu.stream(last if last.cuda_stream == handle else gpu.Stream(handle=handle)):
+        with gpu.stream(last if last.cuda_stream == handle else handle):
             self.sim._access.acquire()
             yield
 

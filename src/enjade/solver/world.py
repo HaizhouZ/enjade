@@ -1,13 +1,14 @@
 """Per-world state, device views, and explicit host snapshots."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Generic, TypeVar
-from weakref import ReferenceType
 
 import numpy as np
 import numpy.typing as npt
 from cutlass import cute
+from typing_extensions import disjoint_base
 
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
@@ -25,12 +26,15 @@ if TYPE_CHECKING:
     from enjade.assembly.plan import CompactMaterialData
     from enjade.common.prepare import InitializationAlgo
     from enjade.contact.data import ContactHistoryData
+    from enjade.model.cohesion import BondedSheets
     from enjade.model.joint_state import JointData
     from enjade.model.rigid_data import RigidBodyStateData
     from enjade.model.scene import Model
 
+    from ._schedule.policy import MeshBudget
     from ._schedule.search import MeshSearch, PageCache
-    from .runtime import Simulation
+    from .rod import RodState
+    from .stflip import FlowState
 
 
 def _pack_fields(header, buffers, offset, dtype, fields):
@@ -96,23 +100,28 @@ class RuntimeBatch(StateRecord, lifetime=Lifetime.SOLVER):
         self.integration.target = w.target.view(1, n, 3)
         self.integration.gravity = w.gravity.view(1, 3)
         self.integration.status = w.count.view(1, 3)
-        self.integration.keys = w.keys.view(1, w.cap, 2)
         self.integration.settings = w.settings.view(1, *w.settings.shape)
 
 
 WorldTensor = TypeVar("WorldTensor", gpu.Tensor, cute.Tensor)
 
 
+@disjoint_base
 class World(
     StateRecord, Generic[WorldTensor], lifetime=Lifetime.WORLD,
     conditional=(
-        "body_anchor body_force body_pose body_rotation_rate body_target body_trial "
+        "body_anchor body_force body_pose body_prior body_rotation_rate body_target body_trial "
         "body_velocity contact_slot_area_weight initial_control joint_control joint_error joint_multiplier "
-        "joint_state"
+        "joint_state plastic_strain"
     ),
 ):
     _access: StreamOrder
-    _owner: ReferenceType[Simulation] | None
+    _using_ccd: bool
+    _cloth_fb: bool
+    frames: int = 0
+    rod: RodState | None = None
+    bonds: BondedSheets | None = None
+    flow: FlowState | None = None
     _surface: gpu.Tensor | None
     _body_goals: dict[int, np.ndarray]
     #: Independent model owned by this environment.
@@ -125,11 +134,12 @@ class World(
     initial_dt: float
     material_revision: int
     preparation: InitializationAlgo
-    input_key: int
+    input_key: int | None
     contact_sites: ContactSites | None
     header: np.ndarray
     integers: WorldTensor
     scalars: WorldTensor
+    plastic_strain: gpu.Tensor
     position_data: WorldTensor
     displacement: WorldTensor
     factors: gpu.Tensor
@@ -143,12 +153,13 @@ class World(
     collision_padding: float
     settings: gpu.Tensor
     count: gpu.Tensor
-    keys: gpu.Tensor
     degrees: gpu.Tensor
     cursor: gpu.Tensor
     trees: list[tuple]
     tree_specs: list[tuple]
     analytic_refresh: bool = False
+    rigid_batch: bool = False
+    mesh_budget: MeshBudget | None = None
     contact_grid: int | None = None
     contact_cache: PageCache | None = None
     contact_schedule: MeshSearch | None = None
@@ -160,6 +171,7 @@ class World(
     body_attached: bool
     joints_attached: bool
     body_pose: gpu.Tensor
+    body_prior: gpu.Tensor
     body_target: WorldTensor
     body_trial: gpu.Tensor
     body_anchor: gpu.Tensor
@@ -172,6 +184,21 @@ class World(
     joint_multiplier: gpu.Tensor
     joint_error: gpu.Tensor
     contact_dofs: int | None
+
+    @property
+    def has_solid(self):
+        """Rigid bodies can have inertia and joints without any mesh vertices."""
+        return self.model.has_solid
+
+    @property
+    def response_grid(self):
+        schedule = self.contact_schedule or self.contact_cache
+        if schedule is not None:
+            return schedule.response_grid
+        if self.contact_grid is not None:
+            assert self.mesh_budget is not None
+            return self.mesh_budget.response_grid(self.contact_grid)
+        return None
 
     def contact_topology(self: World[gpu.Tensor], triangles, edges):
         n = self.n
@@ -230,6 +257,9 @@ class World(
         header[Field.contact_normal_form] = -law if freeze in ("assembly", "both") else law
         header[Field.freeze_friction_recovery] = int(freeze in ("recovery", "both"))
         header[:4] = [n, int(not model.contact.rigid_dat), 0, 0]
+        if model.rod_sections is not None:
+            count, width, _, start = model.rod_sections
+            header[Field.section_start:Field.section_width + 1] = start, start + count * width, width
         header[Field.body_count] = len(model.bodies)
         header[Field.soft_vertex_count] = model.soft_vertex_count
         header[Field.mesh_width:Field.plane_width + 1] = np.asarray(model.contact.widths(), np.float32).view(np.int32)
@@ -249,19 +279,18 @@ class World(
         floats = concatenate(floats)
         if model.contact.self_contact and model.analytic_collision:
             self._validate_initial_overlaps(ints, floats)
-        return ints, floats, header, contact_sites
+        return ints, floats, header, contact_sites, gpu.tensor(model.rest)
 
     def _validate_initial_overlaps(self, integers, scalars):
         """Run once per shared input template, before capturing any solver work."""
-        from enjade.model.primitive import PrimitiveKind
+        from enjade.model.primitive import ROUND_PRIMITIVES
 
         bodies = self.model.bodies
-        kinds = (PrimitiveKind.SPHERE, PrimitiveKind.CAPSULE)
-        if sum(any(p.kind in kinds for p in b.primitives) for b in bodies) < 2:
+        if sum(any(p.kind in ROUND_PRIMITIVES for p in b.primitives) for b in bodies) < 2:
             return
         # Shape IDs include convex parts even though this check only uses round shapes.
         owners = [(i, j) for i, b in enumerate(bodies)
-                  for j in range(len(b.primitives) + len(b.convex_parts))]
+                  for j in range(len(b.collision_shapes))]
         poses = gpu.tensor([[np.r_[b.translation, b.quaternion] for b in bodies]], dtype=gpu.float32)
         # Row zero counts all hits. Limit host readback to 16 examples.
         hits = gpu.zeros((17, 3), dtype=gpu.int32)
@@ -289,13 +318,45 @@ class World(
             + ". Separate the shapes or set model.data.excluded_body_pairs for intentional overlaps."
         )
 
+    def _contact_flags(self):
+        model = self.model
+        flags = tensor(model.data.particle_flags, gpu.int32)
+        soft = model.soft_vertex_count
+        m = model.mpm
+        if not model.contact.self_contact or not soft or (model.contact.soft_self_contact and m is None):
+            return flags
+        tagged = flags.clone()
+        if not model.contact.soft_self_contact:
+            from enjade.model.mesh import arange
+
+            # Label the material connectivity, including interior tet vertices.
+            # Neither collision proxies nor the serialized particle flags change.
+            parent = arange(soft)
+            kernels = programs().model.preparation
+            stream = gpu.current_stream().native_handle
+            for cells in (model.data.tri_indices, model.data.tet_indices):
+                if len(cells):
+                    kernels.components(tensor(cells, gpu.int32).as_cute(1), parent.as_cute(0), stream)
+            kernels.tag_components(parent.as_cute(0), tagged.as_cute(0), stream)
+        if m is not None and m.skin_count:
+            # Reserve low component IDs for the grid fields. FEM indices start
+            # at fem_offset. The transfer updates only the free bit each sweep.
+            samples = tagged[model.material_slice("mpm")]
+            labels = m.sample_labels
+            if labels is None:
+                samples.fill_(4)
+            else:
+                samples.copy_((labels.numpy() + 1) << 2)
+        return tagged
+
     def _pack_topology(self, header, integers, tri, edge, tri_offsets, tri_inc, component, mask, vertices):
         model = self.model
         data = model.data
         n = self.n
+
         widths = np.asarray([body.soft_contact_width for body in model.bodies], dtype=np.float32)
         return _pack_fields(header, integers, len(header), gpu.int32, (
-            (Field.particle_flags, data.particle_flags),
+            (Field.particle_flags, self._contact_flags()),
             (Field.tri_indices, data.tri_indices),
             (Field.tet_indices, data.tet_indices),
             (Field.edge_indices, data.edge_indices),
@@ -421,7 +482,7 @@ class World(
         integers.append(tags.view(-1))
         feature_base = len(model.rest) + edge_count + len(collision_triangles)
         shape_count = sum(
-            len(body.primitives) + len(body.convex_parts) for body in model.bodies
+            len(body.collision_shapes) for body in model.bodies
         )
         if feature_base + shape_count >= 2**31:
             raise ValueError("ContactAlgo feature IDs exceed int32")
@@ -451,10 +512,10 @@ class World(
         gravity=None,
         preparation=None,
         *,
-        replicate_mpm=False,
+        replicate_materials=False,
     ):
         self._access = StreamOrder()
-        self._owner = None
+        self._using_ccd = self._cloth_fb = False
         self.body_dofs = 6
         self.body_attached = False
         self.joints_attached = False
@@ -468,8 +529,13 @@ class World(
         self.initial_dt = dt
         self.material_revision = 0
         self.model = model.clone()
-        if replicate_mpm and model.mpm is not None:
+        if replicate_materials and model.mpm is not None:
             self.model.mpm = model.mpm._replica()
+        if replicate_materials and model.bonded is not None:
+            from copy import copy
+
+            self.model.bonded = copy(model.bonded)
+            self.model.bonded._peak = model.bonded.peak.copy()
         self.model.validate()
         model = self.model
         # Inputs have the lifetime of the world. Rebinding a solver only
@@ -482,10 +548,17 @@ class World(
                 [j.target, j.target_velocity, j.effort, j.kp, j.kd] for j in model.joints
             ], dtype=gpu.float32)
             self.joint_control = self.initial_control.clone()
+        if model.plasticity is not None:
+            self.plastic_strain = gpu.zeros(max(1, len(model.data.tet_indices)))
+            if model.initial_plastic_strain is not None:
+                self.plastic_strain.copy_(gpu.tensor(model.initial_plastic_strain, dtype=gpu.float32))
         self.n = len(model.rest)
-        model.collision_geometry = model.collision_surfaces()
+        if self.n:
+            model.collision_geometry = model.collision_surfaces()
         self.contact_dofs = None
-        if model.contact.capacity:
+        if not self.has_solid:
+            self.cap = 0
+        elif model.contact.capacity:
             self.cap = model.contact.capacity
         else:
             from enjade.model.scene import contact_capacity
@@ -521,14 +594,22 @@ class World(
                 "Set rigid initial poses/velocities in BodyModel, not proxy arrays"
             )
         self.target = q_public.clone()
-        self.input_key = self.preparation.identify(model, q_public, dt, self.cap)
-        templates = self.preparation.input_templates
-        if self.input_key not in templates:
-            templates[self.input_key] = self.prepare_inputs()
-            self.preparation.statistics["inputs"] += 1
-        template_i, template_f, header, self.contact_sites = templates[self.input_key]
-        ints, floats = template_i.clone(), template_f.clone()
-        self.header = header.copy()
+        if not self.has_solid:
+            self.input_key = None
+            self.rest, self.contact_sites = q_public, None
+            self.header = np.empty(0, np.int32)
+            ints, floats = gpu.empty(0, dtype="int32"), gpu.empty(0)
+        else:
+            self.input_key = self.preparation.identify(model, q_public, dt, self.cap)
+            templates = self.preparation.input_templates
+            if self.input_key not in templates:
+                templates[self.input_key] = self.prepare_inputs()
+                self.preparation.statistics["inputs"] += 1
+            # Rest geometry is read-only. Packed inputs contain live counters and
+            # material overrides, so each world still needs private copies.
+            template_i, template_f, header, self.contact_sites, self.rest = templates[self.input_key]
+            ints, floats = template_i.clone(), template_f.clone()
+            self.header = header.copy()
         self.ni, self.nf = (len(ints), len(floats))
         self.integers = ints
         self.scalars = floats
@@ -543,7 +624,6 @@ class World(
         )
         if self.gravity is gravity:
             self.gravity = self.gravity.clone()
-        self.rest = gpu.tensor(model.rest)
         self.planes = gpu.tensor(
             model.planes if len(model.planes) else np.zeros((1, 4), np.float32)
         )
@@ -553,12 +633,11 @@ class World(
         self.settings = tensor(settings, dtype=gpu.float32)
         self._surface = None
         self.count = gpu.zeros(3, dtype=gpu.int32, device="cuda")
-        self.keys = gpu.full((self.cap, 2), -1, dtype=gpu.int32, device="cuda")
         self.degrees = gpu.zeros(self.n + 1, dtype=gpu.int32, device="cuda")
         self.cursor = gpu.zeros(self.n, dtype=gpu.int32, device="cuda")
         self.trees = []
         self.tree_specs = []
-        if c.self_contact:
+        if self.n and c.self_contact:
             triangles, edges = model.collision_surfaces()
             for kind, primitives in enumerate((triangles, edges[:, 2:])):
                 if not len(primitives):
@@ -705,6 +784,14 @@ class World(
             result["rotation_rate"] = self.body_rotation_rate.numpy()
         return result
 
+    @staticmethod
+    def _witness_points(poses, owners, local):
+        """Evaluate stored local material points without rigidifying affine poses."""
+        from enjade.model.body_model import pose_axes
+
+        selected = poses[owners]
+        return selected[:, :3] + np.einsum("nij,nj->ni", pose_axes(selected), local)
+
     @ordered
     def contact_snapshot(self: World[gpu.Tensor], *, forces_only=False, device="cpu"):
         """Sorted NumPy snapshot on CPU, or borrowed native slot views on CUDA.
@@ -713,6 +800,8 @@ class World(
         with nonnegative slot IDs for mesh contacts, plane_active for planes.
         State stores unscaled force xyz, stiffness and (mesh only) normal xyz.
         Views change on replay and must be rebound after a rebuild.
+        Full CPU snapshots include the committed positive-side position and
+        the relative tangential displacement over the last step in model units.
         """
         if device == "cuda":
             views: dict[str, gpu.Tensor] = {}
@@ -747,6 +836,7 @@ class World(
                 ("normals", 3, np.float32),
                 ("params", 7, np.float32),
                 ("slip", 3, np.float32),
+                ("position", 3, np.float32),
                 ("lam", 3, np.float32),
             )
         }
@@ -775,29 +865,25 @@ class World(
                     settings = self.settings.numpy()
                     params = out["params"]
                     params[:, 0] = settings[7]
-                    params[:, 1] = settings[2]
+                    params[:, 1] = data[:, 12]
                     params[:, 2] = settings[3]
                     params[:, 4] = settings[4]
                     params[:, 5] = data[:, 15]
                     params[:, 6] = settings[5]
-                    start = self.header[Field.old_q]
-                    prior = self.scalars[start : start + self.n * 3].numpy().reshape(self.n, 3)
-                    depth = data[:, 15].copy()
-                    for corner in range(4):
-                        ids = contact_ids[:, corner]
-                        valid = ids >= 0
-                        for k in range(3):
-                            depth[valid] -= (
-                                out["normals"][valid, k]
-                                * out["weights"][valid, corner]
-                                * prior[ids[valid], k]
+                    # The solver stores the prior weighted separation at the
+                    # frozen witnesses. Analytic IDs alone only route the loads.
+                    points = self.position_data.numpy()[contact_ids.clip(min=0)]
+                    if data.shape[1] >= 32:
+                        owners = data[:, 16:20].astype(np.int32) - 1
+                        mask = owners >= 0
+                        if mask.any():
+                            points[mask] = self._witness_points(
+                                self.body_pose.numpy(), owners[mask], data[:, 20:32].reshape(-1, 4, 3)[mask]
                             )
-                    analytic = (
-                        out["keys"][:, 0] >= self.integers[self.header[Field.contact_features] + 2].item()
-                    )
-                    depth[analytic] = data[analytic, 15] - np.einsum(
-                        "ij,ij->i", out["normals"][analytic], data[analytic, :3]
-                    )
+                    weights = np.where(contact_ids >= 0, out["weights"], 0)
+                    out["position"] = np.einsum("ij,ijk->ik", weights.clip(min=0), points)
+                    out["slip"] = np.einsum("ij,ijk->ik", weights, points) - data[:, :3]
+                    depth = data[:, 15] - np.einsum("ij,ij->i", out["normals"], data[:, :3])
                     params[:, 3] = np.maximum(depth, 0)
                 if self.model.contact.reference_area > 0:
                     area = self.contact_slot_area_weight.numpy()[slots]
@@ -817,7 +903,21 @@ class World(
                 weights = np.zeros((total, 4), np.float32)
                 weights[:, 0] = 1.0
                 params = np.zeros((total, 7), np.float32)
+                position = np.empty((total, 3), np.float32)
+                slip = np.empty_like(position)
                 if not forces_only:
+                    position[:] = self.position_data.numpy()[vertices]
+                    start = self.header[Field.old_q]
+                    previous = self.scalars[start:start + 3 * self.n].numpy().reshape(-1, 3)[vertices]
+                    if state.shape[2] == 8:
+                        mask = state[planes, vertices, 7] > 0
+                        if mask.any():
+                            start = self.header[Field.vertex_body]
+                            owners = self.integers[start:start + self.n].numpy()[vertices[mask]]
+                            local = state[planes[mask], vertices[mask], 4:7]
+                            position[mask] = self._witness_points(self.body_pose.numpy(), owners, local)
+                            previous[mask] = self._witness_points(self.body_prior.numpy(), owners, local)
+                    slip[:] = position - previous
                     depth = self.plane_history.depth.numpy()
                     params[:, 0] = table[planes, 13]
                     params[:, 1] = table[planes, 8]
@@ -835,7 +935,8 @@ class World(
                     weights=weights,
                     normals=table[planes, :3],
                     params=params,
-                    slip=np.zeros((total, 3), np.float32),
+                    slip=slip,
+                    position=position,
                     lam=state[planes, vertices, :3],
                     stiffness=state[planes, vertices, 3],
                 )
@@ -852,15 +953,57 @@ class World(
                 # Export logical identities, not the scheduling-dependent slot order.
                 # This also fixes the accumulation order of diagnostic force totals.
         if forces_only:
-            del out["params"], out["slip"]
+            del out["params"], out["slip"], out["position"]
+        else:
+            normals = out["normals"]
+            out["slip"] -= normals * (out["slip"] * normals).sum(axis=1, keepdims=True)
         order = np.lexsort(out["keys"].T[::-1])
         return {key: value[order] for key, value in out.items()}
 
     @ordered
     def positions(self: World[gpu.Tensor], name=None):
         """Export all vertex positions or one named shell as an (N, 3) host array."""
-        data = self.position_data
-        return (data if name is None else data[self.model.vertex_slice(name)]).numpy()
+        return self._samples(name, False).numpy()
+
+    def _reference_views(self: World[gpu.Tensor], model=None):
+        """Live material history, ordered by element within each field."""
+        from math import prod
+
+        result = {}
+        data = self.model.data
+        if self.model.plasticity is not None and self.model.plasticity.yield_stress is not None:
+            result["equivalent_plastic_strain"] = self.plastic_strain
+        for name in ("tri_poses", "tet_poses", "edge_rest_angle", "edge_bending_properties"):
+            field = getattr(Field, name)
+            shape = getattr(data, name).shape
+            start = int(self.header[field])
+            view = self.scalars[start:start + prod(shape)].view(shape)
+            if model is not None:
+                # Independent FEM elements follow the rod tube in packed worlds.
+                count = len(getattr(model.data, name))
+                if count > len(view):
+                    raise ValueError(f"Missing FEM history for {name}")
+                view = view[len(view) - count:]
+            result[name] = view
+        return result
+
+    @ordered
+    def reference_snapshot(self: World[gpu.Tensor], *, model=None) -> dict[str, np.ndarray]:
+        """Export current inverse rest matrices and signed hinge angles in model order."""
+        return {name: view.numpy() for name, view in self._reference_views(model).items()}
+
+    @ordered
+    def _carry_reference(self: World[gpu.Tensor], model):
+        """Bind the unchanged FEM tail as both live and reset history on a new model.
+
+        A rod tube or an MPM prefix may change size. The independent elements
+        stay at the end in the same order. Never retain old solver allocations.
+        """
+        for name, view in self._reference_views(model).items():
+            if name == "equivalent_plastic_strain":
+                model.initial_plastic_strain = view.clone()
+            elif len(view):
+                setattr(model.data, name, view.clone())
 
     @ordered
     def joint_position(self, name: str) -> float:
@@ -881,33 +1024,111 @@ class World(
     @ordered
     def velocities(self: World[gpu.Tensor], name=None):
         """Export vertex velocities in model units per second, optionally for one shell."""
-        data = self.velocity
-        return (data if name is None else data[self.model.vertex_slice(name)]).numpy()
+        return self._samples(name, True).numpy()
 
-    def _vertex_array(self: World[gpu.Tensor], values, error):
+    def _vertex_array(self: World[gpu.Tensor], values, error, count=None):
         values = tensor(values, gpu.float32)
-        if values.shape != (self.n, 3):
+        if values.shape != (self.n if count is None else count, 3):
             raise ValueError(error)
         validate_array(values)
         return values
 
-    @ordered
-    def set_kinematics(self: World[gpu.Tensor], positions, velocities):
-        """Set public-ID state before stepping; internal device arrays use storage IDs."""
-        q = self._vertex_array(positions, "Invalid kinematics")
-        v = self._vertex_array(velocities, "Invalid kinematics")
-        self.position_data.copy_(q)
-        self.velocity.copy_(v)
+    @property
+    def mpm(self):
+        return self.model.mpm
+
+    @property
+    def topology(self):
+        return self.model.topology
+
+    def _publish_frame(self, frame):
+        self.frames = frame
+        if self.mpm is not None:
+            self.mpm.steps = frame
+        if self.rod is not None:
+            self.rod.frames = frame
+        if self.flow is not None:
+            self.flow._rod_frame = frame
+            self.flow._iterations = self.flow.settings.coupling_iterations if frame else 0
+        if self.bonds is not None:
+            self.bonds._peak = self.bonds._device.peak
+
+    def _samples(self, name, velocity):
+        model = self.model
+        kind, span = model.sample_layout(name)
+        if kind in ("fluid", "mpm"):
+            domain = self.mpm if kind == "mpm" else self.flow
+            assert domain is not None
+            values = domain.v if velocity else domain.x
+        elif kind == "rod":
+            assert self.rod is not None
+            values = self.rod.nodes[:, 12:15] if velocity else self.rod.nodes[:, :3]
+        else:
+            values = self.velocity if velocity else self.position_data
+        return values[span]
+
+    def _plan_topology(self, operation, material, *args, **kwargs):
+        """Plan against this environment's accepted positions and material history."""
+        from enjade.model import fem_cut, mpm_cut
+
+        planners: dict[str, Callable]
+        if material == "mpm":
+            planners = {"fracture": mpm_cut.plan_fracture}
+        else:
+            planners = {"fracture": fem_cut.plan_fracture, "tear": fem_cut.plan_tear}
+            args = (fem_cut.mesh_region(self), *args)
+        return planners[operation](self, *args, **kwargs)
+
+    def _command_span(self, material):
+        if material is None:
+            return slice(0, self.n)
+        if material != "fem":
+            raise ValueError("Only independent FEM vertices accept material-local commands")
+        span = self.model.material_slice(material)
+        if span.start == span.stop:
+            raise ValueError("No independent FEM vertices")
+        return span
 
     @ordered
-    def set_forces(self: World[gpu.Tensor], forces):
-        """Replace external forces with an array of shape (n, 3)."""
-        self.force.copy_(self._vertex_array(forces, "Invalid external force"))
+    def set_kinematics(self: World[gpu.Tensor], positions, velocities, *, material=None):
+        """Set public-ID state or independent FEM state before stepping."""
+        span = self._command_span(material)
+        n = span.stop - span.start
+        q = self._vertex_array(positions, "Invalid kinematics", n)
+        v = self._vertex_array(velocities, "Invalid kinematics", n)
+        if material is None and self.rod is not None:
+            self.rod.set_ring_state(q, v)
+        self.position_data[span].copy_(q)
+        self.velocity[span].copy_(v)
 
     @ordered
-    def set_targets(self: World[gpu.Tensor], positions):
-        """Replace all vertex targets with an array of shape (n, 3)."""
-        self.target.copy_(self._vertex_array(positions, "Invalid targets"))
+    def set_forces(self: World[gpu.Tensor], forces, *, material=None):
+        """Replace external forces on vertices or rod sections."""
+        self._apply_forces(*self._prepare_forces(forces, material))
+
+    def _prepare_forces(self, forces, material):
+        if material == "rod":
+            from enjade.model.cosserat import _vectors
+
+            if self.rod is None:
+                raise ValueError("No rod sections")
+            values = forces.numpy() if isinstance(forces, gpu.Tensor) else forces
+            return None, _vectors(values, (self.rod.n, 3))
+        span = self._command_span(material)
+        return span, self._vertex_array(forces, "Invalid external force", span.stop - span.start)
+
+    def _apply_forces(self, span, values):
+        if span is None:
+            assert self.rod is not None
+            self.rod.set_load(forces=values, torques=self.rod.torques, gravity=self.rod.gravity)
+        else:
+            self.force[span].copy_(values)
+
+    @ordered
+    def set_targets(self: World[gpu.Tensor], positions, *, material=None):
+        """Replace vertex targets, optionally on the independent FEM block only."""
+        span = self._command_span(material)
+        self.target[span].copy_(self._vertex_array(positions, "Invalid targets", span.stop - span.start))
 
     def _surface_settings(self):
         """FB geometry uses a zero mesh offset and shares every other coefficient."""
@@ -932,34 +1153,25 @@ class World(
         soft_contact_width=None,
     ):
         """Update coefficients in place; capacity/topology changes require replacement."""
-        contact = replace(self.model.contact)
-        if soft_contact_width is not None:
-            contact.soft_contact_width = float(soft_contact_width)
-        if radius is not None:
-            contact.radius = float(radius)
-        if margin is not None:
-            contact.margin = float(margin)
-        if friction is not None:
-            contact.friction = float(friction)
-        if damping is not None:
-            contact.damping = float(damping)
-        if alpha is not None:
-            contact.alpha = float(alpha)
-        if beta is not None:
-            contact.beta = float(beta)
-        if gamma is not None:
-            contact.gamma = float(gamma)
-        if stiffness is not None:
-            contact.stiffness = float(stiffness)
-        if rest_exclusion is not None:
-            contact.rest_exclusion = float(rest_exclusion)
+        current = self.model.contact
+        contact = replace(
+            current,
+            radius=current.radius if radius is None else float(radius),
+            margin=current.margin if margin is None else float(margin),
+            friction=current.friction if friction is None else float(friction),
+            damping=current.damping if damping is None else float(damping),
+            alpha=current.alpha if alpha is None else float(alpha),
+            beta=current.beta if beta is None else float(beta),
+            gamma=current.gamma if gamma is None else float(gamma),
+            stiffness=current.stiffness if stiffness is None else float(stiffness),
+            rest_exclusion=current.rest_exclusion if rest_exclusion is None else float(rest_exclusion),
+            soft_contact_width=current.soft_contact_width if soft_contact_width is None else float(soft_contact_width),
+        )
         self.model.validate_contact(contact)
-        sim = self._owner() if self._owner is not None else None
-        if sim is not None:
-            validate_contact_binding(contact, sim.pcg_options)
-            # ACCD captures the radius by value in MeshInput.
-            if sim._using_ccd and contact.radius != self.model.contact.radius:
-                raise ValueError("Global CCD binds the radius at build time. Use replace_world to change it.")
+        validate_contact_binding(contact, self._cloth_fb)
+        # ACCD captures the radius by value in MeshInput.
+        if self._using_ccd and contact.radius != self.model.contact.radius:
+            raise ValueError("Global CCD binds the radius at build time. Use replace_world to change it.")
         settings = contact.packed(self.collision_padding, self.model.units_per_meter)
         widths = np.asarray(contact.widths(), np.float32).view(np.int32)
         region = slice(Field.mesh_width, Field.plane_width + 1)

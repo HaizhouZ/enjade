@@ -5,6 +5,7 @@ import pytest
 
 from solver_helpers import box
 
+from enjade.solver._schedule.policy import MeshBudget
 from enjade.common import runtime as gpu
 from enjade.model.scene import cloth
 from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
@@ -60,3 +61,110 @@ def test_packing_depends_on_support_not_batch():
     data.support_bound = n*n
     assert _mesh_launch(data, n, 1)[2] == 0
     assert _mesh_launch(data, n, 128)[2] == 0
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_rigid_contact_packing_matches_grid(adaptive):
+    """Exercise full, empty and partial partitions with a dense contact reserve."""
+    from enjade.solver.data import AssemblyData
+    from enjade.solver.pcg_step import PCGAlgo, _mesh_launch
+
+    bodies, n = 30, 120
+    data = AssemblyData(soft=0, solver_soft=0, bodies=bodies, body_dofs=12,
+                        geometry_n=64, static_work=1408, support_bound=n*n)
+    # Symmetric positive-definite dense matrix with one BSR row per 3 DOFs.
+    # Even the shortest nonempty partitions can exhaust the cache.
+    rows = np.zeros((n, 4), dtype=np.int32)
+    rows[:, 0] = np.arange(n) * n
+    rows[:, 1] = rows[:, 0] + n
+    rows[:, 2] = n
+    data.rows = gpu.tensor(rows.ravel())
+    src, dst = np.indices((n, n), dtype=np.int32)
+    meta = np.stack((dst, 36 * (src != dst)), axis=-1).astype(np.int32)
+    data.metadata = gpu.tensor(meta.reshape(-1, 2))
+    eye = np.eye(3, dtype=np.float32)
+    data.coefficients = gpu.tensor(np.stack((eye, -.002 * eye)).ravel())
+    identity = np.eye(12, dtype=np.float32)
+    data.inverse = gpu.tensor(np.tile(identity, (bodies, 1)))
+    data.body_basis = gpu.tensor(np.tile(identity, (1, bodies, 1, 1)))
+    data.body_direction = gpu.empty((1, bodies, 12))
+    rng = np.random.default_rng(832)
+    data.rhs = gpu.tensor(rng.standard_normal(3*n).astype(np.float32))
+    data.residual = gpu.empty((n, 3, 1))
+    data.solution = gpu.empty_like(data.residual)
+    data.soft_result = gpu.empty((64, 3))
+    data.diagnostic = gpu.zeros((1, 3), dtype=gpu.int32)
+    sms = gpu.device_properties(data.residual.device).multi_processor_count
+    batches = max(3, sms // 4)
+    pcg = PCGAlgo(data, inner=10, budget=MeshBudget.device(gpu.device_properties(), batches))
+    assert _mesh_launch(data, n, 1)[2] == 0
+    assert _mesh_launch(data, n, sms)[2] == 0
+    data.support_bound = data.static_work
+    reference = _mesh_launch(data, n, batches)[2]
+    data.support_bound = n*n
+    if batches * pcg.blocks > sms or not reference:
+        pytest.skip("This device uses the cooperative grid")
+    assert pcg._packed_cache >= reference
+    counters = gpu.zeros(3, dtype=gpu.int32)
+    if adaptive:
+        pcg.configure_exit(1e-4, counters)
+    initial = gpu.tensor(rng.standard_normal((n, 3, 1)).astype(np.float32))
+    packed = pcg._packed_cache
+
+    def solve(cache):
+        pcg._packed_cache = cache
+        pcg._submit_solve = None
+        pcg.history.copy_(initial)
+        counters.zero_()
+        pcg.solve()
+        assert not data.diagnostic.numpy().any()
+        return [x.numpy().copy() for x in (data.solution, data.residual, data.body_direction,
+                                           pcg.history, counters)]
+
+    cuts = {2: [[0, 72, 360], [0, 288, 360]],
+            3: [[0, 120, 240, 360], [0, 12, 72, 360], [0, 288, 288, 360], [0, 72, 360, 360]]}
+    for bounds in cuts[pcg.blocks]:
+        data.bounds.copy_(np.array(bounds, np.int32))
+        for x, y in zip(solve(packed), solve(0), strict=True):
+            assert np.isfinite(x).all()
+            np.testing.assert_array_equal(x, y)
+
+
+def test_packing_uses_expanded_resident_grid(monkeypatch):
+    from types import SimpleNamespace
+
+    from enjade.solver.pcg_step import _mesh_launch
+
+    # Two SMs, two resident blocks per SM for a concurrent batch.
+    device = SimpleNamespace(multi_processor_count=2, max_threads_per_sm=1536,
+                             max_threads_per_block=1024, shared_memory_per_sm=98304,
+                             shared_memory_per_block_optin=98304)
+    monkeypatch.setattr(gpu, "device_properties", lambda _: device)
+    data = SimpleNamespace(soft=160, tetrahedral=True, bodies=0, body_dofs=12, static_work=2500,
+                           support_bound=3000, rhs=SimpleNamespace(element_size=lambda: 4),
+                           residual=SimpleNamespace(device=None))
+    # A two-block grid overflows the cache. A third block fits in the same
+    # wave, but packing would leave too little room for the full support.
+    blocks, cache, packed = _mesh_launch(data, 160, 2)
+    assert blocks == 3 and 2 * cache < data.static_work <= blocks * cache
+    assert packed == 0
+
+
+def test_surface_partition_boundaries_do_not_follow_volume_cache(monkeypatch):
+    from types import SimpleNamespace
+
+    from enjade.solver.data import AssemblyData
+    from enjade.solver.pcg_step import _mesh_launch
+
+    device = SimpleNamespace(multi_processor_count=128, max_threads_per_sm=1536,
+                             max_threads_per_block=1024, shared_memory_per_sm=102400,
+                             shared_memory_per_block_optin=101376)
+    monkeypatch.setattr(gpu, "device_properties", lambda _: device)
+    data = AssemblyData(soft=160, solver_soft=160, static_work=1200, support_bound=3000)
+    data.rhs = SimpleNamespace(element_size=lambda: 4)
+    data.residual = SimpleNamespace(device=None)
+    # At maximum residency, 512 entries per partition require three
+    # partitions. Volumetric rows fit in two larger partitions.
+    assert _mesh_launch(data, 160, 2) == (3, 1024, 0)
+    data.tetrahedral = True
+    assert _mesh_launch(data, 160, 2) == (2, 1152, 0)

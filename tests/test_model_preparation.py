@@ -431,3 +431,19 @@ def test_model_preparation():
     invalid_inputs()
     validation_inputs()
     multiworld_reuse()
+
+
+def test_tet_boundary_covers_last_block_after_face_deduplication():
+    # 17 pairs sharing one face each: 136 inputs, but only 119 unique keys.
+    # Launching by key count used to skip the last eight input faces.
+    pairs = np.array([[0, 1, 2, 3], [0, 2, 1, 4]], dtype=np.int32)
+    tets = np.concatenate([pairs + 5 * i for i in range(17)])
+    expected = {
+        tuple(sorted((5 * i + a, 5 * i + b, 5 * i + tip)))
+        for i in range(17)
+        for a, b in ((0, 1), (1, 2), (2, 0))
+        for tip in (3, 4)
+    }
+    faces = preparation.tet_boundary(tets).numpy()
+    assert len(faces) == len(expected)
+    assert {tuple(sorted(face)) for face in faces} == expected

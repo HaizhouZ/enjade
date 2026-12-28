@@ -10,7 +10,7 @@ import cuda.bindings.driver as cuda
 from cutlass.utils import SmemAllocator
 
 from enjade.aot.backend import set_conditional
-from enjade.aot.declarations import kernel_exports, variants
+from enjade.aot.declarations import kernel_exports, kernel_launcher, variants
 from enjade.common.fields import Field
 
 
@@ -252,57 +252,27 @@ def _summary(I: cute.Tensor, Ids: cute.Tensor, Weights: cute.Tensor, History: cu
 
 
 @variants((False, False), (True, False), (True, True))
+@kernel_launcher(_record)
 @cute.jit
-def record(
-    has_bodies: cutlass.Constexpr,
-    has_joints: cutlass.Constexpr,
-    positions: cute.Tensor,
-    out_positions: cute.Tensor,
-    pose: cute.Tensor,
-    out_poses: cute.Tensor,
-    joint_control: cute.Tensor,
-    out_controls: cute.Tensor,
-    joint_values: cute.Tensor,
-    out_joint_states: cute.Tensor,
-    joint_error: cute.Tensor,
-    out_joint_errors: cute.Tensor,
-    run_state: cute.Tensor,
-    initial: cutlass.Int32,
-    stream: cuda.CUstream,
-):
-    total = cute.size(positions, mode=[1]) * cute.size(positions, mode=[2])
-    if has_bodies:
-        total = max(total, cute.size(pose, mode=[1]) * cute.size(pose, mode=[2]))
-    if has_joints:
-        total = max(total, cute.size(joint_error, mode=[1]) * cute.size(joint_error, mode=[2]))
+def record(*args):
+    a = record.arguments(*args)
+    total = cute.size(a.positions, mode=[1]) * cute.size(a.positions, mode=[2])
+    if a.has_bodies:
+        total = max(total, cute.size(a.pose, mode=[1]) * cute.size(a.pose, mode=[2]))
+    if a.has_joints:
+        total = max(total, cute.size(a.joint_error, mode=[1]) * cute.size(a.joint_error, mode=[2]))
     if total > 0:
-        _record(has_bodies, has_joints, positions, out_positions, pose, out_poses, joint_control, out_controls, joint_values, out_joint_states, joint_error, out_joint_errors, run_state, initial).launch(
-            grid=(cute.ceil_div(total, 128), 1, 1), block=(128, 1, 1), stream=stream)
+        _record(*args[:-1]).launch(
+            grid=(cute.ceil_div(total, 128), 1, 1), block=(128, 1, 1), stream=a.stream)
 
 
 @variants(())
+@kernel_launcher(_summary)
 @cute.jit
-def summary(
-    I: cute.Tensor,
-    Ids: cute.Tensor,
-    Weights: cute.Tensor,
-    History: cute.Tensor,
-    Rows: cute.Tensor,
-    Control: cute.Tensor,
-    PlaneValues: cute.Tensor,
-    PlaneActive: cute.Tensor,
-    PlaneTable: cute.Tensor,
-    State: cute.Tensor,
-    BodyLoads: cute.Tensor,
-    BodyForces: cute.Tensor,
-    BodyContacts: cute.Tensor,
-    PlaneLoad: cute.Tensor,
-    Reactions: cute.Tensor,
-    initial: cutlass.Int32,
-    stream: cuda.CUstream,
-):
-    _summary(I, Ids, Weights, History, Rows, Control, PlaneValues, PlaneActive, PlaneTable, State, BodyLoads, BodyForces, BodyContacts, PlaneLoad, Reactions, initial).launch(
-        grid=(cute.size(BodyLoads, mode=[1]) + 1, 1, 1), block=(128, 1, 1), stream=stream)
+def summary(*args):
+    a = summary.arguments(*args)
+    _summary(*args[:-1]).launch(
+        grid=(cute.size(a.BodyLoads, mode=[1]) + 1, 1, 1), block=(128, 1, 1), stream=a.stream)
 
 
 def aot_exports():

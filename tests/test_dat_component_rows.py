@@ -1,13 +1,18 @@
 """The Hybrid DAT row scatter must preserve inequalities across divergent warp tiles."""
 
 import numpy as np
+import pytest
 
 from enjade.common import runtime as gpu
 from enjade.contact.dat_joint import bind_program
 from enjade.contact.dat_rows import bind_admission
 
 
-def test_spatial_component_row_scatter():
+@pytest.mark.parametrize("limited", [False, True])
+def test_spatial_component_row_scatter(limited):
+    from enjade.solver._schedule.policy import MeshBudget
+
+    budget = MeshBudget(1, 128, 1) if limited else None
     # Four disjoint seven-column components, with varying numbers of active
     # coefficients per row. Row 65 follows two full tiles in the first warp.
     m, n = 5800, 28
@@ -28,7 +33,7 @@ def test_spatial_component_row_scatter():
     status = gpu.zeros(3, dtype="int32")
     x = gpu.zeros(n)
     data = [gpu.tensor(v) for v in (bases, a.ravel(), rhs, np.array([m], np.int32), cost)]
-    device, solve = bind_admission(*data, x, status, 8e-7, bind_program)
+    device, solve = bind_admission(*data, x, status, 8e-7, bind_program, budget=budget)
     solve()
     assert not status.numpy().any(), device.stats.numpy()
     solution = x.numpy().reshape(4, 7)
@@ -152,3 +157,50 @@ def _solve_cycle(n, capacity, cases):
         assert g.ready == (case >= 1)
         assert not status.numpy().any()
         np.testing.assert_array_equal(x.numpy(), np.full(n, b / 2, np.float32))
+
+
+@pytest.mark.parametrize("capacity", [257, 1025])
+def test_ordered_rigid_pricing_boundary(capacity):
+    # The odd cycle has a unique optimum. Duplicate its edges so every
+    # retained row is live, including both sides of the single-CTA cutoff.
+    from enjade.contact.dat_simplex import Width, price_rigid
+
+    n = 29
+    status = gpu.zeros(3, dtype="int32")
+    x = gpu.zeros(n)
+    live = gpu.zeros(1, dtype="int32")
+    caps = gpu.tensor(np.r_[np.ones(n), np.zeros(9), np.ones(n)].astype(np.float32))
+    p = np.arange(capacity) % n
+    q = (p + 1) % n
+    owners = gpu.tensor(np.stack([p // 7, q // 7], axis=1).astype(np.int32).ravel() * 7)
+    values = gpu.empty(14 * capacity, dtype="float64")
+    rhs = gpu.empty(capacity, dtype="float64")
+    kernels = []
+
+    def bind(fn, *args, **kwargs):
+        kernels.append(fn)
+        return bind_program(fn, *args, **kwargs)
+
+    admission, solve = bind_admission(
+        owners, values, rhs, live, caps, x, status, 8e-7, bind, ordered_rigid=True,
+    )
+    assert kernels.count(price_rigid) == 1
+    graph = gpu.Graph()
+    with gpu.concurrent_worlds(), graph.capture():
+        solve()
+    # A larger reserve must still select compact pricing on small frames.
+    # Cross the Direct threshold and return to the small full solver.
+    cases = [(2 * Width, 1.), (2 * Width + 1, .75)]
+    if capacity > 1024:
+        cases.extend([(1024, 1.), (1025, 1.5)])
+    for m, bound in [*cases, (n, 1.25), (capacity, 1.5)]:
+        before = admission.direct_counts.numpy().copy()
+        a = np.zeros((14, m), np.float64)
+        a[p[:m] % 7, np.arange(m)] = a[7 + q[:m] % 7, np.arange(m)] = 1
+        values[:14 * m].copy_(a.ravel())
+        rhs[:m].copy_(np.full(m, bound))
+        live.copy_(np.array([m], np.int32))
+        graph.replay()
+        assert not status.numpy().any(), admission.stats.numpy()
+        assert bool((admission.direct_counts.numpy() != before).any()) == (m > 1024)
+        np.testing.assert_array_equal(x.numpy(), np.full(n, bound / 2, np.float32))

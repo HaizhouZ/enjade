@@ -54,7 +54,7 @@ def main():
         float,
     )
     colors = np.vstack(
-        [colors[0], [colors[1 + i % 6] for i in range(len(m.bodies))]]
+        [colors[0:1]] + ([np.array([colors[1 + i % 6] for i in range(len(m.bodies))])] if m.bodies else [])
     )
     if meta["case"] in ("franka_cloth", "franka_cloth_fold"):
         colors[1:] = np.array([215.0, 220.0, 225.0])

@@ -7,12 +7,17 @@ from functools import cached_property
 from typing import TYPE_CHECKING
 from weakref import proxy
 
-from enjade.common.state import Lifetime
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
+from enjade.common.state import Lifetime
 from enjade.contact.bvh import SegmentBounds
+from enjade.contact.data import (
+    ContactCandidatesData,
+    DATIterationData,
+    DATRefinementData,
+)
 from enjade.contact.runtime import _bind_fields
-from enjade.contact.data import ContactCandidatesData, DATIterationData, DATRefinementData
+from enjade.solver._schedule.policy import RigidSchedule
 
 if TYPE_CHECKING:
     from enjade.assembly.data import PlaneStateData
@@ -25,6 +30,7 @@ class DATRefinementAlgo(DATRefinementData[gpu.Tensor], lifetime=Lifetime.SOLVER,
     jobs: int
     initializers: tuple
     scalar_initializers: tuple
+    schedule: RigidSchedule
     search_builder: SearchPagesAlgo | None
     search: dict
     refinement_rounds: int
@@ -61,7 +67,25 @@ class DATRefinementAlgo(DATRefinementData[gpu.Tensor], lifetime=Lifetime.SOLVER,
 
             if world.contact_dofs is None:
                 world.contact_dofs = world.model.contact_dofs
-            capacity = contact_capacity(world.contact_dofs, 32768, 32)
+            features = world.contact_dofs
+            # Mixed VT/EE search budgets the corners of the actual
+            # collision surfaces. A rigid body may have many long edges
+            # and only six solver DOFs.
+            if world.model.bodies and world.model.soft_vertex_count and contact.mesh_contacts:
+                triangles, edges = world.model.collision_surfaces()
+                features = max(features, 3 * len(triangles) + 2 * len(edges))
+            if world.model.fem_reference is not None and len(world.model.data.tet_indices):
+                # Fragmentation exposes triangles and edges even when most
+                # of their vertices already belonged to the boundary.
+                import numpy as np
+
+                ref = world.model.fem_reference
+                _, counts = np.unique(ref, axis=0, return_counts=True)
+                # A candidate spanning two newly split fans may occur for
+                # every pair of copies. Weight density by vertex incidence.
+                surface = world.contact_dofs // 3 + len(world.model.surface_triangles) + len(world.model.surface_edges)
+                features = max(features, int(surface * (counts @ counts) // len(ref)))
+            capacity = contact_capacity(features, 32768, 32)
             if world.contact_cache is not None:
                 # Pure primitive BVH. shape_pair_eligible emits only a < b,
                 # and each pair contributes at most one DAT candidate.
@@ -99,7 +123,10 @@ class DATRefinementAlgo(DATRefinementData[gpu.Tensor], lifetime=Lifetime.SOLVER,
         self.plane_count = contact.plane_count
         bodies = len(world.model.bodies)
         threads = 1 << (max(32, self.iteration.Next.shape[1]) - 1).bit_length()
-        can_prepare = threads <= gpu.device_properties(self.iteration.Next.device).max_threads_per_block
+        # The fused analytic plane pass exceeds the block register budget
+        # at 1024 threads on SM120. Use the same split as for larger worlds.
+        max_threads = gpu.device_properties(self.iteration.Next.device).max_threads_per_block
+        can_prepare = threads <= (min(512, max_threads) if analytic else max_threads)
         bind = self._bind
         if world.contact_cache is not None:
             self.initializers = ()
@@ -109,12 +136,21 @@ class DATRefinementAlgo(DATRefinementData[gpu.Tensor], lifetime=Lifetime.SOLVER,
         else:
             self.initializers = (bind("initialize_dat"),)
             if self.plane_count:
-                self.initializers += (bind("planes", (analytic,), self.plane_count, bodies),)
+                self.initializers += (bind("planes", (analytic,), self.plane_count, bodies, 0),)
         self.scalar_initializers = self.initializers
         if point_dat and search is not None:
             self.initializers += (gpu.BoundLaunch(programs().contact.point_dat.coverage,
                 self.integration.displacement.as_cute(2), self.search_data.coverage.as_cute(2),
                 world.model.soft_vertex_count),)
+        n = self.search_data.triangles if search is not None else 0
+        self.schedule = RigidSchedule.select(
+            eligible=joint and world.rigid_batch and batch_worlds == 1,
+            dynamic=contact.mesh_contacts, faces=n, capacity=self.search_data.capacity,
+            proxy_tree=(world.contact_cache is not None and search is not None
+                        and tuple(kind for kind, _, _ in world.tree_specs) == (0,)
+                        and n == sum(len(body.primitives) for body in world.model.bodies)),
+            predict=self.predict or (search is not None and search.predict),
+        )
         self.search_builder = search
         self.refinement_rounds = max(0, passes - 1) if contact.mesh_contacts and not joint else 0
         self.search = search.bind(self) if search is not None else {False: (), True: ()}
@@ -127,9 +163,9 @@ class DATRefinementAlgo(DATRefinementData[gpu.Tensor], lifetime=Lifetime.SOLVER,
                 self.propagation = (publish,)
             else:
                 self.propagation = (header, publish)
-        elif contact.mesh_contacts:
+        elif contact.mesh_contacts and not self.schedule.flat_pairs:
             self.search = {reset: (*calls, header) for reset, calls in self.search.items()}
-        elif not can_prepare:
+        elif not can_prepare and not self.schedule.flat_pairs:
             self.search = {reset: (header, publish) for reset in (False, True)}
         self.empty_refresh = None
         if not contact.mesh_contacts:
@@ -191,7 +227,7 @@ class DATRefinementAlgo(DATRefinementData[gpu.Tensor], lifetime=Lifetime.SOLVER,
 
         dispatch = gpu.by_contact_count(self.candidates.ActiveCount, schedule, self.jobs, grid=self.search_data.world.contact_grid)
         initialize = bind("initialize_refinement", (), 0)
-        branch = gpu.Stream()
+        branch = gpu.conditional_stream()
 
         def refine():
             # Only limiting pairs feed the incidence scan and Jacobi passes.
@@ -205,11 +241,16 @@ class DATRefinementAlgo(DATRefinementData[gpu.Tensor], lifetime=Lifetime.SOLVER,
 
         return refine
 
-    def advance(self, reset):
-        for stage in self.initializers:
+    def search_chord(self, reset, *, prescribed=False):
+        # A prescribed vertex chord bypasses grid projection, including its
+        # plane preclip. Use the complete scalar plane pass in that case.
+        for stage in self.scalar_initializers if prescribed and self.search_builder is None else self.initializers:
             stage()
         for stage in self.search[reset]:
             stage()
+
+    def advance(self, reset, *, prescribed=False):
+        self.search_chord(reset, prescribed=prescribed)
         if self.search_data.world.contact_cache is None:
             self._finish_search()
 
@@ -230,7 +271,10 @@ class _SearchKernels:
         n = len(getattr(dat_search, name).aot_choices[0])
         if kernels is None:
             kernels = self.kernels
-        return _bind_fields(self, dat_search, kernels, name, args[:n], args[n:], refresh)
+        # Pages and trees own their launch tables. A coverage descriptor
+        # is a temporary argument source and is retained by its launches.
+        owner = self if isinstance(self, SearchCoverageAlgo) else proxy(self)
+        return _bind_fields(owner, dat_search, kernels, name, args[:n], args[n:], refresh)
 
 
 class SearchPagesAlgo(_SearchKernels):
@@ -256,8 +300,9 @@ class SearchPagesAlgo(_SearchKernels):
         if w.contact_cache is not None:
             width = SegmentBounds.width
         self.pages.search_delta = gpu.zeros((worlds, w.n, width))
-        # Keep the four values needed by each page-filter gather contiguous.
-        self.pages.point_motion = gpu.zeros((worlds, w.n, 4))
+        # Cached primitives also store the live endpoints and swept radius.
+        # The BVH keeps its own older bounds until the next coverage miss.
+        self.pages.point_motion = gpu.zeros((worlds, w.n, 11 if w.contact_cache is not None else 4))
         self.pages.search_motion = gpu.zeros((worlds, w.n))
         self.pages.cache_motion = gpu.zeros_like(self.pages.search_motion)
         data.bounds = [gpu.empty((worlds, nodes, 2, 3)) for _, nodes, _ in w.tree_specs]
@@ -276,7 +321,7 @@ class SearchPagesAlgo(_SearchKernels):
         self.pages.guard_partial = gpu.empty((worlds, (w.n + 255) // 256, 2), dtype=gpu.int32)
         self.pages.vertex_dirty = gpu.zeros((worlds, w.n), dtype=gpu.int32)
         self.pages.node_dirty = gpu.zeros(
-            (worlds, sum((spec[1] for spec in w.tree_specs))), dtype=gpu.int32
+            (worlds, sum(spec[1] for spec in w.tree_specs)), dtype=gpu.int32
         )
         data.query_rows = gpu.empty((worlds, capacity, 2), dtype=gpu.int32, sparse=capacity >= 1 << 18)
         data.query_sizes = gpu.zeros((worlds,), dtype=gpu.int32)
@@ -294,6 +339,8 @@ class SearchPagesAlgo(_SearchKernels):
             tree_calls[False].extend(incremental)
             trees.append((tree, forced))
             node_offset += nodes
+        # The anchor and terminal builders have separate refit scratch.
+        self._trees = tuple(tree for tree, _ in trees)
         return tree_calls, trees
 
     def bind(self, detection, *, terminal=False):
@@ -328,11 +375,17 @@ class SearchPagesAlgo(_SearchKernels):
         # only proxy triangles. Never infer coverage from a live queue count.
         scan_kinds = tuple(kind for kind, _, _ in w.tree_specs)
 
+        geometry = w.model.contact_geometry
+
         def geometry_scans(blocks):
+            # A warp scans 32 slots. Bind the grid limit once from the world
+            # capacity rather than allocating a key tensor just for its shape.
+            blocks = min(blocks, (w.cap + 31) // 32)
             return tuple(
                 detection._bind(
-                    "scan_geometry", (kind, w.model.analytic_collision), detection.predict,
-                    int(w.contact_cache is not None), blocks, refresh=True
+                    "scan_geometry", (kind, *(geometry if kind == 0 else (geometry[0], False, False))),
+                    detection.predict,
+                    2 if detection.schedule.flat_pairs else int(w.contact_cache is not None), blocks, refresh=True
                 )
                 for kind in scan_kinds
             )
@@ -341,7 +394,8 @@ class SearchPagesAlgo(_SearchKernels):
             jobs = max(1, (blocks + 3) // 4)
             scatter = None if cached else bind_scatter(blocks)
             select = self._bind_search(
-                "group_filter", 128, w.model.analytic_collision, jobs, int(self.pages.triangles), self.predict
+                "group_filter", 128, w.model.analytic_collision, jobs, int(self.pages.triangles), self.predict,
+                int(scan and w.contact_cache is not None),
             )
             scans = geometry_scans(blocks) if scan else ()
             if scan and w.contact_cache is not None:
@@ -416,9 +470,15 @@ class SearchPagesAlgo(_SearchKernels):
                 cached = bind_queue(queue_blocks, scan=True, cached=True)
 
                 def segment_update(force):
+                    direct = detection.schedule.flat_pairs
                     publish = guard._bind_search(
-                        "segment_coverage", detection.plane_count, float(self.pages.slack), int(force), 0, refresh=False,
+                        "segment_coverage", self.pages.triangles if direct else 0,
+                        detection.plane_count, float(self.pages.slack), int(force), 0, refresh=False,
                     )
+                    if direct:
+                        # The coverage block owns the queue on a hit or a
+                        # miss. Scan every entry with the usual DAT kernel.
+                        return (publish, *geometry_scans(queue_blocks))
                     # The pure primitive route has a single VT tree. After
                     # traversal, either new rows or old live pages require
                     # filtering. Otherwise only publish the plane factors.
@@ -508,6 +568,11 @@ class SearchTreeAlgo(_SearchKernels):
         if w.contact_cache is not None and self.kind == 0:
             # Each analytic proxy contributes one query and one degenerate triangle.
             query_count = data.triangles
+        m = w.model.mpm
+        if self.kind == 0 and m is not None and w.contact_cache is None:
+            # The immutable plan packs all unmasked samples ahead of grid nodes.
+            query_count -= m.nodes
+        self.frontier = self.kind == 0 and w.mesh_budget.particle_frontier(m)
         queries = ()
         if query_count:
             query = self._bind_search(
@@ -519,6 +584,8 @@ class SearchTreeAlgo(_SearchKernels):
                 self.node_offset,
                 data.slack,
                 self.predict,
+                # An audited cached traversal compares against the full BVH.
+                int(self.frontier and (schedule is None or not schedule.audit)),
                 kernels=geometry,
             )
             queries = (query,)

@@ -2,6 +2,18 @@
 
 ## 生产入口
 
+- `examples/solid_materials.py <新目录> <场景...>` 导出绳索、纸盒、FEM 和 MPM 固体的逐步状态。场景参数见[材料指南](../../docs/material-usage.md#paper-interfaces-and-fracture)。
+- `tests/test_solid_events.py` 验证混合材料切割、断裂、开口和重新接触。
+- `tests/test_cosserat.py` 检查独立截面旋转、单轴解析解、刚体不变性、塑性历史和 Hybrid DAT 落地。见[杆模型说明](../../docs/math/cosserat.md)。
+
+- `tests/test_mpm_grid.py` 和 `tests/test_mpm_stable.py` 检查固体网格装配、翻转恢复及局部截断。见[固体 MPM 指南](../../docs/mpm-lite-usage.md)。
+
+- `examples/stflip_compare.py <新目录>` 对照 ST-FLIP 和禁用时空抖动的 FLIP，复用水坝、喷流与 Franka 杯子输入。薄壁与反力检查见 `tests/test_stflip.py`，已知限制见[流固耦合说明](../../docs/material-usage.md#fluid-contact)。
+- `examples/stflip_rest.py <新目录> <模式> ...` 复用倒水场景检查延长静置与静水对照，记录粒子速度、液面与质心。
+- `examples/stflip_suite.py <新目录>` 静水、晃动、波速、冲击、气相、浮力、柔性容器、切割、纤维和混合材料对照。使用相同输入的旧求解器作为对照，保留逐阶段能量、压力、原始粒子和 AOT 指纹。
+
+- `examples/fiberic_fem_plasticity.py` 和 `--elastic` 对照检查绳索、纸盒及参考构型。相关单测见 `tests/test_fiberic_fem_plasticity.py` 和 `tests/test_mpm_coupling.py`，设置与限制见[材料指南](../../docs/material-usage.md#rope-carton-and-plasticity)。
+
 - `examples/folded_cloth_drag.py` 使用同一张八层折叠布比较 Hybrid DAT 与全局 CCD。固定材料、驱动和 5×10 预算，使用 `--hz 30|60|120`，输出到新目录。
 
 - `tests/test_solver_budgets.py` 验证生产预设、预算和 MPM 配置。
@@ -26,7 +38,7 @@
 
 `--build` 在已配置的 `build/cmake` 上先增量编译。默认输出在 `results/benchmark-时间-随机后缀`。总表 `summary.csv` 含总环境帧率、计时口径、轨迹和诊断摘要。对照时 `change_pct` 以指定目录为基准，`matches` 检查所有轨迹数组和求解记录。发现差异后会保留结果，列出变化项并以非零状态退出。默认列出全部吞吐下降项，按降幅排序。`--max-regression 3` 会在任意一项吞吐下降超过 3% 时返回非零状态。阈值由调用者指定，单次超限应同卡复测。原始 17 项的历史对照在 `mesh/summary.csv`。`--suite mesh --compare` 也接受原 `throughput.py` 生成的完整目录。比较时保持同一张卡和相近的外部负载。
 
-G1 使用[固定自由跌落模型](fixtures/throughput/g1.npz)。每步 20 毫秒，FB、Hybrid DAT、解析运动界限，5×10 双早停，关闭线搜索。CUDA 事件计时包含记录，不含场景构建、图捕获和主机校验。逐环境检查初态及 100 帧的顶点位置、刚体姿态和迭代计数与单环境一致，只存第一份轨迹。末轮 DAT 记录取第一个环境。
+G1 使用[固定自由跌落模型](fixtures/throughput/g1.npz)。每步 20 毫秒，FB、Hybrid DAT、解析运动界限，5×10 双早停，默认开启线搜索。使用 `./benchmark --suite g1 --no-g1-linesearch` 可复现关闭线搜索的对照。CUDA 事件计时包含记录，不含场景构建、图捕获和主机校验。逐环境检查初态及 100 帧的顶点位置、刚体姿态和迭代计数与单环境一致，只存第一份轨迹。末轮 DAT 记录取第一个环境。
 
 | G1 窗口 | 环境数 | 计时区间 |
 | --- | ---: | --- |
@@ -70,6 +82,27 @@ done
 ```
 
 检查 `status.json` 的每个环境和 `trajectory.npz`，再对照 `timing.json`。调度使用的线程块数见 `execution.json` 的 `grid`。这组短窗口主要测量候选搜索开销。含真实接触和选择性重置的回归见 `tests/test_collision_search.py`。
+
+### G1 ABD + Joint DAT 自碰撞长测
+
+复用上面生成的 `$out/filtered.npz`，保持关节增益和初态。使用同一台机器和同一份 AOT，在新目录运行下列三组。默认关闭自碰撞时使用七分量终轮。开启自碰撞后，关节、地面和刚体对共用每个动态刚体一个运动比例的终轮 LP。`scalar` 组关闭自碰撞且使用相同的终轮参数化。中间各轮都使用 Joint DAT。通过 `dat.json` 核对求解状态和列数。
+
+```bash
+for hz in 50 240; do
+    for mode in off scalar on; do
+        input=experiments/contact/fixtures/throughput/g1.npz
+        extra=()
+        if [ "$mode" = on ]; then input="$out/filtered.npz"; fi
+        if [ "$mode" = scalar ]; then extra=(--g1-scalar-final); fi
+        python -su experiments/contact/maximal_scalar/shared_scenes.py g1 \
+            --production-impact "$input" --impact-no-linesearch --outer 5 --inner 10 \
+            --worlds 256 --joint-io --check-replicas --g1-steps 1000 --g1-hz "$hz" \
+            "${extra[@]}" --output "$out/abd-$mode-$hz"
+    done
+done
+```
+
+这些参数只适用于 ABD 的 `same` 窗口。标准 `./benchmark` 仍使用原来的时间步、帧数和早停设置。
 
 ### G1 向量化重置
 
@@ -200,7 +233,7 @@ Production impact throughput uses shared_scenes.py with --production-impact MODE
 
 For G1, add `--inner-rtol 1e-4 --outer-speed .01` to enable RF-PCG and Newton
 early exits. Without these flags both budgets stay fixed. Compare identical
-models and settings, including `--impact-no-linesearch` for the drop benchmark.
+models and settings. Use `--impact-no-linesearch` only to reproduce the disabled control.
 Check every world in `status.json` before using timings. `execution.json` reports
 per-world calls, updates and early exits. RF-PCG counts exclude the history seed.
 
@@ -225,6 +258,50 @@ Native FB first grasp uses `run_franka_gpu.py --tilted-fold --first-grasp-only
 Resample the controller in physical time, retain 5×10 and carry joint multipliers
 in full. Scale joint penalties by (reference_dt / dt)². Omitting the flag keeps
 the original model settings.
+
+### Wuji 混合几何高接触回放
+
+下面的命令使用 UniLab 已准备好的手和四面体球，按关节名称驱动，保留模型中的增益。
+490 步依次包含下压、屈指、抬手和松开。计时和接触统计分开执行。
+
+```sh
+python experiments/contact/maximal_scalar/shared_scenes.py wuji \
+  --production-impact ../UniLab/cache/enjade/wuji.npz --worlds 8 \
+  --outer 8 --inner 5 --wuji-squeeze-mm 28 --wuji-hybrid --wuji-audit \
+  --output results/wuji-mixed-28
+```
+
+共享边回归使用同一个启用球面自碰撞的四面体模型。将上面命令中的
+`--wuji-squeeze-mm 28` 替换为
+`--wuji-squeeze-mm 30 --wuji-distal-only --wuji-cache-capacity 65536 --check-replicas`。
+相邻三角面可能同时报告同一条边。各环境必须在全部 490 帧内逐元素得到相同的
+顶点位置和刚体位姿，否则命令失败。该检查仅保存首个环境的轨迹，保留所有环境的统计。
+用两个独立输出目录复跑，比较两份 `trajectory.npz` 中的 `q` 和 `pose` 数组。
+
+先将上面的 `--wuji-squeeze-mm 28` 换成 `--wuji-hold`，使用单独的输出目录做静置检查。
+全部关节保持初始目标，球自由运动。490 步内任一环境质心水平位移超过 0.1 mm 会报错。
+同时检查 `wuji_trace.csv` 中的 `hand_ball` 全程为零。
+要单独检查掌心接触引起的运动，在 `--wuji-squeeze-mm 30` 后添加
+`--wuji-lift-only`，保持所有手指的关节目标不变，只驱动垂直滑台。
+用 `--wuji-squeeze-mm 27` 作短行程对照，检查实际是否接触。
+计时轨迹和重置审计是两次运行，应在各自的轨迹内分析速度和接触时序。
+
+使用新的输出目录分别测试 26、28 和 30 毫米。省略 `--wuji-hybrid`
+和 `--wuji-audit` 可测试普通 Joint DAT。`commands.npz` 保存原始控制目标，
+`wuji.json` 逐环境报告离地高度、停滞和体积统计。四面体翻转只记录。
+`contact_rows.csv` 来自计时后重置回放的第一个环境，逐帧统计载荷非零的手球接触数和终轮 LP 行数。
+该压力测试不评估策略抓取成功率。
+额外使用 `--wuji-distal-only` 可以保持近端关节初始角，仅弯曲远端关节。
+该工况与全指屈曲分别记录，避免仅以关节 LP 行数推断手球载荷。
+远端屈指的高接触回放建议新旧版本同时设置 `--wuji-cache-capacity 65536`。
+默认 32768 行搜索缓存可能溢出（错误码 5）。实际容量写入 `run.json`，
+出现溢出的回放不能用来计算全程吞吐。
+
+`--wuji-audit` 还会在计时外输出 `wuji_trace.csv`，每行来自同一次重置回放的同一帧。
+区分搜索缓存、DAT 候选、受力接触和终轮 LP 行。球体自身的候选按顶点与三角形、
+边与边分别规范化后检查重复。位移和球体尺寸使用毫米，球心为软顶点坐标均值。
+`search_max_mm` 是该帧结束时保留的搜索运动量，不能当作整帧实际位移。
+压力脚本可能把球挤出手掌，需结合球心轨迹判断工况是否有效。
 
 ### Sandwich adjoint
 

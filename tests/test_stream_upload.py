@@ -10,7 +10,6 @@ def test_nonblocking_upload_then_immediate_consumer(monkeypatch):
     rt = gpu.cudart
     handle = gpu._cuda(rt.cudaStreamCreateWithFlags, rt.cudaStreamNonBlocking)
     try:
-        stream = gpu.Stream(handle=handle)
         calls = []
         submit = rt.cudaMemcpyAsync
 
@@ -20,7 +19,8 @@ def test_nonblocking_upload_then_immediate_consumer(monkeypatch):
             return submit(dst, src, size, kind, owner)
 
         monkeypatch.setattr(rt, "cudaMemcpyAsync", capture)
-        with gpu.stream(stream):
+        with gpu.stream(int(handle)):
+            assert not gpu.current_stream().owned
             root = gpu.empty(3, dtype=gpu.int32)
             queue = gpu.full((7, 3), -1, dtype=gpu.int32)
             for leaves in (2124, 4932, 7626):
@@ -61,6 +61,31 @@ def test_cpu_copy_does_not_synchronize_cuda(monkeypatch):
     dst = gpu.empty_like(src)
     dst.copy_(src)
     np.testing.assert_array_equal(dst.numpy(), src.numpy())
+
+
+def test_conditional_capture_reuses_only_finished_siblings(monkeypatch):
+    monkeypatch.setenv("ENJADE_POOL_CAPTURE_STREAMS", "1")
+    branches = [gpu.conditional_stream() for _ in range(4)]
+    source = gpu.zeros(1, dtype=gpu.int32)
+    first, second, result = (gpu.empty_like(source) for _ in range(3))
+    graph = gpu.Graph()
+    with graph.capture():
+        with gpu.conditional(gpu.ConditionalMode.IF, branches[0]):
+            parent = gpu.current_stream()
+            with gpu.conditional(gpu.ConditionalMode.IF, branches[1]):
+                child = gpu.current_stream()
+                assert child is not parent
+                first.copy_(source)
+            with gpu.conditional(gpu.ConditionalMode.IF, branches[2]):
+                assert gpu.current_stream() is child
+                second.copy_(first)
+        with gpu.conditional(gpu.ConditionalMode.IF, branches[3]):
+            assert gpu.current_stream() is parent
+            result.copy_(second)
+    for value in (3, 7):
+        source.fill_(value)
+        graph.replay()
+        np.testing.assert_array_equal(result.numpy(), [value])
 
 
 def test_successive_graph_forks_keep_both_predecessors():

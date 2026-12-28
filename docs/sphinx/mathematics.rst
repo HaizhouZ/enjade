@@ -36,9 +36,9 @@ corresponding settings.
    :caption: Material point method
    :maxdepth: 1
 
+   math/cosserat
    math/mpm-lite
    math/mpm-fem-contact
-   math/mpm-liquid
    math/mpm-sand
 
 .. toctree::
