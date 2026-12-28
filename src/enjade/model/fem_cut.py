@@ -18,10 +18,8 @@ from enjade.model.momentum import (
 )
 from enjade.model.opening import (
     OpeningConflict,
-    check_mesh_opening,
-    mesh_gap,
+    opening_gap,
     plane_translation,
-    require_separation,
     support_planes,
 )
 from enjade.model.scene import Model
@@ -179,6 +177,16 @@ def _connectivity(cells):
     return original, np.unique(labels, return_index=True)[1][labels]
 
 
+def _clamps(cells, flags):
+    # Only partially driven components need welded crack tips. Fully
+    # prescribed pieces carry the opening in their updated targets.
+    vertices, groups = _connectivity(cells)
+    fixed = flags == 0
+    mobile = np.bincount(groups[~fixed[vertices]], minlength=len(groups)) > 0
+    fixed[vertices] &= mobile[groups]
+    return fixed
+
+
 def _crack_candidates(score, cells, count):
     """Yield only supercritical locations, ranked by normalized driving load."""
     score = score.reshape(len(cells), -1)
@@ -326,7 +334,11 @@ def plan_cut(
     model = world.model
     d = model.data
     width = region.thickness(world)
-    gap = mesh_gap(model, gap, width)
+    flags = host_array(d.particle_flags)
+    fixed = None
+    if _prepared is None and not gap and model.contact.self_contact and np.isfinite(radius):
+        fixed = _clamps(cells, flags)
+    gap = opening_gap(gap, model.contact, width)
     if not radius > 0:
         raise ValueError("Invalid cut radius")
     q = world.positions()
@@ -342,7 +354,7 @@ def plan_cut(
     result = (
         _prepared
         if _prepared is not None
-        else _split(q, cells, p, n, radius, clearance, _component, travel)
+        else _split(q, cells, p, n, radius, clearance, _component, travel, fixed)
     )
     if result is None:
         return None
@@ -357,11 +369,6 @@ def plan_cut(
         mapping = Split(mapping.parents, mapping.side, mapping.ends[order], mapping.fraction[order])
         new_cells = np.argsort(order)[new_cells]
         lip = lip[order]
-    # A duplicated mesh vertex starts in exact contact with the opposite
-    # lip at zero opening. No separating normal exists for the initial
-    # VT/EE search. Reject before publishing a world that cannot advance.
-    if np.any(lip):
-        require_separation(model, gap)
     parents = mapping.parents
     transform = (basis[:, 1:, 1:] - basis[:, :1, 1:]).transpose(0, 2, 1)
     fractions = np.linalg.det(transform)
@@ -406,7 +413,7 @@ def plan_cut(
     thickness = mapping.interpolate(d.collision_thickness)
     old_velocity = world.velocities()
     vel = mapping.interpolate(old_velocity)
-    pins = np.flatnonzero(mapping.interpolate(host_array(d.particle_flags)) == 0)
+    pins = np.flatnonzero(mapping.interpolate(flags) == 0)
     dynamic = np.ones(len(mass), bool)
     dynamic[pins] = False
 
@@ -415,27 +422,24 @@ def plan_cut(
     # pieces. Use the material connectivity before adding the new crack.
     proposed = offset
     offset = np.zeros_like(proposed)
-    component = np.full(len(pos), -1, int)
     # A partial tear can still be connected at the crack tip. Use actual
     # post-cut connectivity, never the sign of a node relative to the blade.
     _, children = _connectivity(new_cells)
-    for label, (old_ids, ids, local_cells) in enumerate(
-        _material_components(cells, mapping, new_cells)
-    ):
-        component[ids] = label
-        offset[ids] = _opening_offset(
-            proposed[ids],
-            pos[ids],
-            mass[ids],
-            dynamic[ids],
-            mapping.ends[ids],
-            planes,
-            thickness[ids],
-            lip=lip[ids],
-            reference=child_reference[ids],
-            local_cells=local_cells,
-            jump=gap * n,
-        )
+    for old_ids, ids, local_cells in _material_components(cells, mapping, new_cells):
+        if gap:
+            offset[ids] = _opening_offset(
+                proposed[ids],
+                pos[ids],
+                mass[ids],
+                dynamic[ids],
+                mapping.ends[ids],
+                planes,
+                thickness[ids],
+                lip=lip[ids],
+                reference=child_reference[ids],
+                local_cells=local_cells,
+                jump=gap * n,
+            )
         updated = vel[ids]
         balance_split(
             q[old_ids],
@@ -459,23 +463,13 @@ def plan_cut(
         plasticity=model.plasticity,
         name=model.name,
         collision_thickness=thickness,
+        # A crack front can share an edge with the outer surface. Volume
+        # elements have no bending hinges. Keep all faces and contact edges.
+        omit_nonmanifold_hinges=solid,
         **args,
     )
     if ranges:
         rebuilt._object_ranges = {key: (offsets[i], offsets[i + 1]) for i, key in enumerate(ranges)}
-    if gap:
-        check_mesh_opening(
-            model,
-            q,
-            pos,
-            offset,
-            host_array(rebuilt.surface_triangles),
-            thickness,
-            component,
-            mapping.ends,
-            n,
-            replaced=(first, model.soft_vertex_count),
-        )
     rebuilt.length_unit = model.length_unit
     data = rebuilt.data
 
@@ -508,12 +502,11 @@ def plan_cut(
     source = np.where(mapping.ends[:, 0] == mapping.ends[:, 1], mapping.ends[:, 0], -1)
     target = mapping.interpolate(old_target)
     load = point_loads(source, mass, old_load)
-    pos += offset
+    pos = pos + offset
     target += offset
     moved = np.flatnonzero(np.any(offset != 0, axis=1))
-    return TopologyChange(
-        "fem", mapping, VertexTransfer(source, moved, pos, vel, target, load), rebuilt
-    )
+    transfer = VertexTransfer(source, moved, pos, vel, target, load)
+    return TopologyChange("fem", mapping, transfer, rebuilt, gap, offset)
 
 
 def _edge_tear(w, region, x, pose, stretch, limits, options):
@@ -532,12 +525,7 @@ def _edge_tear(w, region, x, pose, stretch, limits, options):
     rev = rev.ravel()
     boundary = np.zeros(len(q), bool)
     boundary[keys[num == 1]] = True
-    # A crack front remains welded at a clamp. A fully driven component
-    # has no free DOFs and takes the prescribed opening with its targets.
-    vertices, groups = _connectivity(cells)
-    free = host_array(d.particle_flags)[vertices] != 0
-    has_free = np.bincount(groups[free], minlength=len(groups)) > 0
-    boundary[vertices] &= free | ~has_free[groups]
+    boundary[_clamps(cells, host_array(d.particle_flags))] = False
     candidates = (num == 2) & boundary[keys].any(1)
     if not candidates.any():
         return None
@@ -611,7 +599,7 @@ def _edge_tear(w, region, x, pose, stretch, limits, options):
             **({"radius": np.linalg.norm(tangent)} | options),
         )
         if hit is not None:
-            return hit
+            yield hit
     return None
 
 
@@ -631,7 +619,8 @@ def plan_tear(world, region, critical_strain=None, *, fracture_energy=None, **op
     if fracture_energy is None:
         ratio = np.log(np.maximum(stretch, 1.0e-12)) / limits
     else:
-        return _edge_tear(world, region, x, pose, stretch, limits, options)
+        yield from _edge_tear(world, region, x, pose, stretch, limits, options)
+        return
     for element, axis, component in _crack_candidates(ratio, cells, world.n):
         fiber = F[element, :, axis]
         tangent = F[element, :, 1 - axis]
@@ -647,7 +636,7 @@ def plan_tear(world, region, critical_strain=None, *, fracture_energy=None, **op
             **({"radius": radius} | options),
         )
         if hit is not None:
-            return hit
+            yield hit
     return None
 
 
@@ -661,6 +650,23 @@ def plan_fracture(
     ligament_strain=None,
     **options,
 ):
+    from enjade.model.damage import Crack
+
+    if isinstance(critical_strain, Crack):
+        c = critical_strain
+        component = None
+        if c.component is not None:
+            component = np.zeros(world.n, bool)
+            component[world.model.material_slice("fem")] = c.component
+        prepared = None
+        if c.sides is not None:
+            from enjade.model.cut_geometry import separate_nodes
+
+            prepared = separate_nodes(region.cells, c.sides, component)
+            if prepared is None:
+                return
+        yield plan_cut(world, region, c.point, c.normal, end=c.end, radius=c.spacing, _component=component, _prepared=prepared, **options)
+        return
     if ligament_strain is not None:
         raise ValueError("Ligament fracture requires an MPM component and only a ligament strain")
     solid, cells = region.solid, region.cells
@@ -682,28 +688,11 @@ def plan_fracture(
             dist = (q[comp] - p) @ n
             if dist.min() > -minimum_span or dist.max() < minimum_span:
                 continue
-            # A crack cannot resolve children thinner than the opposing
-            # contact skins. Snap to nearby vertices and check every new
-            # child altitude in the accepted configuration before editing.
             clearance = 2 * region.thickness(world) + world.model.contact.radius
             split = _split(q, cells, p, n, np.inf, clearance, comp)
             if split is None:
                 continue
-            mapping, child, _, _ = split
-            count = np.bincount(mapping.parents, minlength=len(cells))
-            selected = count[mapping.parents] > 1
-            if selected.any():
-                y = mapping.interpolate(q)[child[selected]]
-                axes = y[:, 1:] - y[:, :1]
-                vol = np.linalg.det(axes)
-                faces = y[:, [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]]]
-                height_area = np.linalg.norm(
-                    np.cross(faces[:, :, 1] - faces[:, :, 0], faces[:, :, 2] - faces[:, :, 0]),
-                    axis=-1,
-                ).max(axis=1)
-                if np.any(vol <= np.maximum(1.0e-12, clearance * height_area)):
-                    continue
         hit = _try_crack(world, region, p, n, _component=comp, _prepared=split, **options)
         if hit is not None:
-            return hit
+            yield hit
     return None

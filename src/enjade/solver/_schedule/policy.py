@@ -7,6 +7,7 @@ from math import ceil, prod
 
 
 TRIAL_CONTACT_TILES = 128
+PARTITION_THREADS = 288
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +89,20 @@ class MeshBudget:
         width = min(self.concurrent, _MIN_CONCURRENT)
         return min(demand, self.share, (self.sms + width - 1) // width)
 
+    @property
+    def mesh_partitions(self):
+        return min(3, self.threads_per_sm // PARTITION_THREADS)
+
+    def resident_rows(self, nodes, grid_nodes, static_work):
+        """Return lanes per sparse row and worker demand before PCR splitting."""
+        if grid_nodes == nodes:
+            return 0, self.workers(nodes)
+        if grid_nodes:
+            # Independent cell products occupy the first ceil(grid / 32) warps.
+            return 32, self.warp_grid(nodes + (grid_nodes + 31) // 32)
+        lanes = 32 if static_work >= 32 * nodes else 1
+        return lanes, self.workers(nodes, lanes)
+
     def parallel_jacobi(self, pcr_workers: int) -> int:
         """Reserve the PCR wave first. Zero keeps the fused residual update.
 
@@ -142,24 +157,24 @@ class MeshBudget:
         return blocks, work <= 256 and 2 * columns * 4 <= shared_bytes
 
     @staticmethod
-    def grid_storage(m, bodies, columns, contacts, planes):
+    def grid_storage(m, bodies, columns, contacts, planes, parts=2):
         """BSR capacity, adjacency bit shape and packed words per MPM grid row."""
         size = m.nodes
-        tail = m.fem_count + 2 * bodies
+        tail = m.fem_count + parts * bodies
         if not tail:
             return (14 * size if planes else 1), (1, 1), 0
         nodes = size + tail
         # A cell couples a 3x3x3 neighbourhood. A VT/EE row has at most
         # four samples, each lifting to at most four independent nodes.
         # Count both directions since the lower half stores transpose refs.
-        per_contact = 16 if not m.particle_contacts else (10 if bodies else 7)
+        per_contact = 16 if parts == 4 or m.skin_count else (10 if bodies else 7)
         capacity = min(
             nodes * nodes,
             27 * size + m.fem_count + columns
-            + (2 * bodies) ** 2 + per_contact**2 * contacts,
+            + (parts * bodies) ** 2 + per_contact**2 * contacts,
         )
         words = (nodes + 31) // 32
-        if not m.particle_contacts:
+        if m.skin_count:
             return capacity, (nodes, words), 0
         # Grid rows see a 27-neighbour stencil plus all non-grid columns.
         # Bound both halves of the symmetric BSR.
@@ -187,9 +202,9 @@ class MeshBudget:
 
     @classmethod
     def standalone_grid_limits(cls, model):
-        # SectionMotion indexes the full world. Compact grid rows omit the
-        # sample prefix, so section worlds bind preclip in MeshSpatial itself.
-        return cls.needs_grid_preclip(model) and getattr(model, "rod_sections", None) is None
+        return cls.needs_grid_preclip(model) and (
+            bool(model.bodies) or getattr(model, "rod_sections", None) is None
+        )
 
     @staticmethod
     def section_storage(sections, longest, coupled):
@@ -261,7 +276,7 @@ class MeshBudget:
     @staticmethod
     def particle_frontier(mpm):
         # An embedded skin already excludes interior samples.
-        return mpm is not None and mpm.particle_contacts
+        return mpm is not None and not mpm.skin_count
 
     def supports_grid(self, queries, capacity):
         # The 128-thread search CTA carries four independent query warps.

@@ -29,6 +29,11 @@ def _metadata(t, layout):
         if layout[Field.collision_vertex_mask]
         else np.ones(nv, bool)
     )
+    m = t.data.world.model.mpm
+    if m is not None and m.fracture is not None:
+        # Precompute candidates for the union. The device mask selects the
+        # active representation at admission and during history renewal.
+        masked[m.nodes:m.fem_offset] = True
     wide = t.Wide[0].numpy()
     tree = t.Tree[0].numpy()
     L = t.Dop.shape[1]
@@ -684,10 +689,10 @@ def _bind_group(group):
     return "guarded"
 
 
-def cell_queries(world, budget, tri, prev, now, control, head, links, counters, shape, spacing, margin):
+def cell_queries(world, budget, tri, prev, now, control, head, links, counters, shape, spacing, margin, slots=None):
     """Build the shared Morton/hash frontier and publish per-cell face lists."""
     kernels = programs().solver._schedule.grid
-    tree, levels = world.preparation.tree(world.rest, tri, 0)
+    tree, levels = world.preparation.tree(now, tri, 0)
     n = len(tri)
     bins, queries = budget.cell_frontier(n, shape)
     bounds = gpu.empty((n, 6))
@@ -696,10 +701,14 @@ def cell_queries(world, budget, tri, prev, now, control, head, links, counters, 
     if control is None:
         control = gpu.ones(1, dtype=gpu.int32)
     workers = budget.workers(n)
+    sample = membership = head[:0]
+    if slots is not None:
+        sample = slots
+        membership = world.integers[int(world.header[Field.collision_vertex_mask]):]
     yield gpu.BoundLaunch(
         kernels.swept, prev.cute_flat, now.cute_flat, tri.cute_flat, tree.cute_flat,
         levels[0].cute_flat, control.cute_flat, bounds.cute_flat, order.cute_flat,
-        *shape, spacing, margin, workers,
+        sample.cute_flat, membership.cute_flat, *shape, spacing, margin, workers,
     )
     if bins:
         yield work[:bins + 2].zero_

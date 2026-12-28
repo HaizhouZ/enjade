@@ -311,6 +311,8 @@ class SceneCfg:
                                          gravity=cfg.gravity if cfg.gravity is not None else (0, 0, -9.81))
         positions, velocities, volumes, labels, regions = [], [], [], [], []
         points, faces, offset = [], [], 0
+        exposed, skin_fields, skin_ranges = [], [], []
+        first = 0
         for obj in specs:
             if obj.settings is not None and obj.settings != settings:
                 raise ValueError("MPM objects must share grid and integration settings")
@@ -341,6 +343,10 @@ class SceneCfg:
                     count += regions.pop()[0]
                 regions.append((count, law))
             if obj.surface is not None:
+                if np.any(ids != ids[0]):
+                    raise ValueError("Provide one named closed MPM surface per velocity field")
+                skin_ranges.append((first, first + n, len(obj.surface.vertices)))
+                skin_fields.append(np.full(len(obj.surface.vertices), ids[0]))
                 points.append(gpu.host_array(obj.surface.vertices))
                 tri = gpu.host_array(obj.surface.faces)
                 if (tri.ndim != 2 or tri.shape[1] != 3 or not len(tri) or tri.dtype.kind not in "iu"
@@ -348,13 +354,28 @@ class SceneCfg:
                     raise ValueError("Invalid MPM surface indices")
                 faces.append(tri + offset)
                 offset += len(obj.surface.vertices)
-        if (points or self.fluids) and len(points) != len(specs):
-            raise ValueError("Provide a closed surface for every MPM object")
-        particles = MPMAlgo(np.concatenate(positions), np.concatenate(volumes),
+            else:
+                exposed.append((first, first + n))
+            first += n
+        positions_all = np.concatenate(positions)
+        fields = np.concatenate(labels)
+        particles = MPMAlgo(positions_all, np.concatenate(volumes),
                             np.concatenate(velocities), settings=settings, regions=regions,
-                            material=regions[0][1], fragments=np.concatenate(labels))
+                            material=regions[0][1], fragments=fields)
         if points:
-            return particles, np.concatenate(points), np.concatenate(faces)
+            particles.skin_ranges = tuple(skin_ranges)
+            if exposed:
+                ids = np.concatenate([np.arange(i, j, dtype=np.int32) for i, j in exposed])
+                particles.point_ids = ids
+                points.insert(0, positions_all[ids])
+                skin_fields.insert(0, fields[ids])
+                offset = len(ids)
+            else:
+                offset = 0
+            if particles.fields > 1:
+                owners = np.searchsorted(np.unique(fields), np.concatenate(skin_fields))
+                particles.skin_labels = gpu.tensor(owners, dtype=gpu.int32)
+            return particles, np.concatenate(points), np.concatenate(faces) + offset
         return particles, None, None
 
     def _materials(self, cfg, grid_settings):
@@ -392,8 +413,6 @@ class SceneCfg:
             particles = self._shared_mpm(cfg, grid_settings)
         elif spec is not None:
             surface = spec.surface if isinstance(spec, MPMCfg) else None
-            if self.fluids and surface is None:
-                raise ValueError("ST-FLIP requires a closed MPM surface")
             m = spec.build(cfg) if isinstance(spec, MPMCfg) else spec
             particles = (m, None, None) if surface is None else (m, surface.vertices, surface.faces)
         if not rods:
@@ -408,5 +427,5 @@ class SceneCfg:
                 if particles:
                     mesh.add_mpm(*particles)
             elif self.planes:
-                raise ValueError("ST-FLIP requires triangulated walls or domain boundaries")
+                mesh = Model.mesh([], fluid=next(iter(self.fluids.values())), planes=self._plane_rows(), name=self.name)
         return mesh, bonds, rods, particles

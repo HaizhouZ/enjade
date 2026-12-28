@@ -12,7 +12,7 @@ from typing_extensions import disjoint_base
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
 from enjade.common.state import BindingOwner
-from enjade.solver._schedule.policy import MeshBudget, packing_work
+from enjade.solver._schedule.policy import PARTITION_THREADS, MeshBudget, packing_work
 from enjade.solver.data import MatrixFreeWorkspace, PcgWorkspaceData
 
 if TYPE_CHECKING:
@@ -20,8 +20,6 @@ if TYPE_CHECKING:
     from enjade.solver.galerkin_step import ClothGalerkin
 
 
-# The cooperative kernel assigns one scalar DOF to each thread.
-PARTITION_THREADS = 288
 # Per-partition shared FP32 storage: 97 prefix offsets, 288 residuals,
 # 45 partial sums and 5 outputs aligned to 448 words, then two banks of
 # five grid sums aligned to 16 words and a full exchange vector.
@@ -36,7 +34,7 @@ def _mesh_launch(data, nodes, concurrent_batches):
     """Choose a resident grid and the per-block BSR cache before allocating scratch."""
     device = gpu.device_properties(data.residual.device)
     sms = device.multi_processor_count
-    resident_limit = min(3, device.max_threads_per_sm // PARTITION_THREADS)
+    resident_limit = MeshBudget.device(device, concurrent_batches).mesh_partitions
     if not resident_limit:
         raise ValueError("PCGAlgo partition exceeds the compiled cooperative residency")
     scalar_bytes = data.rhs.element_size()
@@ -112,7 +110,6 @@ class ResidentOperands:
     fields: tuple = (None,) * 14
     settings: tuple = (0,) * 8
     dt: float = 0.0
-    grid_only: bool = False
 
 
 @disjoint_base
@@ -135,14 +132,13 @@ class PCGAlgo(BindingOwner):
                 direction=vectors[0], product=vectors[1], preconditioned=vectors[2],
                 sums=sums,
             )
-            workers = budget.workers(self.nodes)
+            grid_nodes = 0
             if d.is_mpm:
                 self.mesh_layout = d.mpm_grid.layout
                 grid_nodes = len(d.mpm_grid.grid_ids)
-                if grid_nodes != self.nodes:
-                    workers = budget.warp_grid(self.nodes + (grid_nodes + 31) // 32)
             else:
                 self.mesh_layout = gpu.tensor(np.array([0, d.soft, self.nodes], np.int32))
+            self.row_lanes, workers = budget.resident_rows(self.nodes, grid_nodes, 0 if d.is_mpm else d.static_work)
             if sections is not None:
                 pcr = budget.warp_grid(sections[0])
                 workers = max(workers, pcr + int(bool(self.jacobi_workers)))
@@ -171,7 +167,7 @@ class PCGAlgo(BindingOwner):
         d, w = self.assembly, self.workspace
         assert isinstance(w, MatrixFreeWorkspace)
         op = self._operands
-        kernel = programs().solver.resident.resident(d.is_mpm, op.grid_only, d.body_dofs, op.precision)
+        kernel = programs().solver.resident.resident(d.is_mpm, self.row_lanes, d.body_dofs, op.precision)
         forward = self.residual_forwarding and inner > 1
         layout = self.mesh_layout
         # Inactive operands are never dereferenced by the corresponding specialization.
@@ -248,7 +244,7 @@ class PCGAlgo(BindingOwner):
             else:
                 self.preconditioners = ("pcr",)
         if data.is_mpm or sections is not None:
-            if pcg_radius or (data.is_mpm and self.assembly.body_dofs != 6):
+            if pcg_radius:
                 raise ValueError("Unsupported compact PCG configuration")
             if not data.is_mpm:
                 # A single partition skips BSR balancing. Section products

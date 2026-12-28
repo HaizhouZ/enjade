@@ -89,8 +89,6 @@ def _mesh_schedule(world, options):
 
 def _round_rigid(world, options):
     """Eligibility for shared rigid preparation, independent of self-contact."""
-    from enjade.model.primitive import PrimitiveKind
-
     model = world.model
     return (
         model.analytic_collision and not model.soft_vertex_count
@@ -98,11 +96,7 @@ def _round_rigid(world, options):
         and (not options.hybrid_dat_coordinates or options.joint_dat)
         and not options.refinement and not options.pdas and not options.point_dat
         and not model.contact.reference_area
-        and all(not b.convex_parts and not len(b.collision_surface) for b in model.bodies)
-        and all(
-            p.kind in (PrimitiveKind.SPHERE, PrimitiveKind.CAPSULE)
-            for b in model.bodies for p in b.primitives
-        )
+        and not any(b.has_nonround_geometry for b in model.bodies)
     )
 
 
@@ -199,8 +193,13 @@ class Execution(BindingOwner):
         from .materials import advance_frame
 
         sim = proxy(simulation)
-        self.frames = tuple(partial(advance_frame, sim, w, solver)
-                            for w, solver in zip(self.worlds, solvers, strict=True))
+        from ..mpm_grid import bind_material_load
+
+        self.frames = tuple(
+            partial(advance_frame, sim, w, solver,
+                    bind_material_load(w) if w.mpm is not None and w.mpm.fracture is not None else None)
+            for w, solver in zip(self.worlds, solvers, strict=True)
+        )
         self.validate_bindings()
 
     def prepare(self):

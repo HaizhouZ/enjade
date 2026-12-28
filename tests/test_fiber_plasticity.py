@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+from solver_helpers import seed_crack
 
 from enjade import (
     FiberMaterial,
@@ -229,9 +230,14 @@ def test_material_axis_yield_and_tear(tmp_path):
     assert Topology(sim).tear((0.04, 0.11)) is None
     split = Topology(sim).tear((0.04, 0.06))
     assert split is not None
-    cutpoints = sim.worlds[0].positions()[split.ends[:, 0] != split.ends[:, 1]]
+    crossed = split.ends[:, 0] != split.ends[:, 1]
+    cutpoints = sim.worlds[0].positions()[crossed]
+    material_points = split.interpolate(q * 1.10)[crossed]
     assert len(cutpoints) >= 2
-    assert len(np.unique(np.round(cutpoints[:, 1], 6))) == 2
+    np.testing.assert_allclose(material_points[:, 1], 0.11 / 3, atol=1e-7)
+    assert len(np.unique(material_points, axis=0)) * 2 == len(cutpoints)
+    assert len(np.unique(cutpoints, axis=0)) == len(cutpoints)
+    assert np.ptp(cutpoints[:, 1]) > material.thickness
     assert np.ptp(cutpoints[:, 0]) > 0.05
     sim.step()
 
@@ -273,7 +279,7 @@ def test_score_softening_reset_and_cut():
     )
     w.set_targets(q)
     sim.step()
-    assert Topology(sim).cut([0.04, 0, 0], [1, 0, 0])
+    assert seed_crack(Topology(sim), [0.04, 0, 0], [1, 0, 0])
     state = sim.worlds[0].reference_snapshot()
     assert abs(state["edge_rest_angle"]).max() > 0.2
     sim.step()

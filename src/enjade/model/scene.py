@@ -442,6 +442,10 @@ class Model:
     fem_source = None
 
     @property
+    def has_solid(self):
+        return bool(len(self.rest) or self.bodies)
+
+    @property
     def topology(self):
         """Current counts by component, without reading device arrays.
 
@@ -461,16 +465,19 @@ class Model:
         return {key: count for key, count in counts.items() if count}
 
     def material_slice(self, material):
-        """Current public contact vertices. Excludes the MPM grid and rigid tail.
-
-        Rod rows describe surface rings and MPM rows describe collision samples.
-        Recompute after topology changes.
-        """
+        """Packed vertex spans. Rod rings and MPM samples are dependent vertices."""
         first = self.mpm.fem_offset if self.mpm is not None else 0
         section = self.rod_sections
         rings = section[0] * section[1] if section is not None else 0
-        if material == "mpm" and self.mpm is not None:
-            return slice(self.mpm.nodes, first)
+        if self.mpm is not None:
+            if material == "mpm":
+                return slice(self.mpm.nodes, first)
+            if material == "points":
+                return slice(self.mpm.nodes, self.mpm.nodes + self.mpm.point_count)
+            if material == "skin":
+                return slice(self.mpm.nodes + self.mpm.point_count, first)
+        if material == "body":
+            return slice(self.soft_vertex_count, len(self.rest))
         if material == "rod" and rings:
             return slice(first, first + rings)
         if material == "fem":
@@ -490,16 +497,23 @@ class Model:
         return self.data.edge_indices if surface is None else surface
 
     @property
-    def has_analytic_mesh_pairs(self):
-        """Select simplex support only for models with an actual mesh endpoint."""
-        return self.analytic_collision and (
-            self.soft_vertex_count > 0 or any(len(b.collision_surface) for b in self.bodies)
-        )
+    def contact_geometry(self):
+        """Compile only the distance families reachable by these collision shapes."""
+        from enjade.model.primitive import PrimitiveKind
+
+        bodies = [b for b in self.bodies if b.collision_shapes]
+        mesh = bool(bodies) and (self.soft_vertex_count > 0 or any(len(b.collision_surface) for b in self.bodies))
+        # One body cannot generate an internal shape pair. Its boxes use
+        # the dedicated box/simplex formula for every possible counterpart.
+        extended = any(b.convex_parts or any(
+            p.kind == PrimitiveKind.CYLINDER or (p.kind == PrimitiveKind.BOX and len(bodies) > 1)
+            for p in b.primitives) for b in bodies)
+        return bool(bodies), mesh, extended
 
     @property
     def analytic_collision(self):
         """Whether any body uses primitives or convex parts."""
-        return any(b.primitives or b.convex_parts for b in self.bodies)
+        return any(b.collision_shapes for b in self.bodies)
 
     @property
     def collision_vertex_mask(self):
@@ -580,9 +594,8 @@ class Model:
         )
 
     def pack_polygon_faces(self, data):
+        """Shared box and convex faces for plane, pair and opening queries."""
         from enjade.model.primitive import Primitive, PrimitiveKind
-
-        """Box/hull faces used only by the existing plane-contact geometry."""
 
         from enjade.common import runtime as gpu
         from enjade.model.mesh import tensor
@@ -598,7 +611,7 @@ class Model:
         )
         shape_id = 0
         for body in self.bodies:
-            for shape in (*body.primitives, *body.convex_parts):
+            for shape in body.collision_shapes:
                 if isinstance(shape, Primitive):
                     if shape.kind != PrimitiveKind.BOX:
                         ranges.append([len(faces), 0])
@@ -648,7 +661,7 @@ class Model:
         proxies = []
         start, shape_id = self.soft_vertex_count, 0
         for body in self.bodies:
-            shapes = (*body.primitives, *body.convex_parts)
+            shapes = body.collision_shapes
             if shapes:
                 samples, first = [], []
                 for shape in shapes:
@@ -684,20 +697,13 @@ class Model:
             concatenate(proxies) if proxies else gpu.empty(0, dtype=gpu.int32)
         ), plane
 
-    def collision_surfaces(self):
-        if self.collision_geometry is not None:
-            return self.collision_geometry
-        from enjade.common import prepare as device, runtime as gpu
-        from enjade.model.mesh import (
-            concatenate,
-            mesh_edge_keys,
-            offset_indices,
-            select_rows,
-            tensor,
-        )
+    def collision_triangles(self):
+        """Actual mesh faces only, without analytic BVH placeholders."""
+        from enjade.common import runtime as gpu
+        from enjade.model.mesh import concatenate, offset_indices, select_rows, tensor
 
         if not self.analytic_collision:
-            return self.surface_triangles, self.surface_edges
+            return self.surface_triangles
         soft = self.soft_vertex_count
         triangles = tensor(self.surface_triangles, gpu.int32)
         flags = gpu.empty(len(triangles), dtype=gpu.int32)
@@ -708,17 +714,36 @@ class Model:
         for body in self.bodies:
             pieces.append(offset_indices(body.collision_surface, start))
             start += body.slot_count
+        return concatenate(pieces)
+
+    def collision_surfaces(self):
+        if self.collision_geometry is not None:
+            return self.collision_geometry
+        from enjade.common import prepare as device, runtime as gpu
+        from enjade.model.mesh import (
+            concatenate,
+            mesh_edge_keys,
+            select_rows,
+            tensor,
+        )
+
+        m = self.mpm
+        if m is not None and not m.fem_count and not self.bodies and m.fragment_count == 1 and m.ligament is None:
+            # Shared grid velocities already couple every sample in this field.
+            return self.surface_triangles[:0], self.surface_edges[:0]
+        if not self.analytic_collision:
+            return self.surface_triangles, self.surface_edges
+        native = self.collision_triangles()
         proxies, _ = self.geometry_routes()
         proxy_faces = gpu.empty((len(proxies), 3), dtype=gpu.int32)
         programs().model.preparation.proxy_faces(proxies.as_cute(0), proxy_faces.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream))
-        native = concatenate(pieces)
         keys = mesh_edge_keys(native)
         edges = tensor(self.surface_edges, gpu.int32)
         flags = gpu.empty(len(edges), dtype=gpu.int32)
         if len(edges):
             edge_order = device.order(keys)
             programs().model.preparation.collision_edges(
-                edges.as_cute(1), keys.as_cute(1), edge_order.as_cute(0), flags.as_cute(0), soft,
+                edges.as_cute(1), keys.as_cute(1), edge_order.as_cute(0), flags.as_cute(0), self.soft_vertex_count,
                 cuda.CUstream(gpu.current_stream().cuda_stream),
             )
         return concatenate([native, proxy_faces]), select_rows(edges, flags)
@@ -744,7 +769,7 @@ class Model:
             "dat_group",
         ):
             setattr(data, name, getattr(data, name)[start:])
-        if not old.particle_contacts:
+        if old.skin_count:
             for name in ("surface_tri_indices", "surface_edge_indices"):
                 rows = gpu.host_array(getattr(data, name))
                 setattr(data, name, tensor(rows[rows[:, -1] >= start], "int32"))
@@ -777,16 +802,9 @@ class Model:
         if self.length_unit != "m":
             raise ValueError("MPM requires metre-unit model coordinates")
         particle_contacts = surface_vertices is None and surface_triangles is None
+        mpm.validate_samples(particle_contacts, 0 if surface_vertices is None else len(surface_vertices))
+        labels = mpm.skin_labels
         if particle_contacts:
-            if not mpm.is_plastic:
-                raise ValueError(
-                    "Elastic MPM requires a closed material collision surface"
-                )
-            if mpm.settings.continuous_embedding is False:
-                raise ValueError(
-                    "MPM particle contacts require continuous_embedding=True or None "
-                    "to preserve the point force moment arm"
-                )
             vertices = mpm.x.clone()
             triangles = gpu.empty((0, 3), dtype=gpu.int32)
         else:
@@ -796,8 +814,10 @@ class Model:
             triangles = tensor(surface_triangles, gpu.int32).view(-1, 3)
             if not len(vertices) or not len(triangles):
                 raise ValueError("A material collision surface is required")
-            vertices, triangles = refine_surface(
-                vertices, triangles, mpm.settings.spacing, mpm.settings.nodes
+            if mpm.fields > 1 and mpm.fragment_count == 1 and labels is None:
+                labels = gpu.zeros(len(vertices), dtype=gpu.int32)
+            vertices, triangles, labels = refine_surface(
+                vertices, triangles, mpm.settings.spacing, mpm.settings.nodes, labels
             )
         nodes = self._grid_nodes(mpm)
         surface = len(vertices)
@@ -821,66 +841,81 @@ class Model:
             original_mask = gpu.ones(original_count, dtype=gpu.int32)
         if original_group is None:
             original_group = arange(original_count)
-        self.rest = concatenate(
+        # All packed arrays are replacements. Keep the original model usable
+        # until device validation and allocation of the embedding both succeed.
+        candidate = copy.copy(self)
+        data = candidate.data = copy.copy(self.data)
+        candidate.rest = concatenate(
             [gpu.zeros((nodes, 3)), vertices, tensor(self.rest, gpu.float32)]
         )
-        self.data.collision_thickness = concatenate([gpu.zeros(offset), self.data.collision_thickness])
-        if particle_contacts and mpm.settings.particle_radius_ratio:
+        data.collision_thickness = concatenate([gpu.zeros(offset), data.collision_thickness])
+        ids = mpm.point_ids
+        if ids is not None:
+            radii = np.cbrt(mpm.volume.numpy()[ids]) * mpm.settings.particle_radius_ratio
+            data.collision_thickness[nodes:nodes + len(ids)].copy_(radii)
+        elif particle_contacts and mpm.settings.particle_radius_ratio:
             # DAT and force response see the same physical particle extent.
             # The grid itself remains excluded from collision geometry.
             programs().model.mpm_solver.particle_radii(
-                mpm.volume.as_cute(0), self.data.collision_thickness[nodes:offset].as_cute(0),
+                mpm.volume.as_cute(0), data.collision_thickness[nodes:offset].as_cute(0),
                 mpm.settings.particle_radius_ratio, mpm.budget.workers(len(mpm.x)), gpu.current_stream().native_handle,
             )
-        self.data.particle_mass = concatenate(
+        data.particle_mass = concatenate(
             [
                 broadcast(mpm.parameters[3:4], offset).view(offset),
-                self.data.particle_mass,
+                data.particle_mass,
             ]
         )
-        self.data.particle_flags = concatenate(
+        data.particle_flags = concatenate(
             [
                 gpu.zeros(offset, dtype=gpu.int32),
-                self.data.particle_flags,
+                data.particle_flags,
             ]
         )
-        self.data.tri_indices = offset_indices(self.data.tri_indices, offset)
-        self.data.tet_indices = offset_indices(self.data.tet_indices, offset)
-        self.data.edge_indices = offset_indices(self.data.edge_indices, offset)
-        self.data.surface_tri_indices = concatenate(
+        data.tri_indices = offset_indices(data.tri_indices, offset)
+        data.tet_indices = offset_indices(data.tet_indices, offset)
+        data.edge_indices = offset_indices(data.edge_indices, offset)
+        data.surface_tri_indices = concatenate(
             [
                 offset_indices(triangles, nodes),
                 offset_indices(old_surface_triangles, offset),
             ]
         )
-        self.data.surface_edge_indices = concatenate(
+        data.surface_edge_indices = concatenate(
             [
                 offset_indices(edges, nodes),
                 offset_indices(old_surface_edges, offset),
             ]
         )
-        self.data.vertex_body = concatenate(
+        data.vertex_body = concatenate(
             [
                 gpu.full(offset, -1, dtype=gpu.int32),
                 original_owners,
             ]
         )
-        self.data.collision_vertex_mask = concatenate(
+        data.collision_vertex_mask = concatenate(
             [
                 gpu.zeros(nodes, dtype=gpu.int32),
                 gpu.ones(surface, dtype=gpu.int32),
                 original_mask,
             ]
         )
-        self.data.dat_group = concatenate(
+        data.dat_group = concatenate(
             [
                 gpu.zeros(offset, dtype=gpu.int32),
                 offset_indices(tensor(original_group, gpu.int32).view(-1, 1), offset).view(-1),
             ]
         )
+        candidate.collision_geometry = None
+        candidate.mpm = copy.copy(mpm)
+        candidate.mpm.fem_count = self.soft_vertex_count
+        candidate.validate()
+        candidate._bind_mpm(mpm, particle_contacts, surface)
+        self.rest, self.data, self.mpm = candidate.rest, data, mpm
         self.collision_geometry = None
-        self._bind_mpm(mpm, particle_contacts, surface)
-        self.validate()
+        self.valid_edge_count = candidate.valid_edge_count
+        self.max_collision_thickness = candidate.max_collision_thickness
+        mpm.skin_labels = labels
         mpm.attached = True
         return self
 
@@ -893,18 +928,22 @@ class Model:
         if surface <= 0 or offset > self.soft_vertex_count or (particle_contacts and surface != len(mpm.x)):
             raise ValueError("Invalid MPM grid and contact layout")
         fem_count = self.soft_vertex_count - offset
+        embedding = MPMEmbeddingAlgo(surface, mpm.settings, mpm.status)
+        initial = gpu.empty((surface, 3))
         mpm.particle_contacts = particle_contacts
         mpm.surface = surface
         mpm.nodes = nodes
         mpm.fem_offset = offset
         mpm.fem_count = fem_count
-        mpm.embedding_state = MPMEmbeddingAlgo(surface, mpm.settings, mpm.status)
-        mpm.surface_initial = gpu.empty((surface, 3))
+        mpm.embedding_state = embedding
+        mpm.surface_initial = initial
         self.mpm = mpm
 
     @staticmethod
     def _grid_nodes(mpm):
-        limit = min(mpm.fields * mpm.settings.nodes**3, 64 * len(mpm.x))
+        # Two centres per axis each touch two nodes. Adjacent centres
+        # share a node, so the union is only 3 x 3 x 3 per material point.
+        limit = min(mpm.fields * mpm.settings.nodes**3, 27 * len(mpm.x))
         capacity = mpm.settings.active_node_capacity
         return min(limit, capacity) if capacity is not None else limit
 
@@ -944,27 +983,32 @@ class Model:
         return self._named_id(self.bodies, name, "body")
 
     def sample_slice(self, name):
-        """Slice the current domain array for both live reads and recording."""
+        return self.sample_layout(name)[1]
+
+    def sample_layout(self, name):
+        """Resolve the state owner and its local range for live reads and recording."""
         if name is None:
-            return slice(None)
+            return ("vertices" if self.has_solid else "fluid"), slice(None)
         kind = self.assets.get(name) if self.assets else None
+        if kind is None and name in self._object_ranges:
+            kind = "fem"
         if kind == "rod":
             # Splitting inserts adjacent children with the same asset name.
             first = self.strand_names.index(name)
             start = sum(self.strand_sizes[:first])
             stop = start + sum(size for size, label in zip(self.strand_sizes, self.strand_names, strict=True)
                                if label == name)
-            return slice(start, stop)
+            return kind, slice(start, stop)
         if kind == "fem":
             span = self.material_slice("fem")
             if name not in self._object_ranges:
-                return span
+                return kind, span
             local = self.vertex_slice(name)
-            return slice(span.start + local.start, span.start + local.stop)
+            return kind, slice(span.start + local.start, span.start + local.stop)
         if kind in ("mpm", "fluid"):
             span = (self.sample_ranges or {}).get(name)
-            return slice(*span) if span else slice(None)
-        return self.vertex_slice(name)
+            return kind, slice(*span) if span else slice(None)
+        raise KeyError(name)
 
     def vertex_slice(self, name: str) -> slice:
         """Return the vertex range of a named cloth object."""
@@ -1012,7 +1056,7 @@ class Model:
         edges = [self.data.edge_indices]
         owners = [gpu.full(offset, -1, dtype=gpu.int32)]
         for body_id, body in enumerate(self.bodies):
-            if body.primitives or body.convex_parts:
+            if body.collision_shapes:
                 body.prepare_geometry()
             body.validate()
             points.append(body.device_points())
@@ -1285,8 +1329,10 @@ class Model:
         m = self.mpm
         if m is not None:
             info["mpm"] = dict(regions=[(n, type(law).__name__, asdict(law)) for n, law in m.regions],
-                               settings=asdict(m.settings), surface=m.surface,
-                               particles=m.particle_contacts, fragments=m.fragment_count)
+                               settings=asdict(m.settings), surface=m.surface, grid_nodes=m.nodes,
+                               particles=m.particle_contacts, fragments=m.fragment_count, skin_ranges=m.skin_ranges)
+            if m.point_ids is not None:
+                arrays["mpm_point_ids"] = m.point_ids
             for key in ("volume", "material_reference", "labels", "skin_labels"):
                 if getattr(m, key) is not None:
                     arrays["mpm_" + key] = host_array(getattr(m, key))
@@ -1322,10 +1368,15 @@ class Model:
             m = MPMAlgo(data["mpm_x"], data["mpm_volume"], data["mpm_v"],
                         material=regions[0][1], regions=regions,
                         settings=MPMSettings(**spec["settings"]), fragments=data.get("mpm_labels"))
+            if spec.get("grid_nodes") != self._grid_nodes(m):
+                raise ValueError("Incompatible MPM grid layout. Rebuild the scene from its source.")
             for key, (live, initial) in zip(m._reset_fields(), m.reset_pairs(), strict=True):
                 initial.copy_(data["mpm_" + key])
                 live.copy_(initial)
             m.material_reference = tensor(data["mpm_material_reference"], "float32")
+            m.point_ids = data.get("mpm_point_ids")
+            m.skin_ranges = tuple(map(tuple, spec.get("skin_ranges", ())))
+            m.validate_samples(spec["particles"], spec["surface"])
             if "mpm_skin_labels" in data:
                 m.skin_labels = tensor(data["mpm_skin_labels"], "int32")
             if "links_edges" in data:
@@ -1373,8 +1424,15 @@ class Model:
             self.bonded = BondedSheets.from_model(self.fem_source or self, info["layers"],
                                                   CohesiveLaw(**info["bonds"]))
 
+    def _require_model_inputs(self):
+        # Reserved samples and their live collision mask belong to one World.
+        if self.mpm is not None and self.mpm.fracture is not None:
+            raise ValueError("Live MPM fracture state requires its original world. "
+                             "Use the model compiled before enabling fracture.")
+
     def save(self, path):
         """Save mesh data, names and model configuration to an NPZ file."""
+        self._require_model_inputs()
         arrays = {}
         materials = self._material_inputs(arrays)
         np.savez_compressed(

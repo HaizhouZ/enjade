@@ -124,6 +124,8 @@ class Audit(ast.NodeVisitor):
                 "enjade.solver._schedule.build", "rebuild_solver"
             ):
                 self.error(node, "rebuild_solver owns batch publication")
+        if node.attr == "particle_contacts" and self.module not in {"enjade.model.particles", "enjade.model.scene"}:
+            self.error(node, "query point_count and skin_count independently")
         # PCG uses hardware residency to size cooperative shared-memory caches.
         if node.attr == "multi_processor_count" and self.module not in {POLICY, "enjade.solver.pcg_step"}:
             self.error(node, "compute worker limits in MeshBudget")

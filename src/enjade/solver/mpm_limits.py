@@ -299,7 +299,8 @@ def _limits(stage: cutlass.Constexpr, workers: cutlass.Int32,
             alpha[i] = cutlass.Float32(1.0).bitcast(cutlass.Uint32)
     elif cutlass.const_expr(stage == 1):
         for i in range(tid, surface, step):
-            _plane(a, i)
+            if state[state[Field.collision_vertex_mask] + cap + i] != 0:
+                _plane(a, i)
     elif cutlass.const_expr(stage == 2):
         for i in range(tid, count, step):
             _interior(a, i)
@@ -312,11 +313,12 @@ def _limits(stage: cutlass.Constexpr, workers: cutlass.Int32,
             for i in range(tid, live, step):
                 _mesh(a, i)
     elif cutlass.const_expr(stage == 4):
-        for i in range(tid, surface, step):
-            _index(a, i)
+        for i in range(tid, cute.size(labels), step):
+            if state[state[Field.collision_vertex_mask] + cap + i] > 0:
+                _index(a, i)
     elif cutlass.const_expr(stage == 5):
-        for i in range(tid, surface, step):
-            if labels[i] != fields - 1:
+        for i in range(tid, cute.size(labels), step):
+            if labels[i] != fields - 1 and state[state[Field.collision_vertex_mask] + cap + i] > 0:
                 _pair(a, i)
     elif cutlass.const_expr(stage == 6):
         for i in range(tid, max(cap, fields), step):

@@ -249,10 +249,9 @@ Point projection follows the last refinement gather or joint commit. Its inciden
 ### Joint graphs and empty contact rows
 
 Joint DAT keeps the logical shape `(worlds, columns, rows)` in `row_shape`.
-The FP32 `Local` and `Raw` arrays store 32 consecutive rows for each column
-before moving to the next tile. This keeps the active prefix of all columns
-close together in managed memory, even when the collision capacity is large.
-The physical index is `[world, row // 32, column * 32 + row % 32]`.
+The FP32 `Local` and `Raw` arrays store two 32-row spans per tile regardless of body count.
+The physical index is `[world, row // 32, endpoint * 32 + row % 32]`.
+The owner ID at that endpoint identifies the motion column.
 Only the final tile can contain padding. The exact length of `Bound` limits
 row publication and the scalar joint append uses the same logical capacity.
 The final LP still uses the flat arena after local propagation completes.

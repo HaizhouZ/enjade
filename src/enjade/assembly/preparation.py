@@ -504,29 +504,30 @@ def _row_start(pairs: cute.Tensor, row):
 
 
 @cute.kernel
-def _tile_counts(pairs: cute.Tensor, counts: cute.Tensor):
+def _tile_counts(pairs: cute.Tensor, rows: cute.Tensor, counts: cute.Tensor):
     row = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
-    if row < cute.size(counts, mode=[0]):
+    if row < cute.size(rows, mode=[0]):
         first = _row_start(pairs, row)
-        stop = _row_start(pairs, row + 1)
-        counts[row] = (stop - first + 7) // 8
+        rows[row] = first
+        if row < cute.size(counts, mode=[0]):
+            stop = _row_start(pairs, row + 1)
+            counts[row] = (stop - first + 7) // 8
 
 
 @variants(())
 @cute.jit
-def tile_counts(pairs: cute.Tensor, counts: cute.Tensor, stream: cuda.CUstream):
-    _tile_counts(pairs, counts).launch(
-        grid=(cute.ceil_div(cute.size(counts, mode=[0]), 128), 1, 1),
+def tile_counts(pairs: cute.Tensor, rows: cute.Tensor, counts: cute.Tensor, stream: cuda.CUstream):
+    _tile_counts(pairs, rows, counts).launch(
+        grid=(cute.ceil_div(cute.size(rows, mode=[0]), 128), 1, 1),
         block=(128, 1, 1), stream=stream,
     )
 
 
 @cute.kernel
-def _row_tiles(pairs: cute.Tensor, ends: cute.Tensor, tiles: cute.Tensor):
+def _row_tiles(pairs: cute.Tensor, rows: cute.Tensor, ends: cute.Tensor, tiles: cute.Tensor):
     row = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
     if row < cute.size(ends, mode=[0]):
-        first = _row_start(pairs, row)
-        stop = _row_start(pairs, row + 1)
+        first, stop = rows[row], rows[row + 1]
         segment = cutlass.Int32(0)
         if row > 0:
             segment = cutlass.Int32(ends[row - 1])
@@ -541,8 +542,8 @@ def _row_tiles(pairs: cute.Tensor, ends: cute.Tensor, tiles: cute.Tensor):
 
 @variants(())
 @cute.jit
-def row_tiles(pairs: cute.Tensor, ends: cute.Tensor, tiles: cute.Tensor, stream: cuda.CUstream):
-    _row_tiles(pairs, ends, tiles).launch(
+def row_tiles(pairs: cute.Tensor, rows: cute.Tensor, ends: cute.Tensor, tiles: cute.Tensor, stream: cuda.CUstream):
+    _row_tiles(pairs, rows, ends, tiles).launch(
         grid=(cute.ceil_div(cute.size(ends, mode=[0]), 128), 1, 1),
         block=(128, 1, 1), stream=stream,
     )
@@ -558,8 +559,8 @@ _LAYOUTS = {
     pair_source_flags: ((cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1),),
     pair_source_publish: ((cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1), (cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Int32, 1), (cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1), cutlass.Int32,),
     capacity: ((cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1),),
-    tile_counts: ((cutlass.Int32, 2), (cutlass.Int32, 1)),
-    row_tiles: ((cutlass.Int32, 2), (cutlass.Int32, 1), (cutlass.Int32, 2)),
+    tile_counts: ((cutlass.Int32, 2), (cutlass.Int32, 1), (cutlass.Int32, 1)),
+    row_tiles: ((cutlass.Int32, 2), (cutlass.Int32, 1), (cutlass.Int32, 1), (cutlass.Int32, 2)),
 }
 
 

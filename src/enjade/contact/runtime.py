@@ -182,7 +182,7 @@ class ContactAlgo:
         from enjade.contact import contact_area, mpm_response
 
         analytic = w.model.analytic_collision
-        geometry = (analytic, w.model.has_analytic_mesh_pairs)
+        geometry = w.model.contact_geometry
         sites = ContactSites.shared(self.world_group)
         self.plane_vertices = sites.vertices if sites is not None else gpu.empty((0,), dtype=gpu.int32)
         assembly = self.assembly_data
@@ -261,7 +261,7 @@ class ContactAlgo:
 
         if rigid_schedule.flat_pairs and fb_kernels is None:
             self.geometry_calls = [
-                (bind("round_history", first), bind("response_geometry", limit, first, options=geometry))
+                (bind("round_history", first, options=(analytic, geometry[2])), bind("response_geometry", limit, first, options=geometry))
                 for first in (0, 1)
             ]
             self.publication_calls = [(bind("round_publish", first),) for first in (0, 1)]

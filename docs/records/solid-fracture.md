@@ -9,9 +9,9 @@ sim = Simulation(sheet)
 sim.enable_graph()
 sim.step()
 editor = Topology(sim)
-event = editor.cut([.075, 0, .12], [1, 0, 0], radius=.04)
+editor.enable_fracture("fem", fracture_energy=1.0)
 sim.step()
-# Poll between accepted steps for a tensile crack, with a finite blade radius.
+# Alternatively, poll a tensile strain threshold between accepted steps.
 event = editor.fracture(critical_strain=.04, radius=.03)
 
 solid = Model.mesh([[0,0,0], [.1,0,0], [0,.1,0], [0,0,.1]],
@@ -33,7 +33,9 @@ two reinforcement directions per triangle. The shell nodes carry all
 displacements. The longitudinal direction runs up each wall and along
 the x axis on the base. The paper example uses 16 intervals per side.
 
-`cut` processes a plane or finite disk in the current pose. Crossing
+Contact damage uses the material stress and accepted contact work.
+Local tetrahedral fractures open existing element interfaces when available.
+When subdivision is needed, crossing
 edges are bisected in a consistent order. Nodes on opposite crack lips
 are duplicated inside the disk. Shell cuts can snap to avoid children
 narrower than collision thickness. Child rest maps inherit elastic
@@ -55,23 +57,18 @@ requires explicit polling. In FEM the crack stays in the original
 component of that element. This is a local initiation rule without
 fracture-energy regularization.
 
-In a coupled FEM and MPM world the cutter acts on the deformable mesh
-and carries the accepted particle state forward. Use `material="mpm"` to select a
-particle cut in a mixed world. [Separate particle fields](../mpm-lite-usage.md)
-support through cuts and partially linked interfaces. The blade may
-translate within its plane at the accepted pose. Elastic surface cuts
-cap simple star-shaped contours. A finite surface notch needs a blade
-tip inside the body. Sweeping an explicit MPM skin, mixed shell/tet
-cuts, arbitrary nonmanifold caps and
-continuous cutting during a captured device run remain unsupported.
+In a coupled FEM and MPM world, use `material="mpm"` to poll particle
+fracture. [Separate particle fields](../mpm-lite-usage.md) support through
+fractures and partially linked interfaces. Both closed skins and exposed
+particles support local contact damage. Mixed shell/tet fracture and topology changes
+during a captured device run remain unsupported.
 
 ```sh
 python examples/material_fracture.py --output results/material-fracture
 python -m pytest -q tests/test_fracture.py tests/test_mpm_coupling.py
 ```
 
-The load and cut clips are independent. The cut clip imparts 0.12 m/s
-to the detached half. It does not measure fracture-induced recoil.
+For dynamic blade contact, run `python examples/contact_cut.py --output results/drop --stroke drop`.
 The historical filled network has been retired. Its measurements do
 not describe the current FEM carton. Mimserver w23 results below give median step time and a single event
 including replacement and graph capture. Vectorizing intact elements

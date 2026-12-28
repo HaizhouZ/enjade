@@ -24,7 +24,6 @@ CASES = [
     "pool",
     "float",
     "bag",
-    "cut",
     "paper",
     "gas",
     "mixed",
@@ -149,7 +148,7 @@ def setup(case, hz, dx, refine, legacy):
         origin = [0.015, 0.015, 0.012]
         if case == "shake":
             duration = 3.2
-    if case in ("bag", "cut", "paper"):
+    if case in ("bag", "paper"):
         box = (0.144, 0.12, 0.15)
         size = np.array([0.096, 0.072, 0.072])
         xyz = np.array([0.024, 0.024, 0.054])
@@ -180,7 +179,6 @@ def setup(case, hz, dx, refine, legacy):
         shape = [0.09, 0.066, 0.018]
         origin = [0.027, 0.027, 0.056]
         opt.update(
-            dynamic_topology=case == "cut",
             coupling_iterations=4,
             relaxation=0.35,
             coupling_tolerance=0.025,
@@ -305,11 +303,6 @@ def run(dest, case, hz, dx, refine, legacy, seconds, record_hz=25):
             phase = min(t / 0.8, 1)
             d = 0.011 * np.sin(4 * np.pi * phase) * np.sin(np.pi * phase) ** 2
             f.world.set_targets(target + [d, 0, 0])
-        if case == "cut" and i == round(0.2 * hz):
-            edit = f.cut([0.072, 0, 0], [1, 0, 0], gap=0.018)
-            if edit is None:
-                raise RuntimeError("No cut")
-            np.savez(dest / "opening.npz", q=f.now.numpy(), tri=f.tri.numpy())
         start = perf_counter()
         try:
             f.step()
@@ -354,7 +347,7 @@ def run(dest, case, hz, dx, refine, legacy, seconds, record_hz=25):
         )
         pressure = p[ijk[:, 0] + f.args.nx * (ijk[:, 1] + f.args.ny * ijk[:, 2])]
         wet = 0
-        if case in ("cut", "bag", "paper"):
+        if case in ("bag", "paper"):
             wet = int((x[:, 2] < 0.027).sum())
         if case in ("cylinder", "shake"):
             wet = int(
@@ -410,11 +403,7 @@ def run(dest, case, hz, dx, refine, legacy, seconds, record_hz=25):
         t, x, v, p = zip(*tracks, strict=True)
         np.savez(dest / "samples.npz", t=t, q=x, v=v, pressure=p)
     if solid:
-        # Topology may change once.
-        split = next(
-            (k for k, q in enumerate(solid) if q.shape != solid[0].shape), len(solid)
-        )
-        np.savez(dest / "solid.npz", first=solid[:split], second=solid[split:])
+        np.savez(dest / "solid.npz", first=solid)
     meta.update(
         error=problem,
         median_ms=float(np.median(times)),

@@ -53,9 +53,18 @@ rows from active VT/EE responses and plane samples. Particle samples use
 a local 27-bit grid neighbourhood plus independent FEM and rigid columns.
 Explicit skins can span cells and keep a full column mask.
 By default the active node budget is the smaller of the full field grids
-and 64 nodes per particle. Set `active_node_capacity` to override it.
+and 27 nodes per particle. The two adjacent cell centres per axis share
+a node, giving at most three distinct nodes per axis. Set
+`active_node_capacity` to impose a tighter limit.
 The grid reports status 512 if actual usage exceeds that
 capacity. The coefficient pool still has a signed offset limit.
+
+`Model.save()` records the reserved grid node count. `Model.load()` rejects
+MPM archives with a missing or incompatible count. Rebuild these scenes
+from their original inputs to regenerate the packed contact and FEM ranges.
+Save or reuse the compiled model before enabling MPM fracture. The live
+world owns the collision masks for reserved particle samples. Its model
+cannot be saved or passed to another simulation after registration.
 See [timings and limitations](records/solid-1224.md).
 
 For supported MPM mesh contacts, leave `MPMSettings(local_dat=True)` and
@@ -100,21 +109,83 @@ the material points for penetration. See [stable solid measurements](records/mpm
 MPM contact uses the shared physical-force complementarity law: `fb` by default, or `ContactSettings(normal_form="minmap")`.
 
 Particle contact for sand, clay and snow uses a radius of half the cube
-root of rest volume by default. The default `continuous_embedding=None`
+root of rest volume by default. ST-FLIP builds its particle boundaries from
+the same radii. Opposing shell samples transfer their net impulse to the
+particle velocity and their moment to the skew part of its APIC gradient.
+The rotational inertia uses the same cell-center and corner weights as
+particle-to-grid transfer. Setting `particle_radius_ratio=0` omits those fluid
+boundaries while preserving planes, closed skins and other solids.
+The default `continuous_embedding=None`
 uses continuous tetrahedral interpolation for particle samples. Explicit
-`False` is rejected for these samples. Elastic bodies require closed skins,
-which retain face interpolation by default and allow explicit `True` for
-continuous interpolation.
+`False` is rejected for these samples. Elastic and plastic materials
+can use either representation. Closed skins use face interpolation by default and allow explicit `True` for
+continuous interpolation. When both representations share a grid, the
+combined sample array uses continuous interpolation. The solid solver
+filters mesh pairs in the same velocity field. Distinct fields can still
+collide. Both 6D and 12D bodies use the compact resident solve.
 Attach a component using `model.add_mpm(solid)`. Match SI units, step,
 gravity and sweep settings. Use [ST-FLIP](records/stflip.md) for water.
 
-Use `Topology(sim).cut(point, normal)` between committed steps. Through
-cuts in standalone stable MPM allocate independent velocity fields.
-For particle contact, reserve `field_capacity`
-to avoid recapture on zero-opening cuts. Each reserved field costs a
-complete grid allocation. In a mixed FEM/MPM world use
-`Topology(sim).cut(point, normal, material="mpm")` for a zero-opening
-through-cut on particle contacts. The default selects FEM when present.
+Use `sim.topology.enable_fracture("mpm", fracture_energy=1.0)` for
+[contact damage](material-usage.md) on exposed particles, closed skins
+or both in one domain. The damage history lives on the material points.
+Register before stepping. Initialization reserves particle slots, velocity
+fields and the reference neighbour graph. The world frame runs damage on
+the GPU after the accepted solve, including during graph replay. The first
+broken connection disables the whole affected contact skin and enables its
+particles. Other components retain their own contact representation.
+Before the switch the swept solver guards the reserved particle radii so
+that compaction cannot leave an invalid contact anchor. Only the proxy
+receives the rigid contact force during this period.
+No surface is cut or capped. A partial crack still carries forces across
+intact links. For device-only stepping, register fracture before capturing
+`run = sim.capture_run()` and submit the entire window with `run.launch(steps)`.
+Calling `.result()` waits for completion. The GPU episode reset restores
+the original contact masks, material labels, connections and damage history.
+Read `m.fragment_count` and `m.ligament` for an explicit host snapshot.
+
+## Known limitations of MPM fracture
+
+The number of available velocity fields limits how many new crack sections
+can form, independently of the material's fracture energy. This can affect
+the outcome of repeated cuts even with identical tool motion.
+
+One loaded patch per step can initiate a new section. The profile can
+curve along the contact and further sections can intersect a partially
+broken section. Each bond can fail independently. Fields still connected
+by intact bonds count as one fragment. This approximates the crack as
+a sequence of sections. A single section cannot turn back on itself.
+
+Registration reserves at least two additional velocity fields or one per
+reference component, whichever is larger. Increase `MPMSettings.field_capacity`
+before registration to allow more. Each accepted section uses one slot
+until reset. Read `damage.remaining_fields` to check the reserve on the host.
+At zero reserve the solver continues to break existing links and accumulate
+work but cannot start another section. It never resizes a captured grid.
+
+Check the accepted tool pose and the number of connected pieces separately.
+A constrained tool can stop short of its commanded depth even after all
+links break. In particular, curved and repeated strokes can wedge between
+particles. The positive local deformation work can then grow while the
+tool is stationary. It is a damage estimate, not a measurement of actuator
+work. Dense recontact under prescribed motion remains uncalibrated.
+
+Switching contact geometry can change sampling, contact onset and cost.
+An unlabelled low-level surface is one proxy. Use named objects to describe
+independently replaceable proxies.
+
+## Checking contact damage
+
+Run `python examples/contact_cut.py --materials clay snow --mpm-skin --output results/skin`
+and omit `--mpm-skin` for the same particles with exposed contacts.
+The output includes per-frame connection counts (`links{i}`) and connected
+pieces (`pieces{i}`). Use `--stroke air` for the no-contact control.
+
+## Explicit topology edits
+
+Explicit topology edits allocate independent velocity fields. Reserve `field_capacity`
+to avoid recapture when no opening is needed. Each field costs a complete
+grid allocation. Select `material="mpm"` when polling a strain limit in a mixed world.
 A field reserve lets the solver retain its graph. When exhausted, a mixed
 world is rebuilt with more fields. Reacquire world and MPM handles from
 `sim.worlds[index]` after a rebuild. A larger grid prefix shifts the
@@ -145,43 +216,17 @@ inelastic approach impulses and unilateral limiting alone. The extra
 scratch is one integer per particle and four 32-bit words per reserved
 grid node, only with multiple fields and positive particle radius.
 
-A finite `radius` can cut one or several existing particle fields in a
-mixed world. A disk covering a complete cross-section splits the field.
-For an incomplete section the solver retains [elastic links across the
-uncut part](contracts/mpm-fem-contact.md#partial-particle-cuts). Use
-`gap=0` for a notch. Under load its lips can move independently while
-the remaining material transmits traction. Another disk or plane can
-sever surviving links. New links and new field layouts need a rebuild. Removing links without
+A partial crack retains [elastic links across the intact section](contracts/mpm-fem-contact.md#partial-particle-cuts).
+New links and field layouts need a rebuild. Removing links without
 changing the field layout preserves graph addresses. Reacquire the MPM
-handle after each event.
-
-```python
-top = Topology(sim)
-top.cut(edge_point, normal, radius=depth, gap=0, material="mpm")
-sim.step()
-top.cut(center, normal, gap=0, material="mpm")
-```
-
-Install the SciPy topology extra with `pip install 'enjade[topology]'`
-for particle link construction and component queries. For a straight
-blade stroke, supply the endpoint of the disk center in the cut plane.
-
-```python
-top.cut(start, normal, end=stop, radius=radius, material="mpm", gap=0)
-```
-
-The sweep tests the accepted pose between steps. It does not integrate
-the blade and deforming material together over time. For a rod the
-first intersection along the stroke is cut. Shell and tetrahedral FEM
-use the existing edge splitting and rim snapping rules. Particle MPM
-can cut new and surviving links. A nonzero stroke on MPM with an
-explicit collision skin is unsupported.
+handle after each event. Install `pip install 'enjade[topology]'` for
+particle link construction and component queries.
 
 For load-driven fracture call
-`event = top.fracture(material="mpm", ligament_strain=limit)` after an
+`event = sim.topology.fracture(material="mpm", ligament_strain=limit)` after an
 accepted step. The limit is positive tensile log strain. A successful
 event returns the broken particle pairs, their log strain and the
-released elastic energy in joules. No second blade is involved.
+released elastic energy in joules.
 The caller controls when to inspect the links. This event uses a host
 readback and cannot run inside a captured device window.
 
@@ -198,20 +243,22 @@ is an event-time displacement. With particle contacts each old connected
 piece distributes the opening by mass and resolves its own support-plane
 clearance. A velocity correction keeps each child's linear momentum and
 restores representable orbital angular momentum about the parent center.
-Opening can change kinetic energy. Use `gap=0` to keep particle positions
+Opening can change kinetic energy. For particle contacts, use `gap=0` to keep positions
 and velocities unchanged at the cut. See [momentum transfer](contracts/mpm-fem-contact.md#particle-opening-and-momentum).
 The solver checks the interpolation domain, relative sweeps between
 different pieces and swept spheres against the stationary mesh. It rejects an obstructed or uncertifiable opening
-before replacing the world. Analytic body proxies and mixed closed MPM
-skins currently lack this opening path. Positive openings require
+before replacing the world. In a grid with both closed skins and exposed
+particles, a through cut can split either representation independently.
+The opening checks relative motion between the particles and the mesh.
+Analytic obstacles use the same DAT search as mesh contacts. Positive openings require
 rebinding even with reserved fields. The solver retains material,
 FEM and rigid state and invalidates old mesh contact multipliers.
-An imposed opening requires a complete separation. A self-contacting
-FEM mesh requires positive clearance at duplicated lips. Omitting the
-opening uses the default mesh clearance. The particle-contact path can
-start with zero opening because it retains distinct particle centers.
+Contact fracture leaves particle positions, velocities and deformation
+history unchanged at the switch. No opening displacement is prescribed.
+The next solve admits particle contacts through ordinary collision detection
+and DAT. Surviving ligaments use the same endpoint stencils as contacts.
 A cut changes reset topology. For a fresh uncut world recreate the model.
-`Topology(rod)` supports the same plane cut and tensile fracture API.
+`Topology(rod)` supports tensile fracture.
 A new mesh or rod contact graph discards obsolete contact multipliers.
 
 For a completed `examples/franka_sand_bag.py` run, reconstruct the sand

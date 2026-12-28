@@ -1,4 +1,4 @@
-"""Local finite-thickness point–triangle conservative advancement."""
+"""Finite-thickness conservative advancement for fluid queries."""
 
 import cutlass as c
 from cutlass import cute
@@ -16,6 +16,19 @@ def triangle_interval(prev, now, tri, face, axis):
         lo = min(lo, min(prev[k], now[k]))
         hi = max(hi, max(prev[k], now[k]))
     return lo, hi
+
+
+@cute.jit
+def advance(t, gap, closing, iteration):
+    # A plane at the current witnesses is valid until the first vertex
+    # reaches it. Never certify the rest of the interval on exhaustion.
+    clear = gap > 0. and gap >= closing * (1. - t)
+    blocked = not clear and (gap <= 1.e-7 or iteration >= 32)
+    if not clear and not blocked:
+        t += 0.99 * gap / closing
+    else:
+        t = 1.
+    return t, blocked
 
 
 @cute.jit
@@ -57,13 +70,9 @@ def point_triangle(p, end, a, b, d, a1, b1, d1, radius):
         gap = -max(dot(normal, i), max(dot(normal, j), dot(normal, k))) - radius
         closing = max(dot(normal, u - x), max(dot(normal, v - y), dot(normal, w - z)))
         iteration += 1
-        if gap > 0.0 and gap >= closing * (1.0 - t):
-            t = 1.0
-        elif gap <= 1e-7 or iteration == 32:
+        t, blocked = advance(t, gap, closing, iteration)
+        if blocked:
             # Continue tangential motion by projecting the endpoint against
             # the translating witness. Only inward displacement is removed.
             depth = max(0.0, radius + dot(normal, u * bary[0] + v * bary[1] + w * bary[2]))
-            t = 1.0
-        else:
-            t += 0.99 * gap / closing
     return depth, normal.load(), bary.load()

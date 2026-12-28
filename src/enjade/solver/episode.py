@@ -200,6 +200,12 @@ class _Segments:
             for dst, src in mpm.reset_pairs():
                 self.write(dst, src)
             self.zero(mpm.centers, mpm.status)
+            if mpm.fracture is not None:
+                for dst, value in mpm.fracture.reset_values(w):
+                    if isinstance(value, int):
+                        self.write(dst, first=value)
+                    else:
+                        self.write(dst, value)
 
     def recording(self, w, start, record, io=None):
         # Only the prefix through the device clock is valid. Row zero starts

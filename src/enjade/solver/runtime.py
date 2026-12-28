@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from enjade.model.modeling import SceneCfg
     from enjade.model.particles import MPMAlgo
     from enjade.model.scene import Model
+    from enjade.model.damage import Damage
     from enjade.model.topology import TopologyEvent
 
     from ._schedule.execution import Execution
@@ -126,6 +127,7 @@ class Simulation(BindingOwner):
         from enjade.model.modeling import SceneCfg
         from enjade.model.scene import Model
 
+        self._damage: dict[tuple[int, str], Damage] = {}
         self._topology_events: list[TopologyEvent] = []
         if (isinstance(num_envs, bool) or not isinstance(num_envs, (int, np.integer))
                 or num_envs < 1):
@@ -137,6 +139,7 @@ class Simulation(BindingOwner):
             model = model.to_model(cfg)
         if not isinstance(model, Model):
             raise TypeError("Simulation requires one SceneCfg or Model. Use num_envs to create copies.")
+        model._require_model_inputs()
         defaults = model.mpm.settings if model.mpm is not None else (
             model.fluid.settings if model.fluid is not None else None
         )
@@ -649,6 +652,8 @@ class Simulation(BindingOwner):
             self._check_confinement(round(self.time / self.dt))
         for world in self.worlds:
             world._publish_frame(world.frames + 1)
+        if self._damage:
+            self.topology._advance_damage()
         self._step_seconds = time.perf_counter() - begin
         if self.viewer is not None:
             self.viewer.publish_if_due()
@@ -669,6 +674,8 @@ class Simulation(BindingOwner):
         run.joint_io.qpos, qvel and writable action via DLPack. Configure gains
         before capture. Reset restores captured controls. Rebind after rebuilding.
         """
+        if self._damage:
+            raise RuntimeError("Dynamic fracture needs synchronous step()")
         return DeviceRunAlgo(self, controller=controller, record=record, joint_io=joint_io)
 
     @ordered
@@ -694,14 +701,78 @@ class Simulation(BindingOwner):
         self.graph = graph
         return graph
 
+    def _open_vertices(self, index, first, offset, gap):
+        """Test one prescribed chord in the unpublished replacement world."""
+        from enjade.common.fields import Field
+        from enjade.model.opening import OpeningConflict
+
+        w = self.worlds[index]
+        solver = self._solvers[index]
+        dat = solver.dat
+        span = slice(first, first + len(offset))
+        target = w.position_data[span].clone()
+        end = target.numpy()
+        delta = offset.copy()
+        m = w.model.mpm
+        points = m.point_count if m is not None and first == m.nodes else 0
+        if gap and points < len(delta):
+            skin = w.model.data.collision_thickness[first + points:span.stop].numpy()
+            # Oblique openings need extra clearance between the two skins.
+            # With rigid obstacles, an unchecked advance can cross an existing
+            # contact. Start DAT at the distance tolerance even if it means
+            # rejecting a shallow opening.
+            eps = w.model.contact.dat_epsilon
+            rounding = np.spacing(np.abs(end[points:]).max())
+            seed = 2 * (skin.max() + max(rounding, eps if w.model.bodies else 16 * eps))
+            delta[points:] *= max(0., 1 - seed / gap)
+        w.displacement.zero_()
+        off = w.header[Field.reference]
+        reference = w.scalars[off:off + w.n * 3]
+        if solver.plane_count:
+            solver.plane.call_plane_table()
+        if w.model.bodies:
+            dat.body.motion.zero_()
+            dat.body.curve.zero_()
+            dat.body.anchor.copy_(w.body_pose.view(1, *w.body_pose.shape))
+        status = w.count.clone()
+        try:
+            # Follow the same chord when a changing closest feature limits
+            # a clear path. Never publish a partially opened transfer.
+            for _ in range(16):
+                origin = (end - delta).astype(np.float32)
+                w.position_data[span].copy_(origin)
+                w.displacement[span].copy_(end - origin)
+                reference.copy_(w.position_data.view(-1))
+                w.count.zero_()
+                dat.advance(True, prescribed=True)
+                # Read owners directly, including MPM groups and joint rows.
+                alpha = dat.iteration.Next.numpy().min()
+                if w.count.numpy()[2] or not 0 < alpha <= 1:
+                    break
+                if alpha == 1:
+                    return
+                delta = (1.0 - alpha) * (end - origin)
+            raise OpeningConflict(
+                "Cut opening intersects a body or lacks support or self-contact clearance"
+            )
+        finally:
+            w.count.copy_(status)
+            w.displacement.zero_()
+            w.position_data[span].copy_(target)
+            reference.copy_(w.position_data.view(-1))
+
     def replace_world(self, index, model, positions, velocities, *, _migrate=None, _recapture=False):
         """Replace one world and invalidate the capture on success.
 
         Pass None for both arrays to use the model's initial state. Independent
         clocks must agree. Other worlds keep their current state and history.
         """
+        if _migrate is None and any(i == index for i, _ in self._damage):
+            raise RuntimeError("Replace damage-enabled geometry through sim.topology")
         if _migrate is None and getattr(self.worlds[index].model, "assets", None) is not None:
             raise RuntimeError("Edit a coupled world through sim.topology to preserve material bindings")
+        if _migrate is None:
+            model._require_model_inputs()
         if model.length_unit != self.length_unit:
             raise ValueError("Replacement model must preserve Simulation length unit")
         models = [world.model for world in self.worlds]
@@ -779,18 +850,31 @@ class Simulation(BindingOwner):
         for world in self.worlds:
             if world.model.mpm is not None:
                 world.model.mpm.reset()
+                if world.mpm.fracture is not None:
+                    for dst, value in world.mpm.fracture.reset_values(world):
+                        if isinstance(value, int):
+                            dst.fill_(value)
+                        else:
+                            dst.copy_(value)
         self.failed = False
         self.time = 0.0
         self._last_warning_check = 0
         self._confinement = None
         self._step_seconds = 0.0
 
+        self._reset_damage()
+
+    def _reset_damage(self, index=None):
+        for (i, _), state in self._damage.items():
+            if index is None or index == i:
+                state.reset(self.worlds[i])
+
     def _reset_selected(self, selected):
         if self._materials_changed():
             raise RuntimeError("Reset the simulation after material changes")
         # Only synchronous simulation may need the selection for host bookkeeping.
         if isinstance(selected, gpu.Tensor) and (
-            self.failed or self._confinement is not None
+            self._damage or self.failed or self._confinement is not None
             or any(w.model.mpm is not None or w._body_goals or w.rod or w.flow or w.bonds for w in self.worlds)
         ):
             selected = selected.numpy() != 0
@@ -807,6 +891,7 @@ class Simulation(BindingOwner):
             world = self.worlds[i]
             world._body_goals.clear()
             world._publish_frame(0)
+            self._reset_damage(i)
             if self._confinement is not None:
                 self._confinement.previous.pop(int(i), None)
         self.failed = False

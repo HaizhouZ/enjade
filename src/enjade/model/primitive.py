@@ -19,12 +19,8 @@ class PrimitiveKind(str, Enum):
     CYLINDER = "cylinder"
 
 
-# Analytic distance capabilities by contact representation. Plane support is separate.
-DAT_PRIMITIVES = {
-    "particles": ("sphere", "capsule", "cylinder"),
-    "triangles": ("sphere", "capsule"),
-    "joint": ("sphere", "capsule"),
-}
+# Round supports share the specialized rigid-only DAT row builder.
+ROUND_PRIMITIVES = ("sphere", "capsule")
 
 
 SHAPE_KINDS = {
@@ -268,10 +264,10 @@ class ConvexPolyhedron:
 
     def support(self, direction):
         """Reference support; lowest vertex ID breaks ties deterministically."""
-        direction = np.asarray(direction, dtype=np.float32)
+        direction = np.asarray(direction, dtype=float)
         if direction.shape != (3,) or not np.isfinite(direction).all():
             raise ValueError("Support direction must be a finite 3-vector")
-        return int(np.argmax(self.vertices.astype(np.float32) @ direction))
+        return int(np.argmax(self.vertices @ direction))
 
     def transformed(self, matrix, translation):
         matrix = np.asarray(matrix, dtype=np.float32).reshape(3, 3)

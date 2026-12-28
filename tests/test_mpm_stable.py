@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
+from solver_helpers import seed_crack
 
 from enjade.model.particles import MPMAlgo, MPMSand, MPMSettings
 
@@ -303,6 +304,7 @@ def test_mixed_inclined_plane(mpm_scenes):
 
 def test_mixed_motion_groups():
     from types import SimpleNamespace as Record
+
     from enjade.solver.mpm_grid import _motion_groups
 
     model = Record(
@@ -427,12 +429,12 @@ def test_field_opening_retains_stationary_contacts(mpm_scenes):
     sim.step()
     top = Topology(sim)
     for p, n in (([0.5, 0, 0], [1, 0, 0]), ([0, 0.247, 0], [0, 1, 0])):
-        assert top.cut(p, n, material="mpm", gap=0)
+        assert seed_crack(top, p, n, material="mpm", gap=0)
     old = sim.world
     live = old.contact_snapshot(forces_only=True)
     assert len(live["keys"]) > 128
     center = [0.315, 0.291, m.x.numpy()[0, 2]]
-    event = top.cut(center, [1, 0, 0], radius=0.043, gap=0.002, material="mpm")
+    event = seed_crack(top, center, [1, 0, 0], radius=0.043, gap=0.002, material="mpm")
     assert event and event.opening == 0.002
     moved = np.zeros(old.n, bool)
     moved[m.nodes : m.fem_offset] = event.side != 0
@@ -459,7 +461,8 @@ def test_field_opening_retains_stationary_contacts(mpm_scenes):
 def test_mesh_budget_rebind_after_cut(mpm_scenes, spatial):
     from enjade import Simulation, SimulationCfg, Topology
 
-    m, source = mpm_scenes.local_scene(True, obstacle="static", n=12, cap=18000, spatial=spatial)
+    # Reserve more than one full field under the 27-node stencil bound.
+    m, source = mpm_scenes.local_scene(True, obstacle="static", n=18, cap=18000, spatial=spatial)
     sim = Simulation(
         source.world.model,
         num_envs=2,
@@ -482,7 +485,7 @@ def test_mesh_budget_rebind_after_cut(mpm_scenes, spatial):
     # the live peer immediately before and after the topology transaction.
     before = sim.execution_report()
     assert sum(before[1]["cache"]) == 2
-    assert Topology(sim).cut([0.5, 0, 0], [1, 0, 0], index=0, material="mpm", gap=0)
+    assert seed_crack(Topology(sim), [0.5, 0, 0], [1, 0, 0], index=0, material="mpm", gap=0)
     after = sim.execution_report()
     assert sim._solvers[1] is peer and after[1] == before[1]
     for w, report in zip(sim.worlds, after, strict=True):
@@ -596,3 +599,72 @@ def test_particle_sampling_rejects_off_plane_force_arm():
     )
     with pytest.raises(ValueError, match="continuous_embedding"):
         Model.mesh([], mpm=m)
+
+
+@pytest.mark.parametrize("elastic", [False, True])
+@pytest.mark.parametrize("kind", ["mesh", "box", "cylinder", "sphere", "capsule", "convex"])
+@pytest.mark.parametrize("affine", [False, True])
+def test_grid_shape_impact(mpm_scenes, elastic, kind, affine, monkeypatch):
+    from enjade.model.primitive import Primitive
+
+    shape = dict(mesh=None, box=Primitive.box([.18, .18, .03]), cylinder=Primitive.cylinder(.18, .03),
+                 sphere=Primitive.sphere(.03), capsule=Primitive.capsule(.025, .005), convex="convex")
+    m, sim = mpm_scenes.local_scene(True, spatial="auto", obstacle="dynamic",
+                                    elastic=elastic, affine=affine, primitive=shape[kind])
+    assert sim.capture_run().launch(1).result()["error"] == 0
+    m.check()
+    z = m.x.numpy()[:, 2]
+    # Only the near patch is blocked. The dynamic obstacle must receive the reaction.
+    assert z[:len(z)//2].min() > z[len(z)//2:].min() + .001
+    assert sim.world.body_pose.numpy()[0, 2] < .169999
+
+    if elastic and kind != "mesh":
+        # Replay the same step eagerly so the contract sees intermediate
+        # accepted anchors, including the deformed body and moving skin.
+        sim.reset()
+        solver = sim._solvers[0]
+        finish = solver.finish_outer
+        seen = 0
+
+        def checked(*args, **kwargs):
+            nonlocal seen
+            finish(*args, **kwargs)
+            _check_skin_separation(sim.world, solver.dat)
+            seen += 1
+
+        monkeypatch.setattr(solver, "finish_outer", checked)
+        sim.step()
+        assert seen == sim.sweeps
+
+
+def _check_skin_separation(world, dat):
+    from solver_helpers import assert_surface, shape_distance
+    from trimesh.triangles import closest_point
+
+    from enjade.common.fields import Field, ShapeField
+
+    data = world.integers.numpy().ravel()
+    n = data[data[Field.shape_geometry] + ShapeField.triangles]
+    start = data[Field.surface_tri_indices]
+    triangles = data[start:start+3*n].reshape(n, 3)
+    points = dat.integration.positions.numpy()[0]
+    pose = dat.body.anchor.numpy()
+    face = data[data[Field.contact_features]+1]
+    ids = np.column_stack((np.zeros(n), np.full((n, 4), -1), face + np.arange(n))).astype(np.int32)
+    result, status, normal = shape_distance(world, np.repeat(pose, n, 0), np.repeat(points[None], n, 0), ids)
+    np.testing.assert_array_equal(status[:, 0], 1)
+    # Independent host supports test the entire original triangle, even
+    # when the nearest-point query reduced its carrier to an edge or vertex.
+    q = pose[0, 0].astype(float)
+    A = Rotation.from_quat(np.roll(q[3:], -1)).as_matrix() if len(q) == 7 else q[3:].reshape(3, 3).T
+    shape, = world.model.bodies[0].collision_shapes
+    tri = points[triangles].astype(float)
+    support = np.array([shape.support(-A.T @ d) for d in normal])
+    if support.ndim == 1:
+        support = shape.vertices[support]
+    lower = np.einsum("ijk,ik->ij", (support @ A.T + q[:3])[:, None] - tri, normal).min(1)
+    assert (lower > 0).all()
+    left, right = result[:, 1:4], result[:, 4:]
+    assert_surface(shape, (left - q[:3]) @ np.linalg.inv(A.T))
+    np.testing.assert_allclose(closest_point(tri, right.astype(float)), right, atol=2e-6, rtol=0)
+    np.testing.assert_allclose(np.linalg.norm(left-right, axis=1), result[:, 0], atol=2e-7)

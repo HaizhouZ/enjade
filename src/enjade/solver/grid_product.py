@@ -6,6 +6,7 @@ from cutlass import cute
 from enjade.common.fields import Field
 from enjade.common.math import dot
 from enjade.common.views import local_arrays
+from enjade.solver.pcg_vectors import bsr_block, bsr_row
 
 
 @cute.jit
@@ -54,16 +55,6 @@ def _apply_cell(a, i):
 
 
 @cute.jit
-def _block(a, ref, x, q):
-    for j in cutlass.range_constexpr(3):
-        y = cutlass.Float32(0)
-        for k in cutlass.range_constexpr(3):
-            offset = 3 * k + j if (ref & 1) != 0 else 3 * j + k
-            y += a.coeff[(ref >> 2) + offset] * a.p[3 * x + k]
-        q[j] = y
-
-
-@cute.jit
 def _plane_row(a, i, p, y):
     extra = cutlass.Float32(0)
     start = a.rows[4 * i]
@@ -73,12 +64,14 @@ def _plane_row(a, i, p, y):
         q, = local_arrays(1)
         for at in range(start, a.rows[4 * i + 1]):
             col, ref = a.meta[2 * at], a.meta[2 * at + 1]
-            _block(a, ref, col, q)
+            q.fill(0.0)
+            bsr_block(a, ref, col, q)
             for j in cutlass.range_constexpr(3):
                 y[j] += q[j]
             if col != i:
                 extra += dot(p, q)
-                _block(a, ref ^ 1, i, q)
+                q.fill(0.0)
+                bsr_block(a, ref ^ 1, i, q)
                 for j in cutlass.range_constexpr(3):
                     cute.arch.atomic_add(a.ap.iterator + 3 * col + j, q[j])
     return extra
@@ -158,19 +151,6 @@ def _ligament(a, tid, stride):
 
 
 @cute.jit
-def _bsr_row(a, i, lane, y):
-    q, = local_arrays(1)
-    y.fill(0.0)
-    for at in range(a.rows[4 * i] + lane, a.rows[4 * i + 1], 32):
-        _block(a, a.meta[2 * at + 1], a.meta[2 * at], q)
-        for j in cutlass.range_constexpr(3):
-            y[j] += q[j]
-    for level in cutlass.range_constexpr(5):
-        for j in cutlass.range_constexpr(3):
-            y[j] += cute.arch.shuffle_sync_down(y[j], 16 >> level)
-
-
-@cute.jit
 def _material_row(a, i, energy, grid_only: cutlass.Constexpr):
     p, y = local_arrays(2)
     for j in cutlass.range_constexpr(3):
@@ -190,7 +170,7 @@ def _material_row(a, i, energy, grid_only: cutlass.Constexpr):
 
 
 @cute.jit
-def _mixed_product(a, tid, stride):
+def _mixed_product(a, tid, stride, width: cutlass.Constexpr):
     # One lane per material row and a full warp per sparse BSR row.
     lane = tid % 32
     grid, rows = a.layout[0], a.layout[2]
@@ -203,25 +183,12 @@ def _mixed_product(a, tid, stride):
                 energy = _material_row(a, i, energy, False)
         else:
             i = work - material
-            p, y = local_arrays(2)
-            _bsr_row(a, i, lane, y)
-            if lane == 0:
-                if i < grid:
-                    for j in cutlass.range_constexpr(3):
-                        cute.arch.atomic_add(a.ap.iterator + 3 * i + j, y[j])
-                else:
-                    for j in cutlass.range_constexpr(3):
-                        a.ap[3 * i + j] = y[j]
-                # Rod work is accumulated in reduced coordinates by pull.
-                if i < grid or i >= grid + a.sections * a.k:
-                    for j in cutlass.range_constexpr(3):
-                        p[j] = a.p[3 * i + j]
-                    energy += dot(p, y)
+            energy += bsr_row(a, i, lane, width, 32)
     return energy
 
 
 @cute.jit
-def product(a, grid_only: cutlass.Constexpr, tid, stride):
+def product(a, grid_only: cutlass.Constexpr, tid, stride, width: cutlass.Constexpr):
     energy = cutlass.Float32(0)
     bond_energy = cutlass.Float32(0)
     if cutlass.const_expr(grid_only):
@@ -232,7 +199,7 @@ def product(a, grid_only: cutlass.Constexpr, tid, stride):
             energy += _surface_contacts(a, tid, stride)
     else:
         if a.diagnostic[0] == 0 and a.status[0] == 0:
-            energy = _mixed_product(a, tid, stride)
+            energy = _mixed_product(a, tid, stride, width)
     if a.bonds != 0:
         if a.diagnostic[0] == 0 and a.status[0] == 0:
             bond_energy = _ligament(a, tid, stride)

@@ -16,7 +16,7 @@ from enjade.model.scene import Model
 
 from ._schedule.policy import MeshBudget
 from .lifecycle import OwnedGraph, StepGraph, StreamOrder, ordered
-from .settings import SimulationCfg, SolverSettings, iteration_count
+from .settings import SimulationCfg, SolverSettings, iteration_count, requires_section_lp
 
 if TYPE_CHECKING:
     from enjade.solver.runtime import Simulation
@@ -57,7 +57,7 @@ def _tube(n, k):
 class SectionMotion:
     """Group endpoint inequalities before admitting motion on each ring."""
 
-    def __init__(self, budget, section, g, plane, count, cols, vals, packed, unit):
+    def __init__(self, budget, section, g, plane, count, cols, vals, packed, unit, *, prefix=None, grid_samples=0):
         n, k, radius, offset = section
         self.ring = gpu.tensor(_ring(k, radius))
         kernels = programs().solver.rod
@@ -65,9 +65,20 @@ class SectionMotion:
         self.project = gpu.BoundLaunch(kernels.motion, self.ring.cute_flat, g.anchor.cute_flat,
                                        g.displacement.cute_flat, g.status.cute_flat, *shape)
         self.caps = gpu.BoundLaunch(kernels.caps, plane.cute_flat, *shape)
-        self.merge = gpu.BoundLaunch(kernels.rows, count.cute_flat, cols.cute_flat, vals.cute_flat,
-                                     packed.cute_flat, cutlass.Int32(unit.numel()), *shape)
-        self.scatter = gpu.BoundLaunch(kernels.accept, unit.cute_flat, *shape)
+        args = count.cute_flat, cols.cute_flat, vals.cute_flat
+        stride = cutlass.Int32(1 if grid_samples or prefix is not None else 3)
+        if prefix is None:
+            shape = (cutlass.Int32(offset - grid_samples), *shape[1:])
+            self.merge = gpu.BoundLaunch(kernels.rows, *args, packed.cute_flat,
+                                         cutlass.Int32(unit.numel()), stride, *shape)
+        else:
+            # Scalar columns place moving bodies before marker fractions.
+            shape = (cutlass.Int32(prefix + offset), *shape[1:])
+            self.merge = gpu.BoundLaunch(kernels.pair_rows, *args, *shape)
+            objective = packed[unit.numel() + 9 + prefix + offset:][:n*k].view(n, k)
+            objective.fill_(0.)
+            objective[:, 0].fill_(float(k))
+        self.scatter = gpu.BoundLaunch(kernels.accept, unit.cute_flat, stride, *shape)
 
 
 class _RodGraph(OwnedGraph):
@@ -344,12 +355,10 @@ class RodState:
             model.validate()
         if obstacles:
             model = model.with_bodies(obstacles, joints=joints)
-        if joints and model.planes.tolist() != [[0., 0., 1., 0.]]:
-            raise ValueError("Articulated Hybrid DAT requires ground=True")
         if mpm_skin is not None:
             mpm, points, triangles = mpm_skin
             model.add_mpm(mpm, points, triangles)
-            self.offset = mpm.fem_offset
+            self.offset = model.material_slice("mpm").stop
         model.rod_sections = (n, k, radius, self.offset)
         model.strand_sizes = tuple(self.sizes)
         model.fem_source = mesh
@@ -488,12 +497,11 @@ class RodState:
         return self.rods
 
     def _check_cut_opening(
-        self, parts, start, end, edge, fraction, parent, rings_from, gap
+        self, parts, start, end, edge, fraction, parent, rings_from, gap, skin
     ):
-        """Certify the replacement tube before changing the contact world."""
+        """Fit the replacement tube and compute its opening displacement."""
         from enjade.model.opening import (
             OpeningConflict,
-            check_mesh_opening,
             plane_translation,
             support_planes,
         )
@@ -534,9 +542,7 @@ class RodState:
 
         y, keep = destination()
         if not gap:
-            return y, keep
-        lo, hi = self.offset + k * start, self.offset + k * end
-        skin = float(model.data.collision_thickness[lo])
+            return x, keep, None
         width = np.full(len(x), skin)
         planes = support_planes(model)
         if planes is not None:
@@ -552,31 +558,7 @@ class RodState:
                     part.x += shift
                     part._initial[0][:] = part.x
                 y, keep = destination()
-        split = len(a.x) * k
-        faces = np.vstack((_tube(len(a.x), k), _tube(len(b.x), k) + split))
-        source = np.arange(len(x))
-        source[split : split + k] -= k
-        check_mesh_opening(
-            model,
-            world.positions(),
-            x,
-            y - x,
-            faces,
-            width,
-            np.zeros(len(x), int),
-            source[:, None],
-            a.R[-1, :, 2],
-            replaced=(lo, hi),
-        )
-        return y, keep
-
-    def _plan_blade(self, point, normal, *, strand, radius, end, gap=None):
-        from enjade.model.cut_geometry import strand_intersection
-
-        hit = strand_intersection(self.rods[strand].x, point, normal, radius, end)
-        if hit is None:
-            return None
-        return self._plan_cut(*hit, strand=strand, gap=gap)
+        return y, keep, y - x
 
     def _plan_cut(self, edge, fraction=0.5, *, strand=0, gap=None):
         from enjade.model.topology_change import TopologyChange, VertexTransfer
@@ -584,19 +566,21 @@ class RodState:
         if not 0 <= strand < len(self.rods):
             raise IndexError(strand)
         old = self.rods[strand]
-        if self.world is not None:
-            from enjade.model.opening import mesh_gap, require_separation
+        from enjade.model.opening import opening_gap
 
-            model = self.world.model
-            gap = mesh_gap(
-                model, gap, .02 * old.material.radius
-            )
-            require_separation(model, gap)
-        elif gap is None:
-            gap = 0.0
-        parts = old.cut(edge, fraction, gap=gap)
-        rods = self.rods[:strand] + parts + self.rods[strand + 1 :]
         start = sum(self.sizes[:strand])
+        model = self.world.model if self.world is not None else None
+        skin = float(model.data.collision_thickness[self.offset + self.k * start]) if model else 0.
+        gap = opening_gap(gap, model.contact if model else None, skin)
+        if skin and 0 < fraction < 1 and 0 <= edge < len(old.length):
+            # A sub-diameter interval would put the new ring inside the
+            # neighbouring collision skin before the mesh can be built.
+            from enjade.model.opening import OpeningConflict
+
+            if min(fraction, 1 - fraction) * old.length[edge] <= 2 * skin:
+                raise OpeningConflict("Rod opening leaves no clearance between adjacent rings")
+        parts = old._split(edge, fraction, gap=gap)
+        rods = self.rods[:strand] + parts + self.rods[strand + 1 :]
         end = start + len(old.x)
         s = edge + fraction
 
@@ -610,9 +594,10 @@ class RodState:
         ]
         rings_from = source.copy()
         rings_from[len(left.x) - 1 : len(left.x) + 1] = -1
+        offset = None
         if self.world is not None:
-            accepted, keep = self._check_cut_opening(
-                parts, start, end, edge, fraction, old, rings_from, gap
+            accepted, keep, offset = self._check_cut_opening(
+                parts, start, end, edge, fraction, old, rings_from, gap, skin
             )
         mass = np.r_[left.mass, right.mass]
 
@@ -633,10 +618,14 @@ class RodState:
                 first=start * self.k,
             )
         return TopologyChange(
-            "rod", parts, transfer, (rods, migrate(self.forces), migrate(self.torques))
+            "rod", parts, transfer, (rods, migrate(self.forces), migrate(self.torques)), gap, offset
         )
 
     def _plan_fracture(self, critical_strain, *, strand=None, gap=None):
+        from enjade.model.damage import Crack
+
+        if isinstance(critical_strain, Crack):
+            return strand, self._plan_cut(critical_strain.edge, critical_strain.fraction, strand=strand, gap=gap)
         if not np.isfinite(critical_strain) or critical_strain <= 0:
             raise ValueError("Expected a positive tensile limit")
         choices = range(len(self.rods)) if strand is None else (strand,)
@@ -679,8 +668,8 @@ class CudaRod:
 
             spec = self.state._options
             inner = 5 if spec["inner"] is None else iteration_count("inner", spec["inner"])
-            solver = (SolverSettings.mesh_hybrid(inner=inner) if spec["joints"] else
-                      SolverSettings(hybrid_dat_coordinates="unit", inner=inner))
+            solver = (SolverSettings.mesh_hybrid(inner=inner) if requires_section_lp(self.state._model)
+                      else SolverSettings(hybrid_dat_coordinates="unit", inner=inner))
             cfg = SimulationCfg(dt=dt, gravity=spec["mesh_gravity"],
                                 sweeps=5 if spec["sweeps"] is None else spec["sweeps"], solver=solver)
             self._bind(Simulation(self.state._model, cfg=cfg))
@@ -713,6 +702,11 @@ class CudaRod:
     def step(self):
         from ._schedule.materials import advance
         advance(self.simulation, rod=self)
+        if self.simulation is not None and self.simulation._damage:
+            from enjade.model.topology import Topology
+
+            self.check()
+            Topology(self)._advance_damage()
 
     @ordered
     def reset(self):
@@ -731,21 +725,7 @@ class CudaRod:
         self.check()
         return self.state._download()
 
-    def cut(self, edge, fraction=0.5, *, strand=0, gap=None):
-        """Split a strand after a committed step. Keep nodal loads on material nodes.
-
-        A split at an existing node distributes its point load by child mass.
-        Interpolated cut tips carry no additional point loads. Body acceleration
-        is integrated against the new nodal masses. Stationary strands and
-        obstacles keep history on unambiguously matched contact features.
-        A self-contacting tube needs separated caps. Conflicts with clamps
-        or other surfaces reject the edit before replacing the binding.
-        """
-        from enjade.model.topology import Topology
-
-        return Topology(self)._apply("split", strand, "rod", edge, fraction, gap=gap)
-
     def fracture(self, critical_strain, *, strand=None, gap=None):
         from enjade.model.topology import Topology
 
-        return Topology(self)._apply("fracture", strand, "rod", critical_strain, gap=gap)
+        return Topology(self).fracture(critical_strain, index=strand, material="rod", gap=gap)

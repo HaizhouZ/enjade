@@ -49,7 +49,7 @@ def _precondition(a, step, budget, width: cutlass.Constexpr, mpm: cutlass.Conste
 
 
 @cute.kernel
-def _resident(mpm: cutlass.Constexpr, grid: cutlass.Constexpr, width: cutlass.Constexpr,
+def _resident(mpm: cutlass.Constexpr, lanes: cutlass.Constexpr, width: cutlass.Constexpr,
               precision: cutlass.Constexpr,
               layout: cute.Tensor, diagnostic: cute.Tensor, rows: cute.Tensor,
               meta: cute.Tensor, coeff: cute.Tensor, inv: cute.Tensor, rhs: cute.Tensor,
@@ -70,7 +70,7 @@ def _resident(mpm: cutlass.Constexpr, grid: cutlass.Constexpr, width: cutlass.Co
               inner: cutlass.Int32, forward: cutlass.Int32, record: cutlass.Int32,
               tolerance2: cutlass.Float32, workers: cutlass.Int32):
     a = resident.arguments(
-        mpm, grid, width, precision, layout, diagnostic, rows, meta, coeff, inv, rhs,
+        mpm, lanes, width, precision, layout, diagnostic, rows, meta, coeff, inv, rhs,
         solution, r, p, ap, z, sum, stats, history, image, counters, soft_result, basis,
         body_direction, matrix, work, lever, rod_status, cells, tangent, ints, status,
         scalars, control, slots, mapped, inputs, weights, ends, law, axis, live_bonds,
@@ -100,12 +100,12 @@ def _resident(mpm: cutlass.Constexpr, grid: cutlass.Constexpr, width: cutlass.Co
                 rod.lift(a, False)
                 _grid_sync()
             if cutlass.const_expr(mpm):
-                energy, bond_energy = grid_product.product(a, grid, tid, threads)
+                energy, bond_energy = grid_product.product(a, lanes == 0, tid, threads, width)
                 vectors.reduce(energy, sum, 2 * it + 1)
                 if bonds != 0:
                     vectors.reduce(bond_energy, sum, 2 * it + 1)
             else:
-                vectors.mesh_action(a, it, width)
+                vectors.mesh_action(a, it, width, lanes)
             _grid_sync()
             if cutlass.const_expr(precision != 0):
                 rod.pull(a, it)
@@ -129,13 +129,13 @@ def _resident(mpm: cutlass.Constexpr, grid: cutlass.Constexpr, width: cutlass.Co
     if cutlass.const_expr(precision != 0):
         rod.lift(a, True)
         _grid_sync()
-    if cutlass.const_expr(not mpm):
+    if cutlass.const_expr(not mpm or width == 12):
         vectors.publish_mesh(a, width)
 
 
-@variants((True, True, 6, 0), (True, False, 6, 0),
-          *((mpm, False, width, precision) for mpm, width in ((True, 6), (False, 6), (False, 12))
-            for precision in (32, 64)))
+@variants((True, 0, 6, 0), (True, 32, 6, 0), (True, 32, 12, 0),
+          *((mpm, lanes, width, precision) for mpm, lanes in ((True, 32), (False, 1), (False, 32))
+            for width in (6, 12) for precision in (32, 64)))
 @kernel_launcher(_resident)
 @cute.jit
 def resident(*args):

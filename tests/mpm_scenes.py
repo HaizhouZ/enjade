@@ -187,10 +187,13 @@ def local_scene(
     cap=1024,
     elastic=False,
     *,
+    affine=False,
+    cache_slack=None,
     obstacle=None,
     spatial=True,
     fields=1,
     incline=False,
+    primitive=None,
 ):
     q = impact_tet()
     cfg = MPMSettings(
@@ -249,10 +252,16 @@ def local_scene(
     else:
         slab = kinematic_box([0.36, 0.36, 0.06], [0.30, 0.24, 0.17], "slab")
         slab.mode = "kinematic" if obstacle == "rotating" else obstacle
+        if primitive == "convex":
+            from enjade.model.primitive import ConvexPolyhedron
+            slab.convex_parts = (ConvexPolyhedron(slab.points, slab.triangles),)
+        elif primitive is not None:
+            slab.primitives = (primitive,)
         model = Model.mesh(
             [], bodies=[slab], planes=planes, contact=contact, mpm=m, **surface
         )
     options = SolverSettings(
+        affine_bodies=affine, joint_dat=affine,
         inner=5,
         hybrid_dat_coordinates="auto"
         if spatial == "auto"
@@ -264,6 +273,7 @@ def local_scene(
     )
     sim = Simulation(
         model,
+        cache_slack=cache_slack,
         cfg=SimulationCfg(
             dt=cfg.dt, gravity=cfg.gravity, sweeps=sweeps, solver=options
         ),

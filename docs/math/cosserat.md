@@ -152,7 +152,10 @@ rod prepares its proposed strands on the host. Both tip rings start at
 the same interpolation of the accepted contact rings. The end geometry
 uses the accepted rings for unique sections whose position and rotation
 are unchanged. Refit the remaining rings from the new section frames.
-Test the linear sweeps, including any fit displacement, with the [mesh clearance checks](../../src/enjade/model/opening.py).
+An interior cut must leave room for both collision skins between the
+new ring and its neighbor. An exact node split reuses the section.
+After initializing the gap, submit the remaining displacement, including
+the section refit, to [DAT](../contracts/mpm-fem-contact.md#relative-motion-during-an-edit).
 Only the edited strand is replaced. The other strands, independent mesh,
 rigid triangles and MPM skin stay at their accepted positions.
 
@@ -161,5 +164,5 @@ plane radius from force assembly. It permits an existing overlap only to
 the extent that the event does not deepen it. An additional common
 translation of the two unpinned pieces can satisfy the planes. This
 preserves relative gap, intrinsic momentum and strain, but changes
-the mass center. Reject before rebinding if a clamp prevents the shift
-or the sweeps cannot certify clearance.
+the mass center. Reject before publication if a clamp prevents the shift
+or DAT cannot certify clearance.

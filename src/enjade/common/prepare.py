@@ -202,15 +202,19 @@ class InitializationAlgo:
             index for index, value in enumerate(model_data) if value is not None
         )
         values = [q, model.rest, *(model_data[index] for index in present)]
+        if model.mpm is not None and model.mpm.skin_count:
+            labels = model.mpm.skin_labels
+            if labels is not None:
+                values.append(labels)
         shapes = []
         for body in model.bodies:
             values.extend(
                 (body.points, body.triangles, body.collision_surface, body.translation)
             )
-            if body.primitives and model.contact.self_contact:
+            if body.collision_shapes and model.contact.self_contact:
                 # Initial primitive validation depends on orientation as well as position.
                 values.append(body.quaternion)
-            for shape in (*body.primitives, *body.convex_parts):
+            for shape in body.collision_shapes:
                 if isinstance(shape, Primitive):
                     shapes.append(shape.kind)
                     values.extend((shape.size, shape.translation, shape.rotation))

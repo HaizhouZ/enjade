@@ -47,6 +47,8 @@ class TopologyChange:
     result: object
     vertices: VertexTransfer | None
     replacement: Model | tuple
+    gap: float
+    offset: np.ndarray | None
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,10 @@ class FieldUpdate:
         m = sim.worlds[index].model.mpm
         if self.labels is not None:
             m.labels.copy_(self.labels)
+            if m.fracture is not None:
+                from enjade.solver.mpm_grid import publish_fields
+                publish_fields(m, self.count)
+                sim._episode_reset = None
         else:
             grid = sim._solvers[index].assembly.solid_grid
             try:
@@ -79,7 +85,8 @@ def _carry_particles(world):
     m = world.model.mpm
     m.check()
     new = m._copy_material(m.x, m.v)
-    if m.particle_contacts:
+    new.fracture = m.fracture
+    if not m.skin_count:
         return (new, None, None), ()
     from enjade.model.mpm_skin import refine_skin, skin_mesh
 
@@ -152,7 +159,7 @@ def _pack_world(old, change, mesh, particles):
         return mesh, None, None
     velocity = change.vertices.velocity
     if particles is not None:
-        velocity = np.vstack((np.zeros((mesh.mpm.fem_offset, 3)), velocity))
+        velocity = np.vstack((np.zeros((mesh.material_slice("mpm").stop, 3)), velocity))
     return mesh, mesh.rest, velocity
 
 
@@ -182,6 +189,8 @@ def commit(
     if rod is not None:
         candidate, forces, torques = _prepare_rod(rod, old, change, mesh, particles)
 
+    damage = []
+
     def migrate(current):
         if candidate is not None:
             if sim is not None:
@@ -196,6 +205,12 @@ def commit(
         if current is not None:
             current.frames = old.frames
             restore_edit(old, current, change, splits)
+            if change.gap and change.vertices is not None:
+                span = current.model.material_slice(change.material)
+                sim._open_vertices(index, span.start + change.vertices.first, change.offset, change.gap)
+            for (i, _), state in sim._damage.items():
+                if i == index:
+                    damage.append((state, state.transfer(current, change, strand)))
             if old.bonds is not None:
                 current.bonds = old.bonds._stage_topology(current)
                 staged.append(("bonds", old.bonds, current.bonds))
@@ -233,6 +248,8 @@ def commit(
         vars(rod).update(vars(candidate))
         if sim is not None:
             sim.worlds[index].rod = rod if managed else rod.state
+    for state, fresh in damage:
+        vars(state).update(vars(fresh))
     for field, dependent, replacement in staged:
         if candidate is not None and getattr(replacement, "rod", None) is candidate:
             replacement.rod = rod

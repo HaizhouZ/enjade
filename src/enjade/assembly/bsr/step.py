@@ -44,7 +44,6 @@ class AssemblyAlgo:
     call_prefix: Callable[..., None]
     call_columns: Callable[..., None]
     pattern: gpu.Tensor
-    pair_rows: gpu.Tensor
     call_references: Callable[..., None]
     call_factors: Callable[..., None]
     call_bulk: Callable[..., None]
@@ -176,23 +175,14 @@ class AssemblyAlgo:
         soft, cap, geometry_n = self.data.soft, local.cap, local.n
         body_parts = self.data.body_dofs // 3
         plan = self.material
-        # A mesh contact touches at most four corners. Each soft corner
-        # contributes a single 3-vector, regardless of the rigid launch ABI.
-        # Keep the full generalized bound for mixed and rigid scenes.
-        contact_nodes = 4 * (body_parts if self.data.bodies else 1)
-        capacity = min(
-            nodes * nodes,
-            len(plan.columns) + contact_nodes**2 * cap + (body_parts * self.data.bodies) ** 2,
-        )
+        # Four soft corners give at most 4x4 soft blocks. Mixed blocks
+        # also fit the two off-diagonal rectangles, regardless of how many
+        # times a rigid endpoint appears in the contact queue.
+        rigid = nodes - soft
+        links = min((4 * body_parts)**2 * cap, 16 * cap + 2 * soft * rigid)
+        capacity = min(nodes * nodes, len(plan.columns) + links + rigid**2)
         if capacity < nodes * nodes:
-            static = plan.static_capacity
-            required = (
-                static
-                + 2 * contact_nodes**2 * cap
-                + body_parts
-                * self.data.bodies
-                * (1 << (max(8, body_parts * self.data.bodies) - 1).bit_length())
-            )
+            required = plan.static_capacity + 2 * links + rigid * (1 << (max(8, rigid) - 1).bit_length())
             capacity = min(nodes * nodes, 1 << (required - 1).bit_length())
         words = (nodes + 31) // 32
         # For rows with 2-32 warp tiles, append one occupancy mask.
@@ -207,11 +197,8 @@ class AssemblyAlgo:
         native = programs().assembly.bsr.runtime
         stream = gpu.current_stream().native_handle
         bits = self.data.bits.as_cute(1)
-        self.pair_rows = gpu.empty((soft + 1,), dtype=gpu.int32)
         native.support_bits(body_parts)(
             bits,
-            self.material.pairs.as_cute(1),
-            self.pair_rows.as_cute(0),
             self.material.rows.as_cute(0),
             self.material.columns.as_cute(0),
             self.joints.offsets.as_cute(0),
@@ -390,7 +377,7 @@ class AssemblyAlgo:
             history.control.as_cute(1),
             self.integration.integers.as_cute(1),
             self.material.pairs.as_cute(1),
-            self.pair_rows.as_cute(0),
+            self.material.pair_rows.as_cute(0),
             body_parts,
             self.data.tasks,
         )
@@ -521,7 +508,7 @@ class AssemblyAlgo:
             )
         self._body_calls[analytic]()
 
-    def _body_inputs(self):
+    def _body_inputs(self, *, contacts=True):
         data = self.data
         integration = self.integration
         history = self.contact_history
@@ -536,17 +523,12 @@ class AssemblyAlgo:
             data.rows.as_cute(0),
             data.metadata.as_cute(1),
             data.coefficients.as_cute(0),
-            data.contact_ends.as_cute(1),
-            data.contact_sources.as_cute(1),
+            *((data.contact_ends.as_cute(1), data.contact_sources.as_cute(1)) if contacts else ()),
             data.rhs.as_cute(0),
             data.residual.as_cute(2),
-            integration.integers.as_cute(1),
-            integration.positions.as_cute(2),
-            history.data.as_cute(2),
-            history.ids.as_cute(2),
-            history.weights.as_cute(2),
-            contact_inputs.as_cute(2),
-            self.local.contact_offsets.as_cute(1),
+            *((integration.integers.as_cute(1), integration.positions.as_cute(2),
+               history.data.as_cute(2), history.ids.as_cute(2), history.weights.as_cute(2),
+               contact_inputs.as_cute(2), self.local.contact_offsets.as_cute(1)) if contacts else ()),
             rigid.mode.as_cute(0),
             rigid.ranges.as_cute(0),
             rigid.inverse.as_cute(3),

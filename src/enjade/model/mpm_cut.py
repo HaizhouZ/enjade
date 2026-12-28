@@ -4,15 +4,13 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from enjade.common.runtime import host_array
 from enjade.model.cut_geometry import _plane, _radial, _stroke, fracture_score
 from enjade.model.mesh import tensor
 from enjade.model.momentum import balance_split, centered_opening, transport_affine
 from enjade.model.opening import (
-    check_sample_sweeps,
-    mesh_gap,
+    _swept_pairs,
+    opening_gap,
     plane_translation,
-    require_separation,
     support_planes,
 )
 from enjade.model.topology_change import FieldUpdate, TopologyChange, VertexTransfer
@@ -29,26 +27,15 @@ def _check_fragment_sweeps(start, end, radii, roots, selected):
     # A common opening moves the two sides of one component apart.
     # Previously separate components may move by different translations.
     moving = np.flatnonzero(selected)
-    fixed = np.flatnonzero(~selected)
-    one = np.all(roots[moving] == roots[moving[0]])
-    if one and not len(fixed):
+    if not len(moving):
         return
-    from scipy.spatial import cKDTree
-
+    if np.all(roots == roots[moving[0]]):
+        return
     delta = end - start
-    mid = start + 0.5 * delta
-    bound = radii + 0.5 * np.linalg.norm(delta, axis=1)
-    pool = fixed if one else np.arange(len(start))
-    tree = cKDTree(mid[pool])
-    maximum = bound[pool].max()
-    for first in range(0, len(moving), 1024):
-        ids = moving[first : first + 1024]
-        reach = np.nextafter(bound[ids] + maximum, np.inf)
-        hits = tree.query_ball_point(mid[ids], reach)
-        i = np.repeat(ids, [len(h) for h in hits])
-        if not len(i):
-            continue
-        j = pool[np.concatenate(hits).astype(int)]
+    lo = np.minimum(start, end) - radii[:, None]
+    hi = np.maximum(start, end) + radii[:, None]
+    for a, j in _swept_pairs(lo[moving], hi[moving], lo, hi):
+        i = moving[a]
         keep = (roots[i] != roots[j]) & (~selected[j] | (i < j))
         i, j = i[keep], j[keep]
         a = start[i] - start[j]
@@ -65,15 +52,11 @@ def _particle_opening(world, start, side, normal, gap, roots, selected, children
     """Translate each old component independently and preserve child momenta."""
     model = world.model
     m = model.mpm
-    if model.analytic_collision:
-        raise ValueError("Open particle cuts require mesh collision geometry")
-    thickness = host_array(model.data.collision_thickness).astype(float)
-    radii = thickness[m.nodes : m.fem_offset]
+    radii = np.cbrt(m.volume.numpy().reshape(-1)) * m.settings.particle_radius_ratio
     mass = m.mass.numpy().astype(float)
     velocity = m.v.numpy().astype(float)
     end = start.copy()
-    planes = support_planes(model) if m.particle_contacts else None
-    skin_shifts = None if m.particle_contacts else np.zeros((m.fields, 3))
+    planes = support_planes(model)
     ids = np.flatnonzero(selected)
     ids = ids[np.argsort(roots[ids], kind="stable")]
     for group in np.split(ids, np.flatnonzero(np.diff(roots[ids])) + 1):
@@ -84,33 +67,17 @@ def _particle_opening(world, start, side, normal, gap, roots, selected, children
             continue
         offset = np.zeros((len(group), 3))
         offset[hit] = (gap / 2) * centered_opening(half[hit], weights[hit])[:, None] * normal
-        if not m.particle_contacts:
-            # Apply the identical translation to the skin of this parent.
-            first = np.flatnonzero(hit)[0]
-            skin_shifts[roots[group[0]]] = offset[first] - (gap / 2) * half[first] * normal
         if planes is not None:
             offset += plane_translation(planes, start[group], offset, radii[group])
         end[group] = (start[group] + offset).astype(np.float32)
         updated = velocity[group]
         balance_split(start[group], end[group], weights, updated, children[group])
         velocity[group] = updated
-    if m.particle_contacts:
-        _check_fragment_sweeps(start, end, radii, roots, selected)
-        _check_particle_opening(world, start, end, thickness, radii)
-    return end, velocity, skin_shifts
-
-
-def _check_particle_opening(world, start, end, thickness, radii):
-    model = world.model
-    m = model.mpm
     cell = end.astype(np.float32) / np.float32(m.settings.spacing) - np.float32(0.5)
     if not np.all((cell >= 0) & (cell < m.settings.nodes - 2)):
         raise ValueError("Particle opening leaves the grid interpolation domain")
-    faces = host_array(model.surface_triangles)
-    if not len(faces):
-        return
-    tri = world.positions().astype(float)[faces]
-    check_sample_sweeps(start, end, radii, tri, tri, thickness[faces].max(1))
+    _check_fragment_sweeps(start, end, radii, roots, selected)
+    return end, velocity
 
 
 def _particle_transfer(world, new, start, end, selected, velocity):
@@ -178,23 +145,21 @@ def _disk_fields(labels, fields, distance, radial, radius, offset, travel):
     return selected, inside & selected
 
 
-def plan_cut(world, point, normal, *, radius=np.inf, gap=None, end=None, snap=None):
+def plan_cut(world, point, normal, *, radius=np.inf, gap=None, end=None, snap=None, _component=None):
     p, n = _plane(point, normal)
     travel = _stroke(p, n, radius, end)
     model = world.model
     m = model.mpm
-    if travel is not None and not m.particle_contacts:
-        raise ValueError("Swept MPM cuts require particle contact")
     if not radius > 0:
         raise ValueError("Expected a positive cut radius")
-    if gap is not None and (not np.isfinite(gap) or gap < 0):
-        raise ValueError("Invalid fracture opening")
+    gap = opening_gap(gap)
     m.check()
     if (
         m.labels is not None
-        and m.particle_contacts
+        and not m.skin_count
+        and _component is None
         and m.settings.separate_fragments
-        and gap in (None, 0)
+        and gap == 0
         and m.ligament is None
         and np.isinf(radius)
     ):
@@ -214,22 +179,23 @@ def plan_cut(world, point, normal, *, radius=np.inf, gap=None, end=None, snap=No
     offset = (x - p) - d[:, None] * n
     radial = _radial(offset, travel)
     cfg = m.settings
-    # Only a through cut disconnects the velocity fields. A connected
-    # notch must still carry traction through its uncut ligament.
+    # A notch can span two velocity fields while its uncut ligament
+    # still carries traction between them.
     split_fields = cfg.separate_fragments
     if split_fields:
         prev = np.zeros(len(x), np.int32) if m.labels is None else m.labels.numpy()
-    if split_fields and m.particle_contacts:
-        selected, active = _disk_fields(prev, m.fields, d, radial, radius, offset, travel)
+        if _component is None:
+            selected, active = _disk_fields(prev, m.fields, d, radial, radius, offset, travel)
+        else:
+            selected = _component
+            if not np.any(d[selected] < 0) or not np.any(d[selected] >= 0):
+                return None
+            active = selected & (radial <= radius)
     else:
-        selected = np.ones(len(x), dtype=bool)
-        active = radial <= radius
+        selected = np.ones(len(x), bool) if _component is None else _component
+        active = selected & (radial <= radius)
     separate = split_fields and np.all(active[selected])
-    partial = (
-        split_fields
-        and m.particle_contacts
-        and (m.ligament is not None or (np.any(selected) and not separate))
-    )
+    partial = split_fields and (m.ligament is not None or (np.any(selected) and not separate))
     fragments = None
     if partial:
         from enjade.model.mpm_ligament import cut_ligament, opening_mask
@@ -237,10 +203,10 @@ def plan_cut(world, point, normal, *, radius=np.inf, gap=None, end=None, snap=No
         def intersects(hit):
             return _radial(hit - p, travel) <= radius
 
-        plan = cut_ligament(m, x, prev, selected, active, d, intersects)
+        plan = cut_ligament(m, x, prev, selected, active, d, intersects, _component is not None)
         if plan is None:
             return None
-        fragments, ligament, connected, active = plan
+        fragments, ligament, connected, active, ids = plan
         if gap:
             selected = active = opening_mask(m.ligament, ligament, prev, fragments, active, side)
     elif not np.any(active & (side < 0)) or not np.any(active & (side > 0)):
@@ -249,15 +215,9 @@ def plan_cut(world, point, normal, *, radius=np.inf, gap=None, end=None, snap=No
         ids, fragments = np.unique(2 * prev + (active & (side > 0)), return_inverse=True)
         if len(ids) == len(np.unique(prev)):
             return None
-    if not m.particle_contacts:
-        gap = mesh_gap(model, gap, 0.0)
-        require_separation(model, gap)
-    elif gap is None:
-        gap = 0.0
-
     if partial and gap == 0 and m.ligament is not None and np.array_equal(prev, fragments):
-        return FieldUpdate(ParticleSplit(side * active, gap), connected, links=ligament)
-    if not partial and separate and gap == 0 and m.particle_contacts and len(ids) <= m.fields:
+        return FieldUpdate(ParticleSplit(side * active, 0.0), connected, links=ligament)
+    if not partial and separate and gap == 0 and not m.skin_count and len(ids) <= m.fields:
         # Persistent labels are the new reference topology, just as in
         # replace_world. Only transient grid maps will change on replay.
         return FieldUpdate(
@@ -265,8 +225,7 @@ def plan_cut(world, point, normal, *, radius=np.inf, gap=None, end=None, snap=No
         )
 
     start, velocity = x, m.v
-    skin_shifts = affine = None
-    vertices = triangles = skin_state = None
+    affine = None
     if gap:
         if split_fields:
             roots = prev if m.ligament is None else m.ligament.roots[prev]
@@ -275,30 +234,25 @@ def plan_cut(world, point, normal, *, radius=np.inf, gap=None, end=None, snap=No
                 children = ligament.roots[fragments]
         else:
             roots = children = np.zeros(len(x), np.int32)
-        x, velocity, skin_shifts = _particle_opening(
+        x, velocity = _particle_opening(
             world, x, side * active, n, gap, roots, selected, children
         )
         affine = transport_affine(start, x, m.G.numpy(), m.settings.spacing)
-    if not m.particle_contacts:
-        if mixed and not separate:
-            raise ValueError("Mixed MPM skins require a through cut")
-        from enjade.model.mpm_skin import split_skin
-
-        skin = split_skin(world, p, n, radius, skin_shifts, ids if separate else None, gap)
-        if skin is None:
-            return None
-        vertices, triangles, skin_labels, skin_state = skin
     new = m._copy_material(x, velocity, fragments, affine=affine)
-    if not m.particle_contacts:
-        new.skin_labels = skin_labels
     if partial:
         new.ligament = ligament
         new.fragment_count = connected
-    transfer = skin_state
-    if m.particle_contacts and gap:
+    replacement = (new, None, None)
+    transfer = offset = None
+    if m.skin_count:
+        from enjade.model.mpm_skin import replace_proxies
+
+        replacement, transfer, offset = replace_proxies(world, new, active, x - start)
+    elif gap:
+        offset = x - start
         transfer = _particle_transfer(world, new, start, x, selected, velocity)
     return TopologyChange(
-        "mpm", ParticleSplit(side * active, gap), transfer, (new, vertices, triangles)
+        "mpm", ParticleSplit(side * active, gap), transfer, replacement, gap, offset
     )
 
 
@@ -311,6 +265,11 @@ def plan_fracture(
     minimum_span=0.0,
     **options,
 ):
+    from enjade.model.damage import Crack
+
+    if isinstance(critical_strain, Crack):
+        c = critical_strain
+        return plan_cut(world, c.point, c.normal, end=c.end, radius=c.spacing, _component=c.component, **options)
     from enjade.model.particles import MPMClay
 
     m = world.model.mpm
@@ -340,4 +299,9 @@ def plan_fracture(
     worst = np.argmax(score)
     if score[worst] <= 1:
         return None
-    return plan_cut(world, m.x[worst].numpy(), directions[worst], **options)
+    from enjade.model.mpm_ligament import reference_graph
+
+    _, groups = reference_graph(m, np.cbrt(m.volume.numpy().reshape(-1)))
+    selected = groups == groups[worst]
+    return plan_cut(world, m.x[worst].numpy(), directions[worst],
+                    _component=None if selected.all() else selected, **options)

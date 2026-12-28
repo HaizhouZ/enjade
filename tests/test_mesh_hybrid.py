@@ -81,20 +81,23 @@ def test_joint_row_tiles():
     import cutlass
 
     from enjade.common import runtime as gpu
-    from enjade.contact.dat_joint import bind_program, pack_rigid_rows
+    from enjade.contact.dat_joint import bind_program, pack_scalar_rows
 
     for columns, rows in [(2, 1), (9, 31), (9, 32), (9, 33), (64, 131)]:
         index = np.arange(rows)
         col = index % columns
-        local = np.zeros(((rows + 31) // 32, columns, 32), dtype=np.float32)
-        local[index // 32, col, index % 32] = index + 1
+        local = np.zeros(((rows + 31) // 32, 2, 32), dtype=np.float32)
+        local[index // 32, index % 2, index % 32] = index + 1
+        ids = np.zeros((rows, 2), np.int32)
+        ids[index, index % 2] = col
+        keys = np.column_stack((np.zeros_like(index), index)).astype(np.int32)
         owners = gpu.empty(2 * rows, dtype="int32")
         values = gpu.empty(14 * rows, dtype="float64")
         pack = bind_program(
-            pack_rigid_rows, gpu.tensor(local), gpu.zeros(rows),
+            pack_scalar_rows, gpu.tensor(local), gpu.zeros(rows),
             gpu.tensor(np.array([rows], dtype=np.int32)), owners, values,
             gpu.empty(rows, dtype="float64"), cutlass.Int32(columns),
-            blocks=(rows + 127) // 128,
+            gpu.tensor(ids), gpu.tensor(keys), blocks=(rows + 127) // 128,
         )
         pack()
         start = owners.numpy()[::2]

@@ -128,6 +128,83 @@ class STFLIPSettings:
 Rod = TypeVar("Rod", bound="RodState | CudaRod")
 
 
+def _primitive_surface(shape, spacing):
+    """Triangulate local supports. Bound the chord error by refining with the grid."""
+    if shape.kind == "box":
+        points = (2 * np.indices((2, 2, 2)).reshape(3, -1).T - 1) * shape.size
+        faces = np.array([[0,1,3], [0,3,2], [4,6,7], [4,7,5], [0,4,5], [0,5,1],
+                          [2,3,7], [2,7,6], [0,2,6], [0,6,4], [1,5,7], [1,7,3]])
+    else:
+        radius = shape.size[0]
+        half = shape.size[1] if len(shape.size) > 1 else 0.
+        count = 4 * max(4, int(np.ceil(np.pi * np.sqrt(radius / spacing))))
+        angle = np.arange(count) * (2 * np.pi / count)
+        circle = np.stack((np.cos(angle), np.sin(angle)), axis=1)
+        rings = []
+        rounded = shape.kind != "cylinder"
+        for sign in (-1, 1):
+            for k in range(count // 4 if rounded else 1):
+                if k == 0 and not half and sign < 0:
+                    continue
+                z = half + radius * np.sin(angle[k])
+                rings.append(np.c_[radius * np.cos(angle[k]) * circle, np.full(count, sign * z)])
+        pole = half + (radius if rounded else 0.)
+        points = np.vstack([*sorted(rings, key=lambda ring: ring[0, 2]), [[0, 0, -pole], [0, 0, pole]]])
+        last = len(points) - 2
+        a = np.arange(last - count)
+        b = a + 1 - count * ((a + 1) % count == 0)
+        u = np.arange(count)
+        v = (u + 1) % count
+        faces = np.vstack((np.c_[a, b, b + count], np.c_[a, b + count, a + count],
+                           np.c_[v, u, np.full(count, last)],
+                           np.c_[u + last - count, v + last - count, np.full(count, last + 1)]))
+    return points @ shape.rotation.T + shape.translation, faces
+
+
+def _boundary_mesh(model, settings, particles):
+    """Append fluid-only witnesses after the original solid vertex IDs."""
+    points, owners = [], []
+    solid = gpu.host_array(model.collision_surfaces()[0] if model.analytic_collision else model.surface_triangles)
+    # Analytic broadphase uses (i, i, i) proxies. Fluid CCD uses the tessellation below.
+    faces = [solid[solid[:, 0] != solid[:, 1]] if model.analytic_collision else solid]
+    offset = len(model.rest)
+
+    def append(vertices, triangles, owner):
+        nonlocal offset
+        points.append(vertices)
+        owners.append(np.broadcast_to(owner, (len(vertices),)))
+        faces.append(np.asarray(triangles) + offset)
+        offset += len(vertices)
+
+    for i, body in enumerate(model.bodies):
+        for shape in body.primitives:
+            mesh, tri = _primitive_surface(shape, settings.spacing)
+            append(mesh, tri, i)
+        for part in body.convex_parts:
+            append(part.vertices, [(f[0], f[j], f[j + 1]) for f in part.faces
+                                   for j in range(1, len(f) - 1)], i)
+    center = np.asarray(settings.box) / 2
+    extent = np.linalg.norm(center) + settings.spacing + settings.radius
+    for plane in gpu.host_array(model.planes):
+        n = plane[:3].astype(float)
+        scale = np.linalg.norm(n)
+        n /= scale
+        u = np.cross(n, np.eye(3)[np.argmin(abs(n))])
+        u /= np.linalg.norm(u)
+        v = np.cross(n, u)
+        origin = center + n * (plane[3] / scale - center @ n)
+        append(origin + extent * np.array([-u-v, u-v, u+v, v-u]), [[0, 1, 2], [0, 2, 3]], -1)
+    m = model.mpm
+    if particles:
+        from enjade.model.particles import particle_shells
+
+        ids = np.arange(len(m.x)) if m.point_ids is None else m.point_ids
+        shell, tri = particle_shells(gpu.host_array(model.data.collision_thickness[model.material_slice("points")]))
+        append(shell, tri, np.repeat(-2 - ids, 6))
+    return (np.vstack(points).astype(np.float32), np.concatenate(owners).astype(np.int32),
+            np.vstack(faces).astype(np.int32))
+
+
 class _FlowKernels(ABC, Generic[Rod]):
     """Shared MAC grid storage and bound device operations."""
 
@@ -144,7 +221,6 @@ class _FlowKernels(ABC, Generic[Rod]):
         self.settings = s = settings
         self._iterations = 0
         self.rod: Rod | None = rod
-        self.material_ids = None
         if rod is not None:
             self._rod_frame = rod.frames
         x, v = np.asarray(x, np.float32), np.asarray(v, np.float32)
@@ -180,46 +256,65 @@ class _FlowKernels(ABC, Generic[Rod]):
         self.world = None
         self.affine = None
         self.now = self.prev = self.impulse = self.tri = None
-        if w is None or (self._bound and not w.has_solid):
+        self._boundary = None
+        if w is None or (not w.has_solid and not len(w.model.planes)):
             return
         model = w.model
-        if model.analytic_collision:
-            raise ValueError("Expected a triangulated solid")
         m = model.mpm
-        if m is not None:
-            if (
-                m.particle_contacts
-                or (not self._bound and s.coupling_iterations != 1)
-            ):
-                raise ValueError(
-                    "Provide a closed solid MPM skin for staggered coupling"
-                )
-            from enjade.model.mpm_skin import material_neighbors
-
-            skin = w.position_data[m.nodes : m.fem_offset].numpy()
-            self.material_ids = gpu.tensor(material_neighbors(m, skin))
-        if any(b.mode == "dynamic" for b in model.bodies):
-            if w.body_dofs != 12:
-                raise ValueError("Dynamic bodies require affine Hybrid DAT")
-            self.owner = model.data.vertex_body
-            assert isinstance(self.owner, gpu.Tensor)
-            owners = self.owner.numpy()
-            weights = np.zeros((len(owners), 4), np.float32)
-            for i, body in enumerate(model.bodies):
-                if body.mode != "dynamic":
-                    continue
-                moment = np.eye(3) * np.trace(body.inertia) * 0.5 - body.inertia
-                weights[owners == i, 0] = 1 / body.mass
-                weights[owners == i, 1:] = np.asarray(
-                    body.solver_coordinates
-                ) @ np.linalg.inv(moment)
-            self.affine = gpu.tensor(weights)
+        if m is not None and m.skin_count:
+            # Trial and accepted impulses use the current geometry. Separate
+            # scratch keeps the accepted solid embedding intact for damage.
+            self.skin_ids = gpu.empty((m.skin_count, 4), dtype=gpu.int32)
+            self.skin_weights = gpu.empty((m.skin_count, 4))
+            self.skin_grid = gpu.empty(7 * len(m.grid_mass))
+            self.skin_points = m.particle_sample_map()
         self.world = w
         self.now = w.position_data
-        self.prev = self.now.clone()
         self.tri = model.surface_triangles
+        start = len(self.now)
+        self.shell_count = m.point_count if m is not None and m.settings.particle_radius_ratio else 0
+        extra = model.analytic_collision or len(model.planes) or self.shell_count
+        if extra or any(b.mode == "dynamic" for b in model.bodies):
+            owners = (gpu.host_array(model.data.vertex_body) if model.bodies
+                      else np.full(start, -1, np.int32))
+            if extra:
+                local, added, faces = _boundary_mesh(model, s, self.shell_count)
+                owners = np.concatenate((owners, added))
+                self.tri = gpu.tensor(faces)
+                self.now = gpu.empty((len(owners), 3))
+            self.owner = gpu.tensor(owners)
+            if extra:
+                assert w.mesh_budget is not None
+                self._boundary = gpu.BoundLaunch(
+                    programs().solver.stflip_coupling.boundary, self.now.cute_flat,
+                    gpu.tensor(local).cute_flat, self.owner.cute_flat,
+                    (w.body_pose if model.bodies else self.now).cute_flat,
+                    (m.x if m is not None else self.now).cute_flat,
+                    start, len(owners), w.body_pose.shape[1] if model.bodies else 0,
+                    w.mesh_budget.workers(len(local)))
+                self.sync_boundary()
+            if any(b.mode == "dynamic" for b in model.bodies):
+                weights = np.zeros((len(owners), 4), np.float32)
+                for i, body in enumerate(model.bodies):
+                    if body.mode != "dynamic":
+                        continue
+                    moment = np.eye(3) * np.trace(body.inertia) * 0.5 - body.inertia
+                    coords = body.solver_coordinates
+                    if extra:
+                        coords = np.vstack((coords, local[added == i]))
+                    weights[owners == i, 0] = 1 / body.mass
+                    if w.body_dofs == 12:
+                        weights[owners == i, 1:] = coords @ np.linalg.inv(moment)
+                    else:
+                        weights[owners == i, 1:] = coords
+                if w.body_dofs == 6:
+                    self.inverse_inertia = gpu.tensor(np.array([
+                        np.linalg.inv(body.inertia) if body.mode == "dynamic" else np.zeros((3, 3))
+                        for body in model.bodies], np.float32))
+                self.affine = gpu.tensor(weights)
+        self.prev = self.now.clone()
         nv = len(self.now)
-        if not len(self.tri):
+        if not len(self.tri) and not (m is not None and not m.skin_count and not self.shell_count):
             raise ValueError("No surface triangles")
         self.impulse = gpu.zeros((nv, 3))
         assert isinstance(model.data.particle_mass, gpu.Tensor)
@@ -227,13 +322,16 @@ class _FlowKernels(ABC, Generic[Rod]):
         mass = model.data.particle_mass.numpy()
         free = model.data.particle_flags.numpy() != 0
         inv = np.zeros(nv, np.float32)
-        np.divide(1, mass, out=inv, where=free & (mass > 0))
-        inv[model.soft_vertex_count :] = 0
-        if m is not None:
-            inv[: m.fem_offset] = 0
-        if rod is not None:
-            inv[rod.offset : rod.offset + rod.n * rod.k] = 0
+        fem = model.material_slice("fem")
+        np.divide(1, mass[fem], out=inv[fem], where=free[fem] & (mass[fem] > 0))
         self.inv = gpu.tensor(inv)
+
+    def sync_boundary(self):
+        if self._boundary is not None:
+            assert self.now is not None and self.world is not None
+            if self.world.n:
+                self.now[:self.world.n].copy_(self.world.position_data)
+            self._boundary()
 
     def _allocate_grid(self, world):
         from ._schedule.policy import MeshBudget
@@ -274,7 +372,9 @@ class _FlowKernels(ABC, Generic[Rod]):
         self.moments = gpu.zeros(count) if vertical else None
         self.head_field = gpu.zeros((count, 4)) if vertical else None
         self.warm = gpu.zeros(count) if s.warm_start else None
-        self.cached = gpu.zeros((nv, 3)) if nt and s.cache_bins else None
+        m = self.world.model.mpm if self.world is not None else None
+        changing = m is not None and m.fracture is not None
+        self.cached = gpu.zeros((nv, 3)) if nt and s.cache_bins and not changing else None
         self.dirty = gpu.ones(2, dtype="int32") if self.cached is not None else None
         self.order = gpu.zeros(order, dtype="int32") if order else None
         self.multiplier = gpu.zeros(n) if s.shifts and s.balanced else None
@@ -367,9 +467,20 @@ class _FlowKernels(ABC, Generic[Rod]):
 
             # Cover a particle substep, MAC half-face, and the cache displacement budget.
             margin = s.radius + s.spacing * (0.751 if self.cached is not None else 0.55)
+            slots = None
+            assert self.world is not None and self.tri is not None
+            m = self.world.model.mpm
+            if m is not None and m.fracture is not None:
+                vertices = self.tri.numpy()[:, 0]
+                ids = np.where((vertices >= m.nodes) & (vertices < m.fem_offset), vertices, -1)
+                if self.shell_count:
+                    owners = self.owner.numpy()[vertices]
+                    shell = owners <= -2
+                    ids[shell] = m.nodes - 2 - owners[shell]
+                slots = gpu.tensor(ids.astype(np.int32))
             yield from cell_queries(
                 self.world, budget, self.tri, self.prev, self.now, self.dirty, head, links,
-                counts, (a.nx, a.ny, a.nz), s.spacing, margin,
+                counts, (a.nx, a.ny, a.nz), s.spacing, margin, slots,
             )
             if self.cached is not None:
                 yield stage(transport.remember, 1)
@@ -455,20 +566,52 @@ class _FlowKernels(ABC, Generic[Rod]):
         assert self.world is not None and self.now is not None
         nv = self.args.nv
         workers = budget.workers(nv)
-        if self.material_ids is not None:
-            m = self.world.model.mpm
+        m = self.world.model.mpm
+        if m is not None and self.shell_count:
+            count = self.shell_count
+            yield gpu.BoundLaunch(kernels.particle_feedback, force.cute_flat, m.v.cute_flat,
+                                  m.mass.cute_flat, self.owner.cute_flat, self.now.cute_flat,
+                                  m.x.cute_flat, m.G.cute_flat, m.settings.nodes, m.settings.spacing,
+                                  nv - 6 * count, count, budget.workers(count))
+        if m is not None and m.skin_count:
+            from enjade.common.fields import Field
+
+            span = self.world.model.material_slice("skin")
+            size = len(m.grid_mass)
+            empty = m.status[:0]
+            mask = int(self.world.header[Field.collision_vertex_mask]) + m.nodes
+            yield self.skin_grid.zero_
             yield gpu.BoundLaunch(
-                kernels.material, force.cute_flat, self.now.cute_flat, self.material_ids.cute_flat,
-                m.x.cute_flat, m.v.cute_flat, m.mass.cute_flat, m.nodes, m.surface,
-                self.material_ids.shape[1], m.settings.spacing, budget.workers(m.surface),
+                programs().model.mpm_solver.embedding(m.continuous_embedding),
+                self.world.position_data[span].as_cute(1), self.skin_ids.as_cute(1),
+                self.skin_weights.as_cute(1), m.status.cute_flat, m.settings.nodes,
+                m.settings.spacing, budget.workers(m.skin_count),
             )
+            fields = (
+                force, self.world.position_data, self.skin_ids, self.skin_weights,
+                m.labels if m.labels is not None else empty,
+                m.skin_labels[m.point_count:] if m.skin_labels is not None else empty,
+                self.skin_points, self.world.integers[mask:mask + m.point_count],
+                self.skin_grid[:size], self.skin_grid[size:], self.stats, self.world.count,
+                m.x, m.v, m.mass, m.G,
+            )
+            for stage, count in enumerate((len(m.x), m.skin_count, len(m.x))):
+                yield gpu.BoundLaunch(
+                    kernels.material(stage), *(t.cute_flat for t in fields),
+                    m.settings.nodes, span.start, m.settings.spacing, budget.workers(count),
+                )
         if self.world.model.soft_vertex_count:
             yield gpu.BoundLaunch(kernels.feedback, force.cute_flat, self.world.velocity.cute_flat,
-                                  self.inv.cute_flat, nv, workers)
+                                  self.inv.cute_flat, self.world.n, workers)
         if self.affine is not None:
             assert isinstance(self.owner, gpu.Tensor)
-            yield gpu.BoundLaunch(kernels.affine, force.cute_flat, self.world.body_velocity.cute_flat,
-                                  self.owner.cute_flat, self.affine.cute_flat, nv, workers)
+            args = (force.cute_flat, self.world.body_velocity.cute_flat, self.owner.cute_flat, self.affine.cute_flat)
+            if self.world.body_dofs == 12:
+                yield gpu.BoundLaunch(kernels.affine, *args, nv, workers)
+            else:
+                yield gpu.BoundLaunch(kernels.rigid, *args, self.world.body_pose.cute_flat,
+                                      self.world.body_rotation_rate.cute_flat, self.inverse_inertia.cute_flat,
+                                      nv, workers)
 
     def _acquire(self, *, resetting=False):
         if self.world is not None:
@@ -546,6 +689,7 @@ class _FlowKernels(ABC, Generic[Rod]):
         return float(residual) if step else None
 
     def _record(self):
+        self.sync_boundary()
         for launch in self._stages:
             launch()
 
@@ -589,7 +733,7 @@ class _FlowKernels(ABC, Generic[Rod]):
                 raise RuntimeError(f"Solid step failed {state}")
         if data[2] or not np.isfinite(data[4:].view(np.float32)).all():
             raise RuntimeError(
-                f"ST-FLIP step {data[3]} failed, code {data[2]} (1 bins, 2 substeps, 4 nonfinite)"
+                f"ST-FLIP step {data[3]} failed, code {data[2]} (1 bins, 2 substeps, 4 nonfinite, 8 unsupported MPM skin)"
             )
         return data
 
@@ -665,10 +809,6 @@ class STFLIP(_FlowKernels["CudaRod"]):
         from ._schedule.materials import advance
 
         advance(self.simulation, rod=self.rod, flow=self)
-
-    def cut(self, point, normal, **kwargs):
-        """Cut the current wall at a step boundary and rebuild all device bindings."""
-        return self._editor().cut(point, normal, recapture=self.rod is not None, **kwargs)
 
     def fracture(self, critical_strain, *, directional=False, **kwargs):
         """Initiate a wall crack using tensile strain in the accepted state."""

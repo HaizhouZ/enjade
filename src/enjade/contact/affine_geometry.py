@@ -1,4 +1,4 @@
-"""Closest points on full affine sphere/capsule images, with support certificates."""
+"""Closest points on transformed balls, capsules and capped cylinders."""
 import cutlass
 from cutlass import cute
 
@@ -8,7 +8,7 @@ from enjade.model.body_math import pose_matrix
 
 
 @cute.jit
-def update_support(centers, matrices, radius, half, mesh, b_id, normal, best, best_normal):
+def update_support(centers, matrices, radius, half, mesh, b_id, normal, best, best_normal, disks=None):
     point, = local_arrays(1, (3,), cutlass.Float32)
     result = cutlass.Float32(0)
     for side in cutlass.range_constexpr(2):
@@ -18,7 +18,12 @@ def update_support(centers, matrices, radius, half, mesh, b_id, normal, best, be
                 result += (1 - 2*side) * normal[k] * centers[side, k]
                 for i in cutlass.range_constexpr(3):
                     point[k] += matrices[side, i, k] * normal[i]
-            result -= radius[side] * cute.math.sqrt(dot(point, point)) + half[side] * abs(point[2])
+            axial = abs(point[2])
+            # A cylinder is the Cartesian product of a disk and a height interval.
+            if cutlass.const_expr(disks is not None):
+                if disks[side] != 0:
+                    point[2] = 0.
+            result -= radius[side] * cute.math.sqrt(dot(point, point)) + half[side] * axial
         else:
             support = cutlass.Float32(-cutlass.Float32(float("inf")))
             for h in cutlass.range_constexpr(3):
@@ -34,8 +39,22 @@ def update_support(centers, matrices, radius, half, mesh, b_id, normal, best, be
 
 
 @cute.jit
-def _axis_certificate(centers, matrices, radius, half, mesh, b_id, endpoints,
-                      best_normal, best_lower, tolerance, mesh_count=None):
+def _disk_direction(matrices, side, direction, radial):
+    u, v, axis = local_arrays(3)
+    for k in cutlass.range_constexpr(3):
+        u[k], v[k] = matrices[side, k, 0], matrices[side, k, 1]
+    cross(u, v, axis)
+    z = dot(axis, direction) / max(dot(axis, axis), 1.e-30)
+    for k in cutlass.range_constexpr(3):
+        radial[k] = direction[k] - z * axis[k]
+    length = cute.math.sqrt(dot(radial, radial))
+    for k in cutlass.range_constexpr(3):
+        radial[k] /= max(length, 1.e-30)
+
+
+@cute.jit
+def _axis_certificate(centers, matrices, radius, half, mesh, b_id, disks, endpoints,
+                      best_normal, best_lower, tolerance, mesh_count=None, refine: cutlass.Constexpr = False):
     from enjade.contact.geometry import segment_witness, segment_triangle, closest_triangle
 
     # Split each affine ball support into a spherical part and a correction.
@@ -47,7 +66,12 @@ def _axis_certificate(centers, matrices, radius, half, mesh, b_id, endpoints,
     upper = cutlass.Float32(0)
     done = cutlass.Boolean(False)
     step = cutlass.Int32(0)
-    while step < 16 and not done:
+    # A centered disk support is a feasible first trial. Accept it only
+    # with the same full affine support certificate as any other trial.
+    centered = disks[0] + disks[1] > 0 and b_id >= 0
+    if cutlass.const_expr(refine):
+        centered = cutlass.Boolean(False)
+    while step < (1 if centered else 16) and not done:
         for side in cutlass.range_constexpr(2):
             for i in cutlass.range_constexpr(3):
                 center = centers[side, i] + offsets[side, i]
@@ -55,7 +79,14 @@ def _axis_certificate(centers, matrices, radius, half, mesh, b_id, endpoints,
                 start[side, i], end[side, i] = center - span, center + span
         a, b = leading_slice(start, 0), leading_slice(end, 0)
         if cutlass.const_expr(mesh_count is None):
-            segment_witness(a, b, leading_slice(start, 1), leading_slice(end, 1), left, right)
+            # The second certificate handles nearly parallel capsule axes.
+            # Use the mesh cross-product solve to avoid subtracting equal Gram products.
+            if centered:
+                for k in cutlass.range_constexpr(3):
+                    left[k], right[k] = centers[0, k], centers[1, k]
+            else:
+                segment_witness(a, b, leading_slice(start, 1), leading_slice(end, 1),
+                                left, right, centered=disks[0] + disks[1] > 0, separation=delta if refine else None)
         else:
             # Use the original simplex for both the witness and support test.
             # Near contact the axis difference retains precision lost when
@@ -72,12 +103,31 @@ def _axis_certificate(centers, matrices, radius, half, mesh, b_id, endpoints,
                 segment_witness(a, b, p, q, left, right)
         for i in cutlass.range_constexpr(3):
             delta[i] = left[i] - right[i]
+        if cutlass.const_expr(refine):
+            # Split a sheared disk into a circular support in its own
+            # plane and a residual offset, as for the spherical part.
+            if disks[0] + disks[1] == 1 and step < 8:
+                for side in cutlass.range_constexpr(2):
+                    axial = cutlass.Float32(0)
+                    for k in cutlass.range_constexpr(3):
+                        axial += matrices[side, k, 2] * best_normal[k]
+                    for k in cutlass.range_constexpr(3):
+                        if side == 0:
+                            left[k] = start[side, k] if axial >= 0 else end[side, k]
+                        else:
+                            right[k] = end[side, k] if axial >= 0 else start[side, k]
+                delta.store(left.load() - right.load())
+                for side in cutlass.range_constexpr(2):
+                    if disks[side] != 0:
+                        _disk_direction(matrices, side, delta, radial)
+                        for i in cutlass.range_constexpr(3):
+                            delta[i] -= radius[side] * radial[i]
         length = cute.math.sqrt(dot(delta, delta))
         for i in cutlass.range_constexpr(3):
             normal[i] = delta[i] / max(length, 1e-30)
         if length > 0:
             best_lower = update_support(centers, matrices, radius, half, mesh, b_id,
-                                        normal, best_lower, best_normal)
+                                        normal, best_lower, best_normal, disks)
         for side in cutlass.range_constexpr(2):
             axial, axis2 = cutlass.Float32(0), cutlass.Float32(0)
             for k in cutlass.range_constexpr(3):
@@ -88,6 +138,8 @@ def _axis_certificate(centers, matrices, radius, half, mesh, b_id, endpoints,
                 for i in cutlass.range_constexpr(3):
                     radial[k] += matrices[side, i, k] * normal[i]
             axial = min(half[side], max(-half[side], axial / max(axis2, 1e-30)))
+            if disks[side] != 0:
+                radial[2] = 0.
             signed = (2 * side - 1) * radius[side]
             factor = signed / max(cute.math.sqrt(dot(radial, radial)), 1e-30)
             for i in cutlass.range_constexpr(3):
@@ -96,6 +148,11 @@ def _axis_certificate(centers, matrices, radius, half, mesh, b_id, endpoints,
                     shift += matrices[side, i, k] * (factor * radial[k])
                 offsets[side, i] = shift - signed * normal[i]
                 endpoints[side, i] = centers[side, i] + axial * matrices[side, i, 2] + shift
+            if cutlass.const_expr(refine):
+                if disks[0] + disks[1] == 1 and step < 8 and disks[side] != 0:
+                    _disk_direction(matrices, side, normal, radial)
+                    for k in cutlass.range_constexpr(3):
+                        offsets[side, k] += signed * (normal[k] - radial[k])
         for i in cutlass.range_constexpr(3):
             if cutlass.const_expr(mesh_count is not None):
                 endpoints[1, i] = right[i]
@@ -107,27 +164,130 @@ def _axis_certificate(centers, matrices, radius, half, mesh, b_id, endpoints,
 
 
 @cute.jit
+def _witness_gap(centers, matrices, x, endpoints, delta):
+    for i in cutlass.range_constexpr(3):
+        for side in cutlass.range_constexpr(2):
+            endpoints[side, i] = centers[side, i]
+            for k in cutlass.range_constexpr(3):
+                endpoints[side, i] += matrices[side, i, k] * x[side, k]
+            endpoints[side, i] += matrices[side, i, 2] * x[side, 3]
+        delta[i] = endpoints[0, i] - endpoints[1, i]
+    return cute.math.sqrt(dot(delta, delta))
+
+
+@cute.jit
+def _rim_certificate(centers, matrices, radius, half, mesh, b_id, disks, x, endpoints,
+                     delta, upper, best_normal, best_lower, tolerance):
+    """Newton on two rim angles or a rim angle and a segment parameter.
+
+    The cross product supplies the common normal and the Gram determinant.
+    Nonnegative curvature terms keep the step bounded for nearly parallel
+    tangents. Only the full solids' support gap can certify this trial.
+    """
+    done = cutlass.Boolean(False)
+    normal, point = local_arrays(2)
+    for side in cutlass.range_constexpr(2):
+        if side == 0 or b_id >= 0:
+            length2 = cutlass.Float32(0)
+            for k in cutlass.range_constexpr(3):
+                length2 += x[side, k]*x[side, k]
+            factor = radius[side]/max(cute.math.sqrt(length2), 1e-30)
+            for k in cutlass.range_constexpr(3):
+                x[side, k] *= factor
+            x[side, 3] = half[side] if x[side, 3] >= 0 else -half[side]
+    u, v, n, base = local_arrays(4)
+    base.fill(0.)
+    v.fill(0.)
+    if b_id < 0:
+        # Select the closest boundary edge to the current feasible point.
+        # Keep the entire simplex for the support certificate below.
+        best = cutlass.Float32(float("inf"))
+        for j in cutlass.range_constexpr(3):
+            for k in cutlass.range_constexpr(3):
+                u[k] = mesh[(j+1)%3, k] - mesh[j, k]
+                point[k] = x[1, k] - mesh[j, k]
+            t = min(1., max(0., dot(point, u) / max(dot(u, u), 1e-30)))
+            for k in cutlass.range_constexpr(3):
+                point[k] -= t * u[k]
+            dist = dot(point, point)
+            if dist < best and dot(u, u) > 0:
+                best = dist
+                for k in cutlass.range_constexpr(3):
+                    base[k], v[k] = mesh[j, k], u[k]
+    iteration = cutlass.Int32(0)
+    while iteration < 8 and not done:
+        iteration += 1
+        for k in cutlass.range_constexpr(3):
+            u[k] = matrices[0, k, 0]*x[0, 1] - matrices[0, k, 1]*x[0, 0]
+            if b_id >= 0:
+                v[k] = matrices[1, k, 0]*x[1, 1] - matrices[1, k, 1]*x[1, 0]
+        cross(u, v, n)
+        square = max(dot(n, n), 1e-30)
+        sign = 1.0 if dot(n, delta) >= 0 else -1.0
+        for k in cutlass.range_constexpr(3):
+            normal[k] = n[k]*sign / cute.math.sqrt(square)
+        best_lower = update_support(centers, matrices, radius, half, mesh, b_id, normal, best_lower, best_normal, disks)
+        done = best_lower >= 0 and upper - best_lower <= tolerance
+        if not done:
+            for k in cutlass.range_constexpr(3):
+                point[k] = matrices[0, k, 0]*x[0, 0] + matrices[0, k, 1]*x[0, 1]
+            ca = max(0., -dot(delta, point))
+            cb = cutlass.Float32(0)
+            if b_id >= 0:
+                for k in cutlass.range_constexpr(3):
+                    point[k] = matrices[1, k, 0]*x[1, 0] + matrices[1, k, 1]*x[1, 1]
+                cb = max(0., dot(delta, point))
+            det = square + ca*dot(v, v) + cb*(dot(u, u)+ca)
+            cross(n, v, point)
+            da = (dot(point, delta) - cb*dot(delta, u)) / det
+            cross(n, u, point)
+            db = (dot(point, delta) + ca*dot(delta, v)) / det
+            for side in cutlass.range_constexpr(2):
+                shift = min(0.5, max(-0.5, da if side == 0 else db))
+                if side == 0 or b_id >= 0:
+                    x0, x1 = x[side, 0], x[side, 1]
+                    factor = 1.0 / cute.math.sqrt(1.0 + shift*shift)
+                    x[side, 0] = (x0 + shift*x1)*factor
+                    x[side, 1] = (x1 - shift*x0)*factor
+                else:
+                    for k in cutlass.range_constexpr(3):
+                        point[k] = x[1, k] - base[k]
+                    t = min(1., max(0., dot(point, v) / max(dot(v, v), 1e-30) + shift))
+                    for k in cutlass.range_constexpr(3):
+                        x[1, k] = base[k] + t * v[k]
+            upper = _witness_gap(centers, matrices, x, endpoints, delta)
+    return upper, best_lower, done
+
+
+@cute.jit
 def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
-                  feature=None, canonical=None, mesh_support=True):
+                  feature=None, canonical=None, mesh_support=True, face=None):
     from enjade.contact.geometry import closest_triangle, segment_witness, segment_triangle, mesh_simplex, canonical_edge_weights, canonical_mesh_feature
 
     Shapes, Data, Pose, Q = state.shapes, state.data, state.pose, state.positions
     valid = cutlass.Boolean(False)
     if a_id >= 0:
-        valid = Shapes[a_id, 0] == 0 or Shapes[a_id, 0] == 2
+        valid = Shapes[a_id, 0] == 0 or Shapes[a_id, 0] == 2 or Shapes[a_id, 0] == 3
         if b_id >= 0:
-            valid = valid and (Shapes[b_id, 0] == 0 or Shapes[b_id, 0] == 2)
+            valid = valid and (Shapes[b_id, 0] == 0 or Shapes[b_id, 0] == 2 or Shapes[b_id, 0] == 3)
     if valid:
         origin, = local_arrays(1, (3,), cutlass.Float32)
         centers = cute.make_rmem_tensor(cute.make_layout((2, 3)), cutlass.Float32)
         matrices = cute.make_rmem_tensor(cute.make_layout((2, 3, 3)), cutlass.Float32)
         radius, half = local_arrays(2, (2,))
+        second_disk = cutlass.Int32(0)
+        if b_id >= 0:
+            second_disk = 1 if Shapes[b_id, 0] == 3 else 0
+        disks = (1 if Shapes[a_id, 0] == 3 else 0, second_disk)
         # The second set is either a shape or the actual mesh simplex.
         mesh = cute.make_rmem_tensor(cute.make_layout((3, 3)), cutlass.Float32)
         mesh_count = cutlass.Int32(0)
         for k in cutlass.range_constexpr(3):
             origin[k] = Pose[w, Shapes[a_id, 1], k]
-        if b_id < 0:
+        if cutlass.const_expr(face is not None):
+            mesh.store(face.load())
+            mesh_count = 3
+        elif b_id < 0:
             mesh_count = mesh_simplex(state, w, b_id, feature, origin, mesh)
         for side in cutlass.range_constexpr(2):
             shape = a_id if side == 0 else b_id
@@ -137,7 +297,7 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
                 A = cute.make_rmem_tensor(cute.make_layout((3, 3)), cutlass.Float32)
                 pose_matrix(Pose, w, body, A)
                 radius[side] = Data[shape, 12]
-                half[side] = (Data[shape, 13] if Shapes[shape, 0] == 2 else 0.0)
+                half[side] = (Data[shape, 13] if Shapes[shape, 0] >= 2 else 0.0)
                 for i in cutlass.range_constexpr(3):
                     centers[side, i] = Pose[w, body, i] - origin[i]
                     for j in cutlass.range_constexpr(3):
@@ -150,6 +310,7 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
                     centers[side, i] = 0.0
                     for j in cutlass.range_constexpr(3):
                         matrices[side, i, j] = cutlass.Float32(i == j)
+        cylinder = disks[0] + disks[1] > 0
         # ||D||_2^2 <= ||D D^T||_infinity; local variables have length units.
         lipschitz = cutlass.Float32(0)
         scale = cutlass.Float32(0)
@@ -182,13 +343,28 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
         if b_id < 0:
             for k in cutlass.range_constexpr(3):
                 x[1, k] = mesh[0, k]
-            if mesh_count == 3:
+            if mesh_count == 3 or (mesh_count == 2 and cylinder):
+                best_upper = cutlass.Float32(float("inf"))
                 # Face normals and capsule-axis/edge cross products are dual
                 # candidates, never assumed closest. Their support bounds and
                 # feasible witnesses certify each candidate independently.
-                best_upper = cutlass.Float32(cutlass.Float32(float("inf")))
                 ab, ac, axis, base, p0, p1, left, right, radial = local_arrays(9)
-                for candidate in cutlass.range(4):
+                if mesh_count == 2:
+                    # The edge may cross the cap interior. Seed from the
+                    # closest axis point before testing the radial support.
+                    for k in cutlass.range_constexpr(3):
+                        axis[k] = matrices[0, k, 2]
+                        p0[k] = centers[0, k] - half[0] * axis[k]
+                        p1[k] = centers[0, k] + half[0] * axis[k]
+                    segment_witness(p0, p1, leading_slice(mesh, 0), leading_slice(mesh, 1), left, right, centered=True)
+                    delta.store(left.load() - right.load())
+                    best_upper = cute.math.sqrt(dot(delta, delta))
+                    for k in cutlass.range_constexpr(3):
+                        delta[k] = left[k] - centers[0, k]
+                        x[1, k] = right[k]
+                    x[0, 3] = min(half[0], max(-half[0], dot(delta, axis) / max(dot(axis, axis), 1e-30)))
+                # A canonical edge retains just the axis/edge candidate.
+                for candidate in cutlass.range(0 if mesh_count == 3 else 1, 4 if mesh_count == 3 else 2):
                     for k in cutlass.range_constexpr(3):
                         axis[k] = matrices[0, k, 2]
                         ab[k] = mesh[1, k] - mesh[0, k]
@@ -206,11 +382,13 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
                             side_value += normal[k] * (centers[0, k] - mesh[0, k])
                         for k in cutlass.range_constexpr(3):
                             normal[k] *= (1.0 if side_value >= 0 else -1.0) / magnitude
-                        best_lower = update_support(centers, matrices, radius, half, mesh, b_id, normal, best_lower, best_normal)
+                        best_lower = update_support(centers, matrices, radius, half, mesh, b_id, normal, best_lower, best_normal, disks)
                         for k in cutlass.range_constexpr(3):
                             radial[k] = 0.0
                             for i in cutlass.range_constexpr(3):
                                 radial[k] -= matrices[0, i, k] * normal[i]
+                        if cylinder:
+                            radial[2] = 0.
                         radial_length = cute.math.sqrt(dot(radial, radial))
                         for k in cutlass.range_constexpr(3):
                             radial[k] *= radius[0] / max(radial_length, 1e-30)
@@ -220,8 +398,18 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
                                 base[i] += matrices[0, i, k] * radial[k]
                             p0[i], p1[i] = base[i] - half[0] * axis[i], base[i] + half[0] * axis[i]
                         axial = cutlass.Float32(0)
+                        if cylinder and candidate == 0:
+                            # Try the side midpoint before endpoints on a line of minima.
+                            closest_triangle(leading_slice(mesh, 0), leading_slice(mesh, 1), leading_slice(mesh, 2), base, right)
+                            delta.store(base.load() - right.load())
+                            best_upper = cute.math.sqrt(dot(delta, delta))
+                            for k in cutlass.range_constexpr(3):
+                                x[0, k], x[1, k] = radial[k], right[k]
                         if half[0] > 0:
-                            segment_triangle(p0, p1, leading_slice(mesh, 0), leading_slice(mesh, 1), leading_slice(mesh, 2), left, right)
+                            if mesh_count == 2:
+                                segment_witness(p0, p1, leading_slice(mesh, 0), leading_slice(mesh, 1), left, right)
+                            else:
+                                segment_triangle(p0, p1, leading_slice(mesh, 0), leading_slice(mesh, 1), leading_slice(mesh, 2), left, right)
                             for k in cutlass.range_constexpr(3):
                                 delta[k] = left[k] - base[k]
                             axial = min(half[0], max(-half[0], dot(delta, axis) / max(dot(axis, axis), 1e-30)))
@@ -230,7 +418,7 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
                         for k in cutlass.range_constexpr(3):
                             delta[k] = base[k] + axial * axis[k] - right[k]
                         witness_length = cute.math.sqrt(dot(delta, delta))
-                        if witness_length < best_upper:
+                        if witness_length + (tolerance * .125 if cylinder else 0.) < best_upper:
                             best_upper = witness_length
                             x[0, 3] = axial
                             for k in cutlass.range_constexpr(3):
@@ -244,7 +432,7 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
             # Try a tighter certificate on full affine supports first. Leave
             # overlaps and ambiguous separations to the full convex solve.
             trial_upper, trial_lower, certified = _axis_certificate(
-                centers, matrices, radius, half, mesh, b_id, endpoints,
+                centers, matrices, radius, half, mesh, b_id, disks, endpoints,
                 best_normal, best_lower, 0.25 * tolerance,
             )
             # A small witness distance alone does not imply overlap. Keep a
@@ -271,6 +459,8 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
                     if k == 2:
                         x[side, 3] = min(half[side], max(-half[side], y[side, 3] - (1 - 2*side) * step * gradient))
                 if shape >= 0:
+                    if disks[side] != 0:
+                        point[2] = 0.
                     length = cute.math.sqrt(dot(point, point))
                     ratio = min(1.0, radius[side] / max(length, 1e-30))
                     for k in cutlass.range_constexpr(3):
@@ -287,36 +477,70 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
                             out[k] = a[k]
                     for k in cutlass.range_constexpr(3):
                         x[side, k] = out[k]
-            for i in cutlass.range_constexpr(3):
-                for side in cutlass.range_constexpr(2):
-                    endpoints[side, i] = centers[side, i]
-                    for k in cutlass.range_constexpr(3):
-                        endpoints[side, i] += matrices[side, i, k] * x[side, k]
-                    endpoints[side, i] += matrices[side, i, 2] * x[side, 3]
-                delta[i] = endpoints[0, i] - endpoints[1, i]
-            upper = cute.math.sqrt(dot(delta, delta))
+            upper = _witness_gap(centers, matrices, x, endpoints, delta)
             for k in cutlass.range_constexpr(3):
                 normal[k] = delta[k] / max(upper, 1e-30)
-            best_lower = update_support(centers, matrices, radius, half, mesh, b_id, normal, best_lower, best_normal)
+            best_lower = update_support(centers, matrices, radius, half, mesh, b_id, normal, best_lower, best_normal, disks)
             done = upper <= tolerance or (best_lower >= 0 and upper - best_lower <= tolerance)
             next_momentum = (1 + cute.math.sqrt(1 + 4 * momentum * momentum)) * .5
             y.store(x.load() + (x.load() - old.load()) * ((momentum - 1) / next_momentum))
             momentum = next_momentum
             iteration += 1
+        if not done and (disks[0] + disks[1] == 2 or (disks[0] == 1 and mesh_count >= 2)):
+            upper, best_lower, done = _rim_certificate(
+                centers, matrices, radius, half, mesh, b_id, disks, x, endpoints, delta,
+                upper, best_normal, best_lower, tolerance,
+            )
         if not done and b_id >= 0:
             # Near contact the point difference can lose most of its significant
             # bits. Estimate the normal from the separated axes instead. Only
             # the original support gap test can certify a new witness.
             upper, best_lower, done = _axis_certificate(
-                centers, matrices, radius, half, mesh, b_id, endpoints,
-                best_normal, best_lower, tolerance,
+                centers, matrices, radius, half, mesh, b_id, disks, endpoints,
+                best_normal, best_lower, tolerance, refine=True,
             )
         if cutlass.const_expr(mesh_support):
             if not done and b_id < 0:
                 upper, best_lower, done = _axis_certificate(
-                    centers, matrices, radius, half, mesh, b_id, endpoints,
+                    centers, matrices, radius, half, mesh, b_id, disks, endpoints,
                     best_normal, best_lower, tolerance, mesh_count,
                 )
+        # Retain the centered witness of a converged solve. For a cap
+        # parallel to an edge every edge point can attain the same gap.
+        if not done and b_id < 0 and cylinder:
+            # Project the extreme simplex vertex onto the cap disk in
+            # its actual affine metric. The transformed axis need not be
+            # normal to the disk. Keep the full support test for the rim.
+            u, v, axis = local_arrays(3)
+            for k in cutlass.range_constexpr(3):
+                u[k], v[k], axis[k] = matrices[0, k, 0], matrices[0, k, 1], matrices[0, k, 2]
+                delta[k] = centers[0, k] - mesh[0, k]
+            cross(u, v, normal)
+            square = dot(normal, normal)
+            if square > 0:
+                sign = 1. if dot(delta, normal) >= 0 else -1.
+                for k in cutlass.range_constexpr(3):
+                    normal[k] *= sign / cute.math.sqrt(square)
+                axial = -half[0] if dot(normal, axis) > 0 else half[0]
+                best_lower = update_support(centers, matrices, radius, half, mesh, b_id,
+                                            normal, best_lower, best_normal, disks)
+                if best_lower > tolerance:
+                    target = leading_slice(endpoints, 1)
+                    target.store(leading_slice(mesh, 0).load())
+                    for j in cutlass.range_constexpr(1, 3):
+                        vertex = leading_slice(mesh, j)
+                        if dot(vertex, normal) > dot(target, normal):
+                            target.store(vertex.load())
+                    for k in cutlass.range_constexpr(3):
+                        delta[k] = target[k] - centers[0, k] - axial * axis[k]
+                    a = (dot(v, v)*dot(delta, u) - dot(u, v)*dot(delta, v)) / square
+                    b = (dot(u, u)*dot(delta, v) - dot(u, v)*dot(delta, u)) / square
+                    if a*a + b*b <= radius[0]*radius[0]:
+                        for k in cutlass.range_constexpr(3):
+                            endpoints[0, k] = centers[0, k] + axial*axis[k] + a*u[k] + b*v[k]
+                            delta[k] = endpoints[0, k] - target[k]
+                        upper = cute.math.sqrt(dot(delta, delta))
+                        done = upper - best_lower <= tolerance
         if done:
             separated = upper > tolerance or (b_id >= 0 and best_lower > 0.25 * tolerance)
             Result[w, row, 0] = (upper if separated else 0.0)

@@ -4,9 +4,10 @@ from time import perf_counter
 
 import numpy as np
 import pytest
-from cuda.bindings import runtime as cu
-
 from contracts.scenes import solids
+from cuda.bindings import runtime as cu
+from solver_helpers import seed_crack
+
 from enjade import Simulation, SimulationCfg, SolverSettings
 from enjade.common import runtime as gpu
 from enjade.model.scene import cloth
@@ -54,7 +55,7 @@ def probe():
     mixed.step()
     gpu.synchronize()
     start = perf_counter()
-    mixed.topology.cut((.31, .31, .31), (1, 0, 0), material="mpm", gap=0)
+    seed_crack(mixed.topology, (.31, .31, .31), (1, 0, 0), material="mpm", gap=0)
     gpu.synchronize()
     elapsed = (perf_counter() - start) * 1000
     if not mixed.topology.events:

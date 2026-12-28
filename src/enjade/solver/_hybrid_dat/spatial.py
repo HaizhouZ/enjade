@@ -21,8 +21,10 @@ def allocate_rows(rows, *, local, storage=None):
 
 
 def final_row_capacity(model, capacity):
+    from enjade.model.joint_dat import JOINT_ROWS
+
     rigid_vertices = model.data.vertex_body.shape[0] - model.soft_vertex_count
-    joint_rows = sum(42 if joint.kind == "prismatic" else 12 for joint in model.joints)
+    joint_rows = sum(JOINT_ROWS[joint.kind][1] for joint in model.joints)
     return 6 * rigid_vertices + joint_rows + 4 * capacity
 
 

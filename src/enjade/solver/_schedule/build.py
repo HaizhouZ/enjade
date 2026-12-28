@@ -115,7 +115,8 @@ def _bind_solver(batch, local, plane, contact, *, options, fb_kernels) -> DualSt
     owner = DualStateSolve(
         batch.integration, pcg, assembly, joint, local, plane, contact, body,
         dat_max_passes=options.dat_max_passes,
-        joint_dat=options.joint_dat, point_dat=options.point_dat, refinement=options.refinement,
+        joint_dat=options.joint_dat and world.model.mpm is None,
+        point_dat=options.point_dat and world.model.mpm is None, refinement=options.refinement,
         hybrid_dat=options.hybrid_dat_coordinates is not None and not limited,
         mixed_grid_dat=mixed, fb_kernels=fb_kernels,
     )

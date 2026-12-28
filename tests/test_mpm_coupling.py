@@ -1,8 +1,9 @@
 """Independent geometry and end-to-end checks of particle contact."""
 
 import numpy as np
-from contracts.scenes import impact_tet
 import pytest
+from contracts.scenes import impact_tet
+from solver_helpers import apic_spin, seed_crack
 
 from enjade import (
     ContactSettings,
@@ -224,14 +225,7 @@ def angular_terms(x, v, G, mass, spacing):
     """Intrinsic orbital and affine momenta at the next P2G, before contacts."""
     center = np.average(x, axis=-2, weights=mass)
     orbital = np.cross(x - center[..., None, :], mass[:, None] * v).sum(-2)
-    # A trilinear distribution on cell centers followed by equal weights
-    # on the eight corners has diagonal second moment D. The corner term
-    # is h^2/4, independent of the subcell phase.
-    phase = (x / spacing - 0.5) % 1
-    D = spacing**2 * (0.25 + phase * (1 - phase))
-    B = G * D[..., None, :]
-    spin = (B - B.swapaxes(-1, -2))[..., [2, 0, 1], [1, 2, 0]]
-    return orbital, (mass[:, None] * spin).sum(-2)
+    return orbital, apic_spin(x, G, mass, spacing).sum(-2)
 
 
 @pytest.mark.usefixtures("both_transfers")
@@ -308,7 +302,7 @@ def test_cut_preserves_affine_grid_momentum_and_strain_rate(reserve):
         return np.cross(x - 0.3, pv).sum(0)
 
     reference = measure()
-    event = Topology(sim).cut([0.29, 0.30, 0.30], [1, 0, 0], gap=0.014, material="mpm")
+    event = seed_crack(Topology(sim), [0.29, 0.30, 0.30], [1, 0, 0], gap=0.014, material="mpm")
     assert event is not None
     new = sim.world.model.mpm
     observed = measure()
@@ -341,3 +335,27 @@ def test_particle_frontier_preserves_impact(mpm_scenes, monkeypatch):
     reference = run()
     for a, b in zip(actual, reference, strict=True):
         np.testing.assert_allclose(a, b, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("skin_first", [False, True])
+def test_mixed_field_contact(skin_first):
+    """Adding an unrelated skin cannot disable the exposed particle pair."""
+    from dataclasses import replace
+
+    from contracts.scenes import fluid_scene
+
+    from enjade import SceneCfg
+
+    shell = fluid_scene("mixed").mpm["clay"]
+    points = replace(shell, positions=np.array([[.10, .12, .12], [.105, .12, .12]]),
+                     fragments=np.array([1, 2]), surface=None)
+    specs = {"points": points, "skin": shell}
+    if skin_first:
+        specs = dict(reversed(specs.items()))
+    sim = Simulation(SceneCfg(mpm=specs))
+    sim.step()
+    m = sim.world.model.mpm
+    m.check()
+    vx = m.v.numpy()[m.point_ids, 0]
+    assert vx[0] < -.001 and vx[1] > .001, vx
+    np.testing.assert_allclose(vx.sum(), 0., atol=2e-5)

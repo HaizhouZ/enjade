@@ -188,7 +188,7 @@ class World(
     @property
     def has_solid(self):
         """Rigid bodies can have inertia and joints without any mesh vertices."""
-        return bool(self.n or self.model.bodies)
+        return self.model.has_solid
 
     @property
     def response_grid(self):
@@ -283,15 +283,14 @@ class World(
 
     def _validate_initial_overlaps(self, integers, scalars):
         """Run once per shared input template, before capturing any solver work."""
-        from enjade.model.primitive import PrimitiveKind
+        from enjade.model.primitive import ROUND_PRIMITIVES
 
         bodies = self.model.bodies
-        kinds = (PrimitiveKind.SPHERE, PrimitiveKind.CAPSULE)
-        if sum(any(p.kind in kinds for p in b.primitives) for b in bodies) < 2:
+        if sum(any(p.kind in ROUND_PRIMITIVES for p in b.primitives) for b in bodies) < 2:
             return
         # Shape IDs include convex parts even though this check only uses round shapes.
         owners = [(i, j) for i, b in enumerate(bodies)
-                  for j in range(len(b.primitives) + len(b.convex_parts))]
+                  for j in range(len(b.collision_shapes))]
         poses = gpu.tensor([[np.r_[b.translation, b.quaternion] for b in bodies]], dtype=gpu.float32)
         # Row zero counts all hits. Limit host readback to 16 examples.
         hits = gpu.zeros((17, 3), dtype=gpu.int32)
@@ -323,26 +322,38 @@ class World(
         model = self.model
         flags = tensor(model.data.particle_flags, gpu.int32)
         soft = model.soft_vertex_count
-        if model.contact.soft_self_contact or not model.contact.self_contact or not soft:
+        m = model.mpm
+        if not model.contact.self_contact or not soft or (model.contact.soft_self_contact and m is None):
             return flags
-        from enjade.model.mesh import arange
-
-        # Label the material connectivity, including interior tet vertices.
-        # Neither collision proxies nor the serialized particle flags change.
-        parent = arange(soft)
-        kernels = programs().model.preparation
-        stream = gpu.current_stream().native_handle
-        for cells in (model.data.tri_indices, model.data.tet_indices):
-            if len(cells):
-                kernels.components(tensor(cells, gpu.int32).as_cute(1), parent.as_cute(0), stream)
         tagged = flags.clone()
-        kernels.tag_components(parent.as_cute(0), tagged.as_cute(0), stream)
+        if not model.contact.soft_self_contact:
+            from enjade.model.mesh import arange
+
+            # Label the material connectivity, including interior tet vertices.
+            # Neither collision proxies nor the serialized particle flags change.
+            parent = arange(soft)
+            kernels = programs().model.preparation
+            stream = gpu.current_stream().native_handle
+            for cells in (model.data.tri_indices, model.data.tet_indices):
+                if len(cells):
+                    kernels.components(tensor(cells, gpu.int32).as_cute(1), parent.as_cute(0), stream)
+            kernels.tag_components(parent.as_cute(0), tagged.as_cute(0), stream)
+        if m is not None and m.skin_count:
+            # Reserve low component IDs for the grid fields. FEM indices start
+            # at fem_offset. The transfer updates only the free bit each sweep.
+            samples = tagged[model.material_slice("mpm")]
+            labels = m.sample_labels
+            if labels is None:
+                samples.fill_(4)
+            else:
+                samples.copy_((labels.numpy() + 1) << 2)
         return tagged
 
     def _pack_topology(self, header, integers, tri, edge, tri_offsets, tri_inc, component, mask, vertices):
         model = self.model
         data = model.data
         n = self.n
+
         widths = np.asarray([body.soft_contact_width for body in model.bodies], dtype=np.float32)
         return _pack_fields(header, integers, len(header), gpu.int32, (
             (Field.particle_flags, self._contact_flags()),
@@ -471,7 +482,7 @@ class World(
         integers.append(tags.view(-1))
         feature_base = len(model.rest) + edge_count + len(collision_triangles)
         shape_count = sum(
-            len(body.primitives) + len(body.convex_parts) for body in model.bodies
+            len(body.collision_shapes) for body in model.bodies
         )
         if feature_base + shape_count >= 2**31:
             raise ValueError("ContactAlgo feature IDs exceed int32")
@@ -776,14 +787,10 @@ class World(
     @staticmethod
     def _witness_points(poses, owners, local):
         """Evaluate stored local material points without rigidifying affine poses."""
-        selected = poses[owners]
-        if poses.shape[1] == 12:
-            axes = selected[:, 3:].reshape(-1, 3, 3).transpose(0, 2, 1)
-        else:
-            from enjade.model.body_model import rotation
+        from enjade.model.body_model import pose_axes
 
-            axes = np.stack([rotation(p[3:]) for p in selected])
-        return selected[:, :3] + np.einsum("nij,nj->ni", axes, local)
+        selected = poses[owners]
+        return selected[:, :3] + np.einsum("nij,nj->ni", pose_axes(selected), local)
 
     @ordered
     def contact_snapshot(self: World[gpu.Tensor], *, forces_only=False, device="cpu"):
@@ -1048,8 +1055,8 @@ class World(
 
     def _samples(self, name, velocity):
         model = self.model
-        kind = model.assets.get(name) if model.assets else None
-        if kind in ("fluid", "mpm") or (name is None and not self.has_solid):
+        kind, span = model.sample_layout(name)
+        if kind in ("fluid", "mpm"):
             domain = self.mpm if kind == "mpm" else self.flow
             assert domain is not None
             values = domain.v if velocity else domain.x
@@ -1058,7 +1065,7 @@ class World(
             values = self.rod.nodes[:, 12:15] if velocity else self.rod.nodes[:, :3]
         else:
             values = self.velocity if velocity else self.position_data
-        return values[model.sample_slice(name)]
+        return values[span]
 
     def _plan_topology(self, operation, material, *args, **kwargs):
         """Plan against this environment's accepted positions and material history."""
@@ -1066,9 +1073,9 @@ class World(
 
         planners: dict[str, Callable]
         if material == "mpm":
-            planners = {"cut": mpm_cut.plan_cut, "fracture": mpm_cut.plan_fracture}
+            planners = {"fracture": mpm_cut.plan_fracture}
         else:
-            planners = {"cut": fem_cut.plan_cut, "fracture": fem_cut.plan_fracture, "tear": fem_cut.plan_tear}
+            planners = {"fracture": fem_cut.plan_fracture, "tear": fem_cut.plan_tear}
             args = (fem_cut.mesh_region(self), *args)
         return planners[operation](self, *args, **kwargs)
 

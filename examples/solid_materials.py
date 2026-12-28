@@ -253,8 +253,6 @@ def tet(path, plastic):
     sim.enable_graph()
     frames = {"q": [], "face": [], "tip": [], "alpha": []}
     for t in range(99):
-        if t >= 97 and not Topology(sim).cut([0.035 * (t - 96), 0, 0], [1, 0, 0]):
-            raise RuntimeError("Expected a through cut")
         w = sim.worlds[0]
         p = w.positions()
         frames["q"].append(p)

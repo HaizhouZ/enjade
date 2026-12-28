@@ -24,6 +24,10 @@ def install(patch):
         solvers = iter(sim._solvers)
         for w, job, options in zip(sim.worlds, schedule.frames, sim.effective_pcg_options, strict=True):
             assert options.residual_forwarding == sim.pcg_options.residual_forwarding
+            if w.model.bodies:
+                assert w.body_dofs == (12 if sim.pcg_options.affine_bodies else 6)
+                assert options.joint_dat == sim.pcg_options.joint_dat
+                assert options.point_dat == sim.pcg_options.point_dat
             assert w.mesh_budget.concurrent == schedule.width
             assert (w.flow is not None) == (w.model.fluid is not None)
             assert not w.model.strands or w.rod is not None

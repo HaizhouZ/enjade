@@ -1,4 +1,4 @@
-"""Shared blade geometry and conforming simplex subdivision."""
+"""Shared fracture geometry and conforming simplex subdivision."""
 
 from dataclasses import dataclass
 from itertools import combinations
@@ -37,18 +37,18 @@ def _plane(point, normal):
 
 
 def _stroke(p, n, radius, end):
-    """In-plane travel of a disk between two accepted blade samples."""
+    """Extent of a loaded patch in the fracture plane."""
     if end is None:
         return None
     q = np.asarray(end, float)
     if q.shape != (3,) or not np.isfinite(q).all() or not 0 < radius < np.inf:
         raise ValueError(
-            "Blade travel needs a finite endpoint and finite positive radius"
+            "Crack extent needs a finite endpoint and finite positive radius"
         )
     travel = q - p
     length = np.linalg.norm(travel)
     if abs(travel @ n) > 1e-7 * length:
-        raise ValueError("Blade travel must lie in the cutting plane")
+        raise ValueError("Crack extent must lie in the cutting plane")
     return travel - (travel @ n) * n if length else None
 
 
@@ -60,9 +60,22 @@ def _radial(offset, travel):
     return np.linalg.norm(offset, axis=-1)
 
 
-def split(q, cells, p, n, radius, clearance, component=None, travel=None):
+def split(q, cells, p, n, radius, clearance, component=None, travel=None, fixed=None):
     """Bisect crossing edges in a global order for conforming tet faces."""
     dist = (q - p) @ n
+    if cells.shape[1] == 4 and np.isfinite(radius) and component is not None:
+        # Advance by one ring of loaded material elements. A deformed edge
+        # can be longer than its rest spacing even before the first split.
+        incident = component[cells].any(1)
+        side = np.where(dist[cells].sum(1) > 0, 1, -1)
+        shared = np.intersect1d(
+            cells[incident & (side < 0)], cells[incident & (side > 0)]
+        )
+        active = np.zeros(len(q), bool)
+        active[shared] = True
+        if fixed is not None:
+            active &= ~fixed
+        return separate_nodes(cells, side, active)
     dist[abs(dist) < 1e-7] = 0
     if component is not None:
         dist[~component] = 1.0
@@ -172,6 +185,19 @@ def split(q, cells, p, n, radius, clearance, component=None, travel=None):
         split &= (
             _radial((1 - f[:, None]) * q[a] + f[:, None] * q[b] - p, travel) <= radius
         )
+        # A finite crack terminates at prescribed edges, like a loaded tear.
+        if fixed is not None:
+            split &= ~(fixed[a] & fixed[b])
+    return _separate(rows, parents, signed, split, ends, f, cells)
+
+
+def separate_nodes(cells, side, active):
+    ids = np.arange(len(active))
+    return _separate(cells, np.arange(len(cells)), side, active,
+                     np.column_stack((ids, ids)), np.zeros(len(ids)), cells)
+
+
+def _separate(rows, parents, signed, split, ends, f, cells):
     tags = 3 * rows + 1 + split[rows] * signed[:, None]
     unique, inverse = np.unique(tags, return_inverse=True)
     vertices = unique // 3
@@ -185,11 +211,12 @@ def split(q, cells, p, n, radius, clearance, component=None, travel=None):
     basis = np.broadcast_to(
         np.eye(cells.shape[1]), (*rows.shape, cells.shape[1])
     ).copy()
-    if parent:
-        new = triangles[len(intact) :]
+    if len(rows) > len(cells):
+        changed = np.bincount(parents)[parents] > 1
+        new = triangles[changed]
         t = fraction[new, None]
-        old = cells[np.asarray(parent), None, :]
-        basis[len(intact) :] = (1 - t) * (ends[new, 0, None] == old) + t * (
+        old = cells[parents[changed], None, :]
+        basis[changed] = (1 - t) * (ends[new, 0, None] == old) + t * (
             ends[new, 1, None] == old
         )
     return mapping, triangles, basis, lip
@@ -212,29 +239,3 @@ def fracture_score(F, critical_strain, plastic_limit, alpha):
     else:
         score = np.log(s[:, 0]) / limit
     return score, U[:, :, 0]
-
-
-def strand_intersection(q, point, normal, radius, end):
-    """Select the first intersection on the stroke in the accepted pose."""
-    p, n = _plane(point, normal)
-    travel = _stroke(p, n, radius, end)
-    if not radius > 0:
-        raise ValueError("Expected a positive radius")
-    d = (q - p) @ n
-    hits = []
-    for edge in np.flatnonzero((d[1:] * d[:-1] <= 0) & (d[1:] != d[:-1])):
-        t = float(d[edge] / (d[edge] - d[edge + 1]))
-        offset = q[edge] + t * (q[edge + 1] - q[edge]) - p
-        r = _radial(offset, travel)
-        if r <= radius and 0 < edge + t < len(q) - 1:
-            first = 0.0
-            if travel is not None and np.linalg.norm(offset) > radius:
-                unit = travel / np.linalg.norm(travel)
-                along = offset @ unit
-                lateral = offset - along * unit
-                first = along - np.sqrt(max(0.0, radius**2 - lateral @ lateral))
-            hits.append((first, r, int(edge), t))
-    if not hits:
-        return None
-    _, _, edge, t = min(hits)
-    return edge, t

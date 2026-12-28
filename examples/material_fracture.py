@@ -1,4 +1,4 @@
-"""Hybrid DAT load/unload and topological separation of native meshes."""
+"""Hybrid DAT load/unload of native meshes."""
 
 import argparse
 from itertools import permutations
@@ -14,7 +14,6 @@ from enjade import (
     RodMaterial,
     Simulation,
     SimulationCfg,
-    Topology,
 )
 
 
@@ -110,34 +109,6 @@ def experiment(model, axis, force, out):
         alpha=alpha,
         dt=sim.dt,
         fiber_moduli=model.data.tri_materials.numpy()[:, 3:],
-    )
-    # A separate zero-load cut allows independent fragment motion to be
-    # distinguished from elastic recoil. Impart a velocity to the freed half.
-    sim.reset()
-    sim.enable_graph()
-    p = np.zeros(3)
-    p[axis] = q[:, axis].max() * 0.5
-    t = perf_counter()
-    split = Topology(sim).cut(p, np.eye(3)[axis])
-    print(
-        model.name,
-        "cut ms incl. rebuild and capture",
-        (perf_counter() - t) * 1000,
-        flush=True,
-    )
-    w = sim.worlds[0]
-    tri = w.model.data.tri_indices.numpy()
-    q = w.positions()
-    free = q[:, axis] > p[axis]
-    vel = np.zeros_like(q)
-    vel[free, axis] = 0.12
-    w.set_kinematics(q, vel)
-    pos = [q]
-    for _ in range(120):
-        sim.step()
-        pos.append(w.positions())
-    np.savez_compressed(
-        out / (model.name + "-cut.npz"), q=pos, tri=tri, parent=split.parents, dt=sim.dt
     )
 
 

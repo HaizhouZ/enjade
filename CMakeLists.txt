@@ -289,13 +289,14 @@ endif()
 if(NOT SKBUILD)
   set(probe_dir "${CODEGEN_DIR}/unit_probes")
   set(probe_objects "${probe_dir}/probe_0.o" "${probe_dir}/probe_6.o" "${probe_dir}/probe_12.o" "${probe_dir}/row_arena.o")
-  list(APPEND probe_objects "${probe_dir}/box_mesh.o")
+  list(APPEND probe_objects "${probe_dir}/box_mesh.o" "${probe_dir}/shape_distance.o")
   add_custom_command(OUTPUT ${probe_objects}
     COMMAND "${CMAKE_COMMAND}" -E env --modify "PYTHONPATH=path_list_prepend:${CMAKE_SOURCE_DIR}/src"
       ${VERTEX_PYTHON_ENV} "CUTE_DSL_ENABLE_TVM_FFI=0" "${Python_EXECUTABLE}"
       "${CMAKE_SOURCE_DIR}/release/build_probe.py" "${probe_dir}" "${VERTEX_CUDA_ARCH}"
-    DEPENDS release/build_probe.py "${SOURCE_ROOT}/assembly/bsr/runtime.py" "${SOURCE_ROOT}/contact/contact_area.py"
-      "${SOURCE_ROOT}/contact/geometry.py" "${SOURCE_ROOT}/contact/affine_geometry.py"
+    DEPENDS release/build_probe.py "${SOURCE_ROOT}/contact/views.py" "${SOURCE_ROOT}/common/fields.py"
+      "${SOURCE_ROOT}/assembly/bsr/runtime.py" "${SOURCE_ROOT}/contact/contact_area.py"
+      "${SOURCE_ROOT}/contact/geometry.py" "${SOURCE_ROOT}/contact/affine_geometry.py" "${SOURCE_ROOT}/contact/cylinder.py"
     JOB_POOL vertex_build VERBATIM)
   add_library(unit_probes MODULE ${probe_objects})
   add_dependencies(unit_probes host_contracts)

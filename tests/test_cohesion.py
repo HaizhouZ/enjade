@@ -2,7 +2,11 @@
 
 import numpy as np
 import pytest
+from contracts.scenes import INTERFACE_LAW as LAW
+from contracts.scenes import clay_cfg, strand
+from contracts.scenes import sheets as pair
 from scipy.spatial.transform import Rotation
+from solver_helpers import seed_crack, seed_section
 
 from enjade import (
     BondedSheets,
@@ -13,8 +17,6 @@ from enjade import (
     Topology,
 )
 from enjade.solver.rod import CudaRod
-
-from contracts.scenes import INTERFACE_LAW as LAW, clay_cfg, sheets as pair, strand
 
 
 def interface_energy(layer, x):
@@ -117,12 +119,15 @@ def test_layered_shell_rebind_with_rod_and_grid():
     w.set_kinematics(q, w.velocities())
     layer.step(r)
     assert np.min(layer.peak) > 0.003
-    assert editor.cut([0.237, 0.24, 0.22], [1, 0, 0.4], gap=0.0015, material="fem")
+    assert seed_crack(editor, [0.237, 0.24, 0.22], [1, 0, 0.4], gap=0.0015, material="fem")
     layer.step(r)
     assert len(layer.peak) > 2 and np.min(layer.peak) > 0.003
-    for name, px, gap in (("mpm", 0.31, 0), ("rod", 0.25, 0.004)):
+    for name in ("mpm", "rod"):
         before = layer.peak.copy()
-        assert editor.cut([px, 0.31, 0.3], [1, 0, 0], gap=gap, material=name)
+        if name == "rod":
+            assert seed_section(editor, 5, gap=.004)
+        else:
+            assert seed_crack(editor, [.31, .31, .3], [1, 0, 0], gap=0, material=name)
         w = r.simulation.world
         previous = w.force.numpy()
         layer.step(r)
@@ -199,7 +204,7 @@ def test_two_oblique_cuts_conserve_paired_face_fields(material):
         ([0.237, 0.24, 0.22], [1, 0, 0.4]),
         ([0.24, 0.251, 0.22], [0, 1, -0.3]),
     ):
-        assert editor.cut(point, normal, gap=0.0015) is not None
+        assert seed_crack(editor, point, normal, gap=0.0015) is not None
     layer.rebind(sim)
     assert len(layer.area) > len(sim.world.model.data.tri_indices) // 2
     np.testing.assert_allclose(integrated(), original, rtol=1e-11)
@@ -216,7 +221,7 @@ def test_two_oblique_cuts_conserve_paired_face_fields(material):
 def test_remeshed_interface_virtual_work():
     layer = pair()
     sim = Simulation(layer.model, cfg=SimulationCfg(dt=0.00025))
-    assert Topology(sim).cut([0.237, 0.24, 0.22], [1, 0, 0.4], gap=0.0015)
+    assert seed_crack(Topology(sim), [0.237, 0.24, 0.22], [1, 0, 0.4], gap=0.0015)
     layer.rebind(sim)
     # Use a continuous manufactured displacement to check both trace
     # interpolation and the transpose scatter on independently cut faces.
@@ -239,7 +244,7 @@ def test_cuda_assembly_matches_double_query_and_repeats(cut):
     layer = pair()
     sim = Simulation(layer.model, cfg=SimulationCfg(dt=0.00025))
     if cut:
-        assert Topology(sim).cut([0.237, 0.24, 0.22], [1, 0, 0.4], gap=0.0015)
+        assert seed_crack(Topology(sim), [0.237, 0.24, 0.22], [1, 0, 0.4], gap=0.0015)
     layer.rebind(sim)
     w = sim.world
     rng = np.random.default_rng(64)

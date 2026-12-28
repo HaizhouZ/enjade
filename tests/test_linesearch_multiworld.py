@@ -129,19 +129,14 @@ def check_motion(affine):
 def check_limits():
     from solver_helpers import box
 
-    from enjade.model.joints import JointModel
     from enjade.model.scene import Model
 
-    for count in (1, 31):
-        model = Model.mesh([], bodies=[box(center=(0.1 * i, 0, 1)) for i in range(count)])
-        if count > 1:
-            model = model.with_joints([JointModel(i - 1, i, "revolute") for i in range(1, count)])
-        try:
-            Simulation(model, cfg=SimulationCfg(solver=SolverSettings(affine_bodies=True, joint_dat=True)))
-        except ValueError as error:
-            assert ("requires rigid bodies with joints" if count == 1 else "2–30-body") in str(error), error
-        else:
-            raise AssertionError(f"Unsupported body count {count} accepted")
+    cfg = SimulationCfg(solver=SolverSettings(affine_bodies=True, joint_dat=True))
+    single = Simulation(Model.mesh([], bodies=[box()]), cfg=cfg)
+    assert single.capture_run().launch(1).result()["completed"] == 1
+    large = Model.mesh([], bodies=[box(center=(0.1 * i, 0, 1)) for i in range(31)])
+    with pytest.raises(ValueError, match="1–30-body"):
+        Simulation(large, cfg=cfg)
 
 
 def test_linesearch_multiworld():

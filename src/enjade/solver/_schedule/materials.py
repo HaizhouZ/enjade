@@ -52,7 +52,7 @@ def bind_resident(solver):
                     op.contact_inputs, op.data.mpm_weights, *(grid.bonds or (i, f, f, i))),
             settings=(a.cap, a.embedded, a.grid_only, a.surface, a.sparse,
                       a.contact_cap, a.stride, a.bonds),
-            dt=a.dt, grid_only=bool(grid.grid_only),
+            dt=a.dt,
         )
     solver.pcg.bind_resident(operands)
 
@@ -111,7 +111,7 @@ def bind_world(sim, index):
         bind_checkpoint(sim, index, w.flow)
 
 
-def advance_frame(sim, world, solver: SolidFrame | None) -> None:
+def advance_frame(sim, world, solver: SolidFrame | None, fracture=None) -> None:
     """One world clock, shared by eager stepping and both graph recorders."""
     if solver is None:
         world.flow._record()
@@ -119,6 +119,8 @@ def advance_frame(sim, world, solver: SolidFrame | None) -> None:
         solver.advance(sim.sweeps)
     else:
         advance_coupled(sim, world.rod, world.flow, solve=lambda: solver.advance(sim.sweeps))
+    if fracture is not None:
+        fracture()
 
 
 def _solid(sim, rod, run=None, trial=False):
@@ -191,6 +193,7 @@ def advance_coupled(sim, rod, flow, *, solve=None):
     if flow.world is None:
         flow.handle.replay()
         return
+    flow.sync_boundary()
     flow.prev.copy_(flow.now)
     if flow.checkpoint:
         flow.checkpoint.save()

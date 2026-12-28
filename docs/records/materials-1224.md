@@ -46,7 +46,7 @@
 
 `coupling_iterations>1` 使用松弛的分区固定点迭代。每轮恢复步初的流体、固体、接触和塑性历史，用试算冲量推进固体再解水，末轮补回未消耗的反冲。只提交一个物理步。密度 200 kg/m³、边长 0.2 m 的自由薄板在无重力下被 216 个水粒子撞击，入射速度按一步 32 mm 设定。4 和 8 ms 下，取 `relaxation=0.2`，4 轮的相对冲量残差约 3.2%，16 轮约 0.07%。这是固定预算迭代，轻质固体需要单独检查收敛。
 
-`dynamic_topology=True` 使用同步的可编辑边界。两步之间调用 `fluid.cut(point, normal, ...)`、`fluid.fracture(limit)` 或 `fluid.fracture((a, b), directional=True)`，在主机重建固体并重新绑定设备边界。测试覆盖切开薄板后水通过新开口、断裂后继续推进、重放不重复累积塑性。可编辑模式目前不能同时挂轨迹控制器，单步内的连接关系固定。
+`dynamic_topology=True` 使用同步的可编辑边界。两步之间调用 `fluid.fracture(limit)` 或 `fluid.fracture((a, b), directional=True)`，在主机重建固体并重新绑定设备边界。测试覆盖切开薄板后水通过新开口、断裂后继续推进、重放不重复累积塑性。可编辑模式目前不能同时挂轨迹控制器，单步内的连接关系固定。
 
 ## Cosserat 杆
 

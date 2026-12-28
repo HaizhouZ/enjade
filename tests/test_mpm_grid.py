@@ -136,6 +136,15 @@ def grid_options(cfg):
                          solver=SolverSettings(inner=5, residual_forwarding=False))
 
 
+def test_disjoint_particle_stencils(mpm_scenes):
+    cfg = MPMSettings(nodes=16, spacing=.04, boundary=1)
+    x = [[.16, .16, .16], [.36, .36, .36]]
+    m = MPMAlgo(x, .01**3, settings=cfg, material=MPMMaterial())
+    sim = mpm_scenes.Simulation(mpm_scenes.Model.mesh([], mpm=m), cfg=grid_options(cfg))
+    sim.step()
+    assert sim._solvers[0].assembly.grid.layout.numpy()[0] == m.nodes == 2 * 3**3
+
+
 def test_active_capacity_failure(mpm_scenes):
     cfg = MPMSettings(
         nodes=13, spacing=0.05, boundary=1, active_node_capacity=4
@@ -329,3 +338,29 @@ def test_single_worker_covers_compact_grid(mpm_scenes, monkeypatch, both_transfe
         delta = getattr(actual, field).numpy() - getattr(expected, field).numpy()
         assert np.sqrt(np.mean(delta**2)) < rms
         assert np.max(np.abs(delta)) < 30 * rms
+
+
+def test_rigid_cross_block_with_distant_grid():
+    """The compact contact Jacobian and mesh peer words give the same impact."""
+    from solver_helpers import box
+    from enjade import Model, MPMClay, Simulation, SimulationCfg, SolverSettings
+
+    def impact(count, grid=False):
+        bodies = [box(center=(.2, .2, .2))]
+        bodies.extend(box(mode="static", center=(.08 + i % 6 * .06, .34 + i // 6 * .06, .21))
+                      for i in range(count - 2))
+        bodies.append(box(center=(.242, .2, .2)))
+        bodies[-1].velocity[0] = -.6
+        cfg = MPMSettings(nodes=16, spacing=.05, boundary=1, dt=.002, sweeps=5, gravity=(0, 0, 0))
+        m = MPMAlgo([[.59] * 3], .01**3, material=MPMClay(), settings=cfg) if grid else None
+        sim = Simulation(Model.mesh([], bodies=bodies, mpm=m), cfg=SimulationCfg(
+            dt=cfg.dt, sweeps=cfg.sweeps, gravity=cfg.gravity, solver=SolverSettings(inner=6, linesearch=False)))
+        sim.enable_graph()
+        for _ in range(4):
+            sim.step()
+        return sim.world.body_velocity.numpy()[[0, -1]]
+
+    expected = impact(2)
+    assert np.all(expected[:, 0] < -.2)
+    for result in (impact(32), impact(33), impact(2, grid=True)):
+        np.testing.assert_allclose(result, expected, atol=2e-5)

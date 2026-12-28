@@ -3,9 +3,9 @@
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
+from solver_helpers import seed_section
 
-from enjade import CosseratMaterial, CosseratRod
-from enjade import CudaRod
+from enjade import CosseratMaterial, CosseratRod, CudaRod
 
 
 def line():
@@ -186,12 +186,16 @@ def test_rod_mesh_contact():
     assert c.fit_error < 1e-5
 
 
-def test_rod_articulated_contact():
+@pytest.mark.parametrize("kind", ["mesh", "floating", "box", "free"])
+def test_rod_articulated_contact(kind):
     from contracts.scenes import slider
 
     b, j = slider()
     r = CosseratRod(np.linspace([0.14, 0.09, 0.16], [0.14, 0.19, 0.16], 9))
-    c = CudaRod(r, 0.004, obstacles=b, joints=[j], ground=True)
+    if kind in ("box", "free"):
+        from enjade.model.primitive import Primitive
+        b[1].primitives = (Primitive.box([.02]*3),)
+    c = CudaRod(r, 0.004, obstacles=b, joints=[] if kind == "free" else [j], ground=kind == "mesh")
     for _ in range(21):
         c.step()
         c.download()
@@ -275,7 +279,7 @@ def test_off_center_rod_cut_conserves_orbital_and_section_momentum(pins, fractio
     r.v[r.pinned] = r.omega[r.pinned] = 0.0
     r.rest[2, 5] += 0.4
     before = rod_integrals(r)
-    a, b = r.cut(2, fraction, gap=gap)
+    a, b = r._split(2, fraction, gap=gap)
     np.testing.assert_allclose(rod_integrals(a) + rod_integrals(b), before,
                                rtol=1e-12, atol=1e-18)
     np.testing.assert_allclose(b.x[0] - a.x[-1], gap * a.R[-1, :, 2], atol=1e-16)
@@ -291,8 +295,8 @@ def test_off_center_rod_cut_conserves_orbital_and_section_momentum(pins, fractio
 def test_rod_opening_at_clamp_is_rejected():
     r = CosseratRod(line(), pinned=[4])
     with pytest.raises(ValueError, match="pinned"):
-        r.cut(3, 1, gap=0.001)
-    a, b = r.cut(3, 1)
+        r._split(3, 1, gap=0.001)
+    a, b = r._split(3, 1)
     assert a.pinned[-1] and b.pinned[0]
 
 
@@ -312,7 +316,7 @@ def test_repeated_cuts_on_deformed_clamped_strand():
         parent = max(pieces, key=lambda p: len(p.x))
         pieces.remove(parent)
         prior = rod_integrals(parent)
-        a, b = parent.cut(len(parent.length) // 2, fraction, gap=0.0015)
+        a, b = parent._split(len(parent.length) // 2, fraction, gap=0.0015)
         np.testing.assert_allclose(rod_integrals(a) + rod_integrals(b), prior,
                                    rtol=1e-12, atol=1e-18)
         pieces.extend((a, b))
@@ -325,7 +329,7 @@ def test_opening_reversing_clamped_segment_does_not_mutate_parent():
     r = CosseratRod(line(), pinned=[0])
     x = r.x.copy()
     with pytest.raises(ValueError, match="reverses"):
-        r.cut(0, 0.1, gap=0.005)
+        r._split(0, 0.1, gap=0.005)
     np.testing.assert_array_equal(r.x, x)
     assert r.energy() == 0
 
@@ -335,7 +339,7 @@ def test_rejected_load_does_not_reappear_after_cut():
     rod.set_load(gravity=0)
     with pytest.raises(ValueError, match="Nonfinite"):
         rod.set_load(forces=0.001, torques=np.nan)
-    rod.cut(4)
+    seed_section(rod, 4)
     np.testing.assert_array_equal(rod.load.numpy(), 0)
 
 
@@ -402,3 +406,19 @@ def test_section_solver_budgets():
     assert c.chain.mixed and c.work.numpy().dtype == np.float32
     c.step()
     c.download()
+
+
+@pytest.mark.parametrize("geometry", ["mesh", "sphere"])
+@pytest.mark.parametrize("coordinates", ["auto", "unit"])
+def test_rod_body_model(geometry, coordinates):
+    from contracts.scenes import strand
+    from solver_helpers import dat_pair
+
+    from enjade import SceneCfg, Simulation, SimulationCfg, SolverSettings
+
+    scene = SceneCfg(rods={"rope": strand()}, obstacles=(dat_pair(geometry, "mesh")[0],))
+    options = SolverSettings(affine_bodies=False, hybrid_dat_coordinates=coordinates)
+    with pytest.raises(ValueError, match="mesh_hybrid"):
+        Simulation(scene, cfg=SimulationCfg(solver=options))
+    sim = Simulation(scene, cfg=SimulationCfg(solver=SolverSettings.mesh_hybrid()))
+    assert sim.world.body_dofs == 12

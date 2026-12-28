@@ -205,8 +205,8 @@ def joint_rows(anchor, trial, all_modes, joint, frames, status, values, bounds):
     valid = smem.allocate_tensor(cutlass.Int32, cute.make_layout((1,)))
     f, radius, correction = shared_arrays(smem, 3, cutlass.Float64, cute.make_ordered_layout((3, 3), order=(1, 0)))
     residual_buffer = smem.allocate_tensor(cutlass.Float64, cute.make_layout((3,)))
-    parent, child = joint[4 * j], joint[4 * j + 1]
-    slide, first = joint[4 * j + 2] != 0, joint[4 * j + 3]
+    parent, child = joint[6 * j], joint[6 * j + 1]
+    slide, first = joint[6 * j + 2] != 0, joint[6 * j + 3]
     pf, cf = view(frames, (12,), offset=24 * j), view(frames, (12,), offset=24 * j + 12)
     pa, ca = view(anchor, (12,), offset=12 * parent), view(anchor, (12,), offset=12 * child)
     pt, ct = view(trial, (12,), offset=12 * parent), view(trial, (12,), offset=12 * child)
@@ -235,7 +235,7 @@ def joint_rows(anchor, trial, all_modes, joint, frames, status, values, bounds):
             for i in cutlass.range_constexpr(3):
                 transverse[i, t] = inv[i, 0] * net[0] + inv[i, 1] * net[1] + inv[i, 2] * net[2]
         cute.arch.sync_threads()
-        rows = 42 if slide else 12
+        rows = joint[6 * j + 5]
         for entry in cutlass.range(t, rows * 14, cute.arch.block_dim()[0]):
             row, col = entry // 14, entry % 14
             a, rhs = cutlass.Float64(0.0), cutlass.Float64(0.0)
@@ -248,7 +248,8 @@ def joint_rows(anchor, trial, all_modes, joint, frames, status, values, bounds):
                 r = row - 24 if slide else row
                 axis, sign = r % 3, (1 if r % 6 < 3 else -1)
                 point = not slide and r < 6
-                off = 0 if point else 3 + 3 * (r // 6 if slide else 2)
+                # A weld uses the point and all frame axes in storage order.
+                off = 3 * (r // 6) if rows == 24 else (0 if point else 3 + 3 * (r // 6 if slide else 2))
                 pdir, cdir = view(pf, (3,), offset=off), view(cf, (3,), offset=off)
                 residual = sep[axis] if point else attachment(ca, cdir, axis, False) - attachment(pa, pdir, axis, False)
                 if col >= 7:
@@ -709,7 +710,7 @@ def slide_bound(det, pure, mixed, sign, status):
 
 
 @cute.jit
-def jacobi_joint_bound(anchor, trial, frames, joint, p, c, slide, k, sign, status,
+def jacobi_joint_bound(anchor, trial, frames, joint, p, c, slide, rows, k, sign, status,
                        grouped: cutlass.Constexpr):
     """One signed row. Preserve each backend's FP64 summation order."""
     gp, gc, bound = cutlass.Float64(0), cutlass.Float64(0), cutlass.Float64(0)
@@ -752,7 +753,7 @@ def jacobi_joint_bound(anchor, trial, frames, joint, p, c, slide, k, sign, statu
         gp, gc, bound, valid = slide_bound(det, pure, mixed, sign, status)
     else:
         point = not slide and k < 3
-        axis = (k - 2) // 3 if slide else 2
+        axis = (k - 2) // 3 if slide else (k // 3 - 1 if rows == 24 else 2)
         dim = (k - 2) % 3 if slide else k % 3
         offset = 0 if point else 3 + 3 * axis
         parent = _joint_value(anchor, frames, p, pf + offset, dim, point, grouped)
@@ -979,18 +980,8 @@ def joint_tile_slot(column, row):
 
 
 @cute.kernel
-def pack_rigid_rows(local: cute.Tensor, budget: cute.Tensor, count: cute.Tensor,
-                    owners: cute.Tensor, values: cute.Tensor, rhs: cute.Tensor,
-                    n: cutlass.Int32):
-    # Primitive-plane rows have one moving owner, joint rows at most two.
-    row = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
-    if row < count[0]:
-        _pack_rigid_row(local, budget, count, owners, values, rhs, n, row, row)
-
-
-@cute.kernel
-def pack_scalar_rows(local, budget, count, owners, values, rhs, n, keys):
-    """Convert dense ordered rows or signed endpoint pairs to the unit LP."""
+def pack_scalar_rows(local, budget, count, owners, values, rhs, n, ids, keys):
+    """Convert normalized rigid pairs or signed endpoint pairs to the unit LP."""
     start = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
     for src in cutlass.range(start, count[0], 128 * cute.arch.grid_dim()[0]):
         if n > 0:
@@ -1000,21 +991,22 @@ def pack_scalar_rows(local, budget, count, owners, values, rhs, n, keys):
             for i in cutlass.range(count[0]):
                 other = keys[2*i]
                 row += cutlass.Int32(other < kind or (other == kind and keys[2*i + 1] < key))
-            _pack_rigid_row(local, budget, count, owners, values, rhs, n, src, row)
+            _pack_rigid_row(local, budget, count, owners, values, rhs, ids, src, row)
         else:
             a, b = local[2 * src], local[2 * src + 1]
             magnitude = cutlass.Float64(max(1e-30, max(abs(a), abs(b))))
             _write_scalar_row(count, owners, values, rhs, src, cutlass.Float64(budget[src]) / magnitude,
-                              keys[2 * src], keys[2 * src + 1],
+                              ids[2 * src], ids[2 * src + 1],
                               cutlass.Float64(a) / magnitude, cutlass.Float64(b) / magnitude)
 
 
 @cute.jit
-def _pack_rigid_row(local, budget, count, owners, values, rhs, n, src, row):
+def _pack_rigid_row(local, budget, count, owners, values, rhs, ids, src, row):
     left, right = cutlass.Int32(0), cutlass.Int32(0)
     a, b = cutlass.Float64(0), cutlass.Float64(0)
-    for j in cutlass.range(n):
-        v = local[(src >> 5) * (n * 32) + joint_tile_slot(j, src)]
+    for h in cutlass.range_constexpr(2):
+        j = ids[2 * src + h]
+        v = local[(src >> 5) * 64 + joint_tile_slot(h, src)]
         if v != 0:
             if a == 0:
                 left, a = j, cutlass.Float64(v)

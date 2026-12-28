@@ -128,13 +128,19 @@ def _overlap(win, b):
 @cute.kernel
 def _swept(prev: cute.Tensor, now: cute.Tensor, tri: cute.Tensor, tree: cute.Tensor,
            leaf: cute.Tensor, control: cute.Tensor, bounds: cute.Tensor, order: cute.Tensor,
+           sample: cute.Tensor, membership: cute.Tensor,
            nx: c.Int32, ny: c.Int32, nz: c.Int32, h: c.Float32, margin: c.Float32, workers: c.Int32):
     # Inclusive MAC indices. Keep the same Morton leaf order as solid VT.
     tid = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
     if control[0] != 0:
         for i in range(tid, cute.size(leaf), workers * 128):
             prim = tree[4 * leaf[i] + 3]
-            order[2 * i], order[2 * i + 1] = prim, i
+            face = prim
+            if cute.size(sample) > 0:
+                slot = sample[prim]
+                if slot >= 0 and membership[slot] <= 0:
+                    face = c.Int32(-1)
+            order[2 * i], order[2 * i + 1] = face, i
             for k in c.range_constexpr(3):
                 lo, hi = triangle_interval(prev, now, tri, prim, k)
                 last = c.Float32((nx, ny, nz)[k] - 1)
@@ -197,7 +203,8 @@ def _visit(s, work, at, mesh, win, ee: c.Constexpr, box: c.Constexpr):
         prim = work[at + 3]
         node = work[at + 7]
         if c.const_expr(mesh is None):
-            _emit_cells(s, win, leaf, prim)
+            if prim >= 0:
+                _emit_cells(s, win, leaf, prim)
         elif c.const_expr(ee):
             if node <= own:
                 if c.const_expr(nodes is not None):

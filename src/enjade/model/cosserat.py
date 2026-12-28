@@ -146,7 +146,7 @@ class CosseratRod:
     def energy(self):
         return 0.5 * np.sum(self.length[:, None] * self.stiffness * self.strain() ** 2)
 
-    def cut(self, edge, fraction=0.5, *, gap=0.0):
+    def _split(self, edge, fraction=0.5, *, gap=0.0):
         """Return two independently simulatable strands at the current state.
 
         The cut creates coincident sections before opening the optional gap.
@@ -269,7 +269,7 @@ class CosseratRod:
         if not np.isfinite(critical_strain) or critical_strain <= 0:
             raise ValueError("Expected a positive tensile failure strain")
         value, edge = self._peak_tension()
-        return self.cut(edge, gap=gap) if value > critical_strain else None
+        return self._split(edge, gap=gap) if value > critical_strain else None
 
     def _peak_tension(self):
         strain = self.strain()

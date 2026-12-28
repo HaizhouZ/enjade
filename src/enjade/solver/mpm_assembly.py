@@ -78,8 +78,8 @@ def _mark_support(a, tid, step):
             v = a.inputs[slot * a.stride + (lane % 16) // 4].bitcast(cutlass.Int32)
             part, idx = lane % 4, cutlass.Int32(-1)
             if v >= rigid:
-                if part < 2:
-                    idx = soft + 2 * a.ints[a.ints[Field.vertex_body] + v] + part
+                if part < a.width // 3:
+                    idx = soft + (a.width // 3) * a.ints[a.ints[Field.vertex_body] + v] + part
             elif v >= first:
                 if part == 0:
                     idx = grid + v - first
@@ -231,8 +231,8 @@ def _stable_tangent(a, i, cell):
                 cute.arch.atomic_add(a.rhs.iterator + 3 * right + j, force)
                 for b in cutlass.range_constexpr(3):
                     value = u[j] * u[b] + (diagonal if cutlass.const_expr(j == b) else 0.0)
-                    cute.arch.atomic_add(a.inv.iterator + 18 * left + 6 * j + 3 + b, value)
-                    cute.arch.atomic_add(a.inv.iterator + 18 * right + 6 * j + 3 + b, value)
+                    cute.arch.atomic_add(a.inv.iterator + a.width * (3 * left + j) + 3 + b, value)
+                    cute.arch.atomic_add(a.inv.iterator + a.width * (3 * right + j) + 3 + b, value)
 
 
 @cute.jit
@@ -261,7 +261,7 @@ def _surface(a, tid, step):
                     for k in cutlass.range_constexpr(3):
                         index = (0, 1, 2, 1, 3, 4, 2, 4, 5)[3 * j + k]
                         value = total * total * a.inputs[base + 11 + index]
-                        cute.arch.atomic_add(a.inv.iterator + 18 * row + 6 * j + 3 + k, value)
+                        cute.arch.atomic_add(a.inv.iterator + a.width * (3 * row + j) + 3 + k, value)
 
 
 @cute.jit
@@ -292,13 +292,13 @@ def _ligament(a, tid, step):
                         cute.arch.atomic_add(a.rhs.iterator + 3 * row + b, n[b] * force * w)
                         for c in cutlass.range_constexpr(3):
                             h = (stiffness - t) * n[b] * n[c] + (t if cutlass.const_expr(b == c) else 0.0)
-                            cute.arch.atomic_add(a.inv.iterator + 18 * row + 6 * b + 3 + c, w * w * h)
+                            cute.arch.atomic_add(a.inv.iterator + a.width * (3 * row + b) + 3 + c, w * w * h)
         e += step
 
 
 @cute.kernel
 def _assemble(stage: cutlass.Constexpr, workers: cutlass.Int32,
-              n: cutlass.Int32, cap: cutlass.Int32, total: cutlass.Int32, grid_only: cutlass.Int32,
+              n: cutlass.Int32, cap: cutlass.Int32, total: cutlass.Int32, width: cutlass.Int32, grid_only: cutlass.Int32,
               sparse: cutlass.Int32, h: cutlass.Float32, dt: cutlass.Float32,
               ids: cute.Tensor, mapping: cute.Tensor, layout: cute.Tensor,
               ints: cute.Tensor, status: cute.Tensor, diagnostic: cute.Tensor,
@@ -316,7 +316,7 @@ def _assemble(stage: cutlass.Constexpr, workers: cutlass.Int32,
               scan: cute.Tensor, ends: cute.Tensor, law: cute.Tensor,
               axis: cute.Tensor, live_bonds: cute.Tensor):
     a = assemble.arguments(
-        stage, workers, n, cap, total, grid_only, sparse, h, dt, ids, mapping, layout, ints, status, diagnostic,
+        stage, workers, n, cap, total, width, grid_only, sparse, h, dt, ids, mapping, layout, ints, status, diagnostic,
         rows, meta, coeff, scalars, param, centers, pos, grid_v, loaded, inv, rhs, bulk,
         cells, tangent, control, slots, mapped, inputs, weights, surface, contact_cap,
         stride, embedded, planes, plane_pitch, words, bits, active, fem_rows, fem_cols,
@@ -334,7 +334,7 @@ def _assemble(stage: cutlass.Constexpr, workers: cutlass.Int32,
             for j in cutlass.range_constexpr(3):
                 rhs[3 * i + j] = m * (scalars[ints[Field.inertia] + 3 * i + j] - pos[3 * i + j])
                 for k in cutlass.range_constexpr(3):
-                    inv[18 * i + 6 * j + 3 + k] = m if cutlass.const_expr(j == k) else 0.0
+                    inv[width * (3 * i + j) + 3 + k] = m if cutlass.const_expr(j == k) else 0.0
     elif cutlass.const_expr(stage == 2):
         for i in range(tid, layout[0], step):
             cell = cells[9 * i]
@@ -346,7 +346,7 @@ def _assemble(stage: cutlass.Constexpr, workers: cutlass.Int32,
         for i in range(tid, layout[0], step):
             free = (ints[ints[Field.particle_flags] + i] & 1) != 0
             for j in cutlass.range_constexpr(3):
-                value = inv[18 * i + 7 * j + 3]
+                value = inv[width * (3 * i + j) + j + 3]
                 if free and (not (value > 0.0) or not cute.math.isfinite(value)):
                     cute.arch.atomic_or(diagnostic.iterator, cutlass.Int32(1))
                 bulk[3 * i + j] = value if free else 0.0

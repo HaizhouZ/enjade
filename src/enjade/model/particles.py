@@ -8,6 +8,7 @@ from math import isfinite
 from typing import TYPE_CHECKING, Callable
 
 import cuda.bindings.driver as cuda
+import numpy as np
 from cutlass import cute
 from typing_extensions import disjoint_base
 
@@ -16,7 +17,7 @@ from enjade.common import runtime as gpu
 from enjade.common.state import Lifetime, StateRecord
 
 if TYPE_CHECKING:
-    from enjade.model.mpm_ligament import Ligament
+    from enjade.model.mpm_ligament import ContactFracture, Ligament
     from enjade.solver._schedule.policy import MeshBudget
     from enjade.solver.mpm_grid import StableReturn
 
@@ -93,6 +94,9 @@ class MPMClay(MPMMaterial):
             raise ValueError("Clay requires a positive log strain limit")
 
 
+PLASTIC_LAWS = (MPMSand, MPMSnow, MPMClay)
+
+
 @dataclass(frozen=True)
 class MPMSettings:
     nodes: int = 32
@@ -153,7 +157,16 @@ class MPMSettings:
             raise ValueError("Invalid grid scale, time step or gravity")
 
 
-def refine_surface(vertices, triangles, spacing, nodes):
+def particle_shells(radius):
+    """Closed octahedra at the particle contact radius, in particle order."""
+    directions = np.vstack((np.eye(3), -np.eye(3)))
+    faces = np.array([[0, 1, 2], [1, 3, 2], [3, 4, 2], [4, 0, 2],
+                      [1, 0, 5], [3, 1, 5], [4, 3, 5], [0, 4, 5]], np.int32)
+    indices = faces + 6 * np.arange(len(radius), dtype=np.int32)[:, None, None]
+    return (directions * radius[:, None, None]).reshape(-1, 3), indices.reshape(-1, 3)
+
+
+def refine_surface(vertices, triangles, spacing, nodes, labels):
     """Subdivide on the GPU and validate the resulting edge lengths."""
     from enjade.common import prepare as device
     from enjade.model.mesh import SurfaceTopologyAlgo
@@ -192,7 +205,7 @@ def refine_surface(vertices, triangles, spacing, nodes):
         if invalid:
             raise ValueError("Require a closed manifold elastic collision surface")
         if not split:
-            return vertices, triangles
+            return vertices, triangles, labels
         # Each triangle has three half-edges; each closed-manifold edge has two.
         edges = 3 * len(triangles) // 2
         fields.output_positions = gpu.empty((len(vertices) + edges, 3))
@@ -207,6 +220,11 @@ def refine_surface(vertices, triangles, spacing, nodes):
             fields.inverse.as_cute(0),
             cuda.CUstream(gpu.current_stream().cuda_stream),
         )
+        if labels is not None:
+            from enjade.model.mesh import concatenate, gather
+
+            endpoints = gather(fields.keys.view("int32"), fields.representatives[:edges])
+            labels = concatenate([labels, gather(labels, endpoints[:, 0])])
         vertices, triangles = fields.output_positions, fields.output_triangles
 
 
@@ -247,9 +265,10 @@ class MPMAlgo(
     coefficients: gpu.Tensor | None
     settings: MPMSettings
     fields: int
-    fragment_count: int
+    _fragment_count: int
     material_reference: gpu.Tensor
-    ligament: Ligament | None
+    _ligament: Ligament | None
+    fracture: ContactFracture | None = None
     labels: gpu.Tensor | None
     skin_labels: gpu.Tensor | None
     parameters: gpu.Tensor
@@ -273,6 +292,10 @@ class MPMAlgo(
     occupied_bins: int
     report: Callable
     embedding_state: MPMEmbeddingAlgo
+    point_ids: np.ndarray | None = None
+    # Particle interval and original vertex count of each named proxy.
+    # Refinement appends vertices without changing these ranges.
+    skin_ranges: tuple = ()
     particle_contacts: bool
     nodes: int
     surface: int
@@ -328,7 +351,7 @@ class MPMAlgo(
         if (sum(size for size, _ in self.regions) != n or
                 any(size <= 0 or not isinstance(law, MPMMaterial) for size, law in self.regions)):
             raise ValueError("Material regions must partition the particles")
-        self.is_plastic = any(isinstance(law, (MPMSand, MPMSnow, MPMClay)) for _, law in self.regions)
+        self.is_plastic = any(isinstance(law, PLASTIC_LAWS) for _, law in self.regions)
         self.coefficients = None
         if len(self.regions) > 1:
             import numpy as np
@@ -427,6 +450,88 @@ class MPMAlgo(
         self.attached = False
         self.steps = 0
 
+    @property
+    def fragment_count(self):
+        if self.fracture is not None:
+            return self.fracture.fragments()
+        return self._fragment_count
+
+    @fragment_count.setter
+    def fragment_count(self, value):
+        self._fragment_count = value
+
+    @property
+    def ligament(self):
+        if self.fracture is not None:
+            return self.fracture.links(self)
+        return self._ligament
+
+    @ligament.setter
+    def ligament(self, value):
+        self._ligament = value
+
+    @property
+    def point_count(self):
+        """Exposed particles occupy the prefix of the contact samples."""
+        if self.particle_contacts:
+            return len(self.x)
+        return 0 if self.point_ids is None else len(self.point_ids)
+
+    @property
+    def skin_count(self):
+        return self.surface - self.point_count
+
+    @property
+    def sample_labels(self):
+        return self.skin_labels if self.skin_count else self.labels
+
+    @property
+    def point_fields(self):
+        """Inter-field contact uses labels in contact order, not particle order."""
+        if self.point_count and self.fields > 1:
+            return self.sample_labels[:self.point_count]
+        return None
+
+    def particle_sample_map(self):
+        if self.point_ids is None:
+            return self.status[:0]
+        lookup = np.full(len(self.x), -1, np.int32)
+        lookup[self.point_ids] = np.arange(len(self.point_ids))
+        return gpu.tensor(lookup)
+
+    @property
+    def continuous_embedding(self):
+        option = self.settings.continuous_embedding
+        return bool(self.point_count) if option is None else option
+
+    def validate_samples(self, particle_contacts, surface):
+        """Validate exposed samples independently of domain-wide plastic history."""
+        ids = self.point_ids
+        if ids is not None:
+            if (particle_contacts or ids.ndim != 1 or ids.dtype.kind not in "iu"
+                    or not 0 < len(ids) < surface or ids[0] < 0 or ids[-1] >= len(self.x)
+                    or np.any(ids[1:] <= ids[:-1])):
+                raise ValueError("Invalid MPM particle sample IDs")
+        if self.skin_ranges:
+            last = total = vertices = 0
+            for first, stop, count in self.skin_ranges:
+                if not last <= first < stop <= len(self.x) or count <= 0:
+                    raise ValueError("Invalid MPM proxy range")
+                if self.fracture is None and ids is not None and ids.searchsorted(first) != ids.searchsorted(stop):
+                    raise ValueError("Overlapping MPM proxy and particle ownership")
+                total += stop - first
+                vertices += count
+                last = stop
+            exposed = 0 if ids is None else len(ids)
+            if self.fracture is not None:
+                exposed -= total
+            if particle_contacts or total + exposed != len(self.x) or vertices + exposed > surface:
+                raise ValueError("Incomplete MPM proxy ownership")
+        if particle_contacts or ids is not None:
+            if self.settings.continuous_embedding is False:
+                raise ValueError("MPM particle contacts require continuous_embedding=True or None "
+                                 "to preserve the point force moment arm")
+
     def allocate_particles(self, n, cells, nodes, *, plastic=False):
         self.accumulated = gpu.zeros(n)
         self.parameters = gpu.empty((4,), dtype="float32")
@@ -437,7 +542,7 @@ class MPMAlgo(
             self.plastic_volume = gpu.ones((n,), dtype="float32")
         self.centers = gpu.zeros((cells, 23), dtype="float32")
         self.loaded = gpu.empty((cells, 14), dtype="float32")
-        self.grid_mass = gpu.empty((nodes,), dtype="float32")
+        self.grid_mass = gpu.zeros((nodes,), dtype="float32")
         self.target = gpu.empty((nodes, 3), dtype="float32")
         self.grid_v = gpu.empty((nodes, 3), dtype="float32")
         self.status = gpu.zeros((1,), dtype="int32")
@@ -451,14 +556,16 @@ class MPMAlgo(
         for key in self._reset_fields():
             yield getattr(self, key), getattr(self, "initial_" + key)
 
-    def _copy_material(self, x, v, fragments=None, *, affine=None, initial=False):
+    def _copy_material(self, x, v, fragments=None, *, affine=None, initial=False, settings=None):
         """Copy constitutive history to both live and reset buffers of a new layout."""
         preserve = fragments is None
         if preserve and self.labels is not None:
             fragments = self.labels.numpy()
         other = MPMAlgo(x, self.volume, v, material=self.material,
-                        settings=self.settings, fragments=fragments, regions=self.regions)
+                        settings=settings or self.settings, fragments=fragments, regions=self.regions)
         other.skin_labels = self.skin_labels
+        other.point_ids = self.point_ids
+        other.skin_ranges = self.skin_ranges
         other.material_reference = self.material_reference
         if preserve:
             other.ligament = self.ligament

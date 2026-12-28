@@ -32,16 +32,18 @@ class MPMAssemblyAlgo(AssemblyAlgo):
     def __init__(self, integration, *, world, **kwargs):
         super().__init__(integration, world=world, **kwargs)
         self.mpm = m = world.model.mpm
-        self.surface_positions = world.position_data[m.nodes : m.fem_offset]
+        self.surface_positions = world.position_data[world.model.material_slice("mpm")]
         cfg = m.settings
         size = m.nodes
         grid_n = cfg.nodes**3 * m.fields
         self.data.solver_soft = size + m.fem_count
-        nodes = self.data.solver_soft + 2 * self.data.bodies
+        width = self.data.body_dofs
+        parts = width // 3
+        nodes = self.data.solver_soft + parts * self.data.bodies
         grid_only = nodes == size
         capacity, bits_shape, self.grid_words = world.mesh_budget.grid_storage(
             m, self.data.bodies, len(self.material.columns), self.local.cap,
-            self.plane is not None and self.plane.table.shape[1],
+            self.plane is not None and self.plane.table.shape[1], parts,
         )
         self._allocate_bsr(nodes, capacity, 9 * capacity)
         self.data.solution = gpu.zeros((nodes, 3, 1))
@@ -63,25 +65,30 @@ class MPMAssemblyAlgo(AssemblyAlgo):
         self.numeric_workers = 0 if grid_only else budget.workers(nodes, 16)
         if not grid_only:
             self.call_numeric = gpu.BoundLaunch(
-                kernels.numeric,
-                *self._body_inputs(),
-                self.body.trial.as_cute(2),
+                kernels.numeric(width),
+                *self._body_inputs(contacts=False),
+                self.body.diagonal.as_cute(5) if width == 12 else None,
+                self.body.rhs.as_cute(2) if width == 12 else None,
+                self.body.basis.as_cute(3) if width == 12 else None,
                 *self._joint_inputs(),
                 self.data.factors.as_cute(1),
                 self.grid.grid_ids.as_cute(0),
                 self.grid.layout.as_cute(0),
                 self.material.pairs.as_cute(1),
+                self.material.pair_rows.as_cute(0),
                 self.material.contributions.as_cute(0),
                 self.material.sources.as_cute(0),
                 self.mpm.embedding_state.ids.as_cute(1),
                 self.mpm.status.as_cute(0),
-                self.analytic_collision, self.data.soft, self.local.plan.tri_count,
+                self.data.soft, self.local.plan.tri_count,
                 self.numeric_workers,
             )
             history, contact_inputs = self.contact_history, self.contact_inputs
             assert history is not None and contact_inputs is not None
             self.call_grid_contact = gpu.BoundLaunch(
-                kernels.contact,
+                kernels.contact(width),
+                self.body.basis.as_cute(3) if width == 12 else None,
+                self.body.points.as_cute(2) if width == 12 else None,
                 self.body.trial.as_cute(2),
                 history.control.as_cute(1),
                 history.data.as_cute(2),
@@ -128,9 +135,7 @@ class MPMAssemblyAlgo(AssemblyAlgo):
         )
         # A particle receives its accepted velocity from this same four-node
         # map. Reproduce all three coordinates to avoid a spurious moment arm.
-        continuous = cfg.continuous_embedding
-        if continuous is None:
-            continuous = m.particle_contacts
+        continuous = m.continuous_embedding
         self.continuous_embedding = continuous
 
         def embedding():
@@ -142,7 +147,7 @@ class MPMAssemblyAlgo(AssemblyAlgo):
                 cuda.CUstream(gpu.current_stream().cuda_stream))
         from enjade.solver.mpm_grid import SolidGrid, SparseTransfer
 
-        if not m.particle_contacts and m.fields > 1 and (
+        if m.skin_count and m.fields > 1 and (
             m.skin_labels is None or m.skin_labels.shape != (m.surface,)
         ):
             raise ValueError("Missing fragment association for the material skin")
@@ -177,4 +182,4 @@ class MPMAssemblyAlgo(AssemblyAlgo):
     def compact_body_bulk(self):
         programs().model.mpm_solver.compact_body_bulk(
             self.data.bulk_diagonal.as_cute(1), self.grid.layout.as_cute(0),
-            self.data.soft, self.data.bodies, cuda.CUstream(gpu.current_stream().cuda_stream))
+            self.data.soft, self.data.body_dofs * self.data.bodies, cuda.CUstream(gpu.current_stream().cuda_stream))

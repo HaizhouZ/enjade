@@ -48,7 +48,7 @@ def _complete_plane(layout, prediction, position, vertex, world, live_planes, po
     planes = cute.size(arg_plane_table, mode=[1])
     live_planes[0] = 0
     eligible = cutlass.Boolean(cutlass.Int32(layout[Field.collision_vertex_mask]) == 0
-        or cutlass.Int32(I[world, cutlass.Int32(layout[Field.collision_vertex_mask]) + vertex]) != 0)
+        or cutlass.Int32(I[world, cutlass.Int32(layout[Field.collision_vertex_mask]) + vertex]) > 0)
     shape = cutlass.Int32(-1)
     if cutlass.const_expr(Pose is not None):
         meta = cutlass.Int32(I[world, Field.shape_geometry])
@@ -136,7 +136,7 @@ def _complete_plane(layout, prediction, position, vertex, world, live_planes, po
                 dist += cutlass.Float32(table[world, plane, k]) * current_position
             contact_eligible = (
                 cutlass.Int32(layout[Field.collision_vertex_mask]) == 0
-                or cutlass.Int32(I[world, cutlass.Int32(layout[Field.collision_vertex_mask]) + vertex]) != 0
+                or cutlass.Int32(I[world, cutlass.Int32(layout[Field.collision_vertex_mask]) + vertex]) > 0
             )
             if cutlass.const_expr(Pose is not None):
                 contact_eligible = sample_live

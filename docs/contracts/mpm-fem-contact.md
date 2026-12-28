@@ -3,26 +3,26 @@
 2026-10-06 user explicitly selects the existing FEM/rigid-contact path. This replaces the unimplemented independent collider proposal.
 
 1. Particle unload supplies grid nodal mass/momentum and one-point hexahedral material moments. Preserve the eight-node incremental potential; do not replace cells with tetrahedra.
-2. Elastic materials use a supplied closed material surface as their collision representation, with no added particle mass or membrane stiffness. By default each skin sample uses bilinear displacement interpolation on the nearest Cartesian cell face, with exactly four grid corners. Preserve its initial geometric offset from that face; do not snap the material surface to a voxel boundary. Hold this binding fixed during the physical step. The constructor subdivides the supplied surface until its longest edge is no larger than the grid spacing. Topology remains fixed during each step. Explicit [cut and fracture events](../records/solid-fracture.md) can replace supported meshes between steps.
+2. Materials can use a supplied closed surface as their collision representation, with no added particle mass or membrane stiffness. By default each skin sample uses bilinear displacement interpolation on the nearest Cartesian cell face, with exactly four grid corners. Preserve its initial geometric offset from that face; do not snap the material surface to a voxel boundary. Hold this binding fixed during the physical step. The constructor subdivides the supplied surface until its longest edge is no larger than the grid spacing. Topology remains fixed during each step. Explicit [cut and fracture events](../records/solid-fracture.md) can replace supported meshes between steps.
 3. Existing LocalPCG owns the joint solve, native normal complementarity, rigid DOFs and solid friction. The MPM operator contributes bulk gradient/tangent and eliminates the dependent collision vertices using the interpolation and its transpose. Contact work and cross-body terms must satisfy the same adjoint map. No independent velocity/position projection is added.
 4. Existing DAT owns feasible geometry. In explicit mesh Hybrid DAT with stable solids and local_dat enabled, expand each endpoint inequality over its embedded grid nodes, merge repeated columns, and lift accepted nodal motion back to samples. For supported grid contacts, MeshBudget determines the need for local DAT from the topology independently of the requested acceptance mode. Default auto and explicit unit both select nodal acceptance. Reject scalar or grouped requests during configuration, including world replacement. Plane-only or inter-field limits can still use scalar verification without mesh constraints. Rod bundles use the same admission rule and retain section constraints. Analytic proxies have a separate binding. Independent surface truncation is forbidden. Dynamic body factors remain in the existing joint feasible-acceptance constraints.
 5. Load the accepted grid gradient into particle material history; retain accepted contact samples, independent FEM and rigid state. In particle-contact mode, publish the accepted sample as particle position. The default transfer uses its displacement divided by dt as particle velocity. Check the published position against the transfer domain. For stable explicit elastic surfaces use trilinear grid advection for interior particles and center gradients for history. The grid itself resets at the next unload. Failed determinant/contact checks terminate the step; no silent fallback.
 
 The coupled operator, DAT embedding invariant, dynamic reaction/friction and full drop trajectory are required acceptance checks. Existing cloth/FEM scenes without this component must retain their current path and results.
 
-Current interface: one MPM solid with a supplied closed material surface, or a plastic solid with dependent particle contact samples; optional independent FEM and existing BodyModel objects. Native articulated joints may be supplied alongside the body list, using body-local IDs. Their constraints, drives and state remain owned by the existing joint component and participate in the same joint solve. Analytic planes and mesh contacts use the shared complementarity path. RF is not exposed by this bridge. All quantities are SI.
+One MPM domain may include named materials with closed surfaces and materials with particle samples. Each surface belongs to one field. A single velocity field exchanges momentum through the grid, so it generates no internal mesh pairs. When FEM or rigid geometry shares the world, the common contact filter checks field ownership. Distinct fracture fields remain eligible for contact. Native articulated joints may be supplied alongside the body list, using body-local IDs. Their constraints, drives and state remain owned by the existing joint component and participate in the same joint solve. Analytic planes and mesh contacts use the shared complementarity path. RF is not exposed by this bridge. All quantities are SI.
 
 An optional independent metre-unit shell or tetrahedral FEM Model contributes its existing mass, materials and pins to the same solve. Its vertices retain independent DAT ownership; only dependent surface rows are eliminated.
 
 Stable solid trial cells allow signed determinants. Repair singular or reflected particle histories before unload and after load, preserving plastic history for that step.
 
-For sand, clay and snow, omitting the material surface selects particle-sampled contact: one dependent vertex per particle and no MPM collision triangles/edges. Existing FEM/rigid surfaces supply the triangle side of contact. Particle samples require four continuous tetrahedral weights. Face interpolation would offset their force application point. Both skin and particle maps use the exact adjoint and shared DAT ownership. Particle contact thickness is the configured radius ratio times the cube root of rest volume for both response and DAT. Publish the accepted samples as particle positions and derive particle velocity from their accepted displacement divided by dt; center-based gradient and material-history loading remain unchanged. This intentionally replaces composite position interpolation; it does not claim equivalence to the original particle advection. Elastic materials still require their explicit closed surface.
+For any solid MPM law, omitting the material surface selects particle-sampled contact: one dependent vertex per particle and no MPM collision triangles/edges. Existing FEM/rigid surfaces supply the triangle side of contact. Particle samples require four continuous tetrahedral weights. Face interpolation would offset their force application point. Both skin and particle maps use the exact adjoint and shared DAT ownership. Particle contact thickness is the configured radius ratio times the cube root of rest volume for both response and DAT. Publish the accepted samples as particle positions and derive particle velocity from their accepted displacement divided by dt; center-based gradient and material-history loading remain unchanged. This intentionally replaces composite position interpolation; it does not claim equivalence to the original particle advection. Elastic materials still require their explicit closed surface.
 
 Construction-time vertex reordering must preserve collision membership and DAT ownership as geometric identities. Reorder the collision mask with vertices, and remap DAT representative vertex IDs into the new numbering as well as reordering group entries. The original model remains unchanged; representatives must still refer directly to themselves.
 
 ## Direct BSR Integration
 
-Collision geometric identities are separated from solve indices. Each physical step compacts grid nodes with nonzero mass on GPU, followed contiguously by independent FEM nodes and 6-DOF rigid bodies; dependent surface points and empty slots own no solve rows. Stable geometric indices are preserved for contact persistence and DAT. Active counts and index maps update on GPU without host readbacks. Standalone and coupled FEM share the element factors, vertex forces, inertia and upper-triangular material block sums. The coupled path maps those blocks to compact solve rows and keeps the MPM grid operator matrix-free.
+Collision geometric identities are separated from solve indices. Each physical step compacts grid nodes with nonzero mass on GPU, followed contiguously by independent FEM nodes and 6-DOF rigid or 12-DOF affine bodies; dependent surface points and empty slots own no solve rows. Stable geometric indices are preserved for contact persistence and DAT. Active counts and index maps update on GPU without host readbacks. Standalone and coupled FEM share the element factors, vertex forces, inertia and upper-triangular material block sums. The coupled path maps those blocks to compact solve rows and keeps the MPM grid operator matrix-free.
 
 FEM, rigid and contact contributions share a BSR matrix. The hexahedral tangent acts directly on search directions.
 
@@ -161,6 +161,34 @@ reported separately from subsequent accepted steps.
 
 ## Partial particle cuts
 
+Accepted rigid-contact forces use the transpose of the solver's four-node
+embedding. Normalize by nodal mass and gather the load to particles using
+their mass and the same particle-to-cell and cell-to-grid weights used in
+the solve. This diagnostic load is never applied a second time.
+
+During initialization build a reference neighbour graph independently of
+the contact mesh. Fit relative radial velocities over intact neighbours
+to remove translation and spin. Accumulate positive force work on material
+points. The peak work relative to the local fracture energy selects the
+seed outside the existing front. Exclude the reference neighbourhood
+covered by the transfer support on each bank from duplicate nucleation.
+Use the accepted contact points and the length of resolved edge contacts
+to estimate the tangent via force-weighted spatial covariance. Estimate the
+direction of incidence from the rigid velocity relative to the material
+field. Filter both over a grid cell shear transit time. A stationary patch
+uses the contact resultant. Degenerate patches use principal elastic stretch.
+
+Interpolate transverse load centroids at grid spacing along the tangent.
+The resulting profile separates two tentative velocity fields. A section
+commits only when a crossing bond actually fails. A subsequent section can
+split either bank, even while the original banks remain linked. The GPU
+compacts live bonds at fixed addresses, joins fields connected by surviving
+bonds and updates adjacency and proxy membership in the same frame.
+Unspent work stays on the originating material point. Only connectivity
+changes, without adding an opening impulse.
+
+### Explicit geometry edits
+
 A finite disk may translate along a segment in the cut plane. Test
 the distance of each plane intersection to that segment, including
 both end caps. Use the accepted geometry throughout the stroke.
@@ -189,11 +217,20 @@ energy density of a uniaxial extension with modulus E. This gives a
 stiffness scale. A sampled finite cut has a different orientation
 distribution. A newly inserted link starts stress-free even in prestressed
 material. The bulk particles keep their deformation and plastic history.
-The links are elastic up to tensile failure and have no separate plasticity variable.
+The links have no separate plasticity variable. In contact damage mode,
+partition each endpoint's work among its surviving crossing links.
+Add only tensile elastic
+energy `k max(l-L, 0)² / 2`. A link breaks when this reaches
+`Gc 4 V_i V_j / (π δ⁴)`. The area normalization follows from integrating
+the normal projection over a half ball. The result is a local estimate
+that depends on sampling. The separate strain polling API keeps its
+tensile log strain criterion.
 
 For unit separation direction `n`, use `H = k n nᵀ + h (I - n nᵀ)` with
 `h = k max(0, 1-L/l)`. This drops negative transverse curvature under
-compression. With the signed endpoint stencils J, assemble the force by
+compression. Both endpoints use the continuous four-node interpolation
+of their particle contacts on the same active grid.
+With the signed endpoint stencils J, assemble the force by
 the adjoint Jᵀ, add the blocks `w² H` to the Jacobi diagonal and apply
 `Jᵀ H J` inside the existing matrix-free PCG loop. Distinct field IDs
 guarantee disjoint endpoint stencils. Bonded neighbours are omitted only
@@ -236,27 +273,25 @@ storage is already reserved.
 With section rods, both intermediate and terminal DAT passes project
 section motion, apply any required field or plane limits and expand the
 swept grid bounds before VT/EE search. The spatial solver uses world
-indices to preserve every ring constraint. The compact grid-only column
-layout omits dependent samples and cannot index those rings directly.
+indices for ring constraints. The compact grid layout subtracts the
+dependent sample count from each ring offset when grouping LP columns.
+Projection and plane limits still use world indices.
 `MeshBudget` selects this layout from the topology. Disabling local grid
 contact in a supported MPM mesh bundle is an error.
 
-A through cut of a closed MPM skin keeps the original field and the cut
-side of each surface vertex. These keys must agree with the particle
-partition. Each cap belongs to its boundary field. A planar triangulation
-must preserve the entire boundary. For star-shaped contours a fan is
-available when a concave boundary cannot be recovered. Resolve long
-edges on both incident triangles. A short edge may collapse only if the
-link, oriented faces, loaded vertices and supporting planes are preserved.
-The accepted geometry is checked against the other materials and support
-planes. Mixed partial cuts and swept blades on this representation are
-unsupported. A blocked support opening can reject the event.
-
-A new sample inherits velocity and target offset by interpolation. Point
-loads stay on their material vertices. A duplicated sample shares the
-original load according to the common proxy lump. An unrelated edit can
-also require refinement of a stretched skin. The same edge subdivision
-keeps the previous samples and assigns field IDs to inserted midpoints.
+Each named proxy owns a particle range. A fracture retires the affected
+proxy as a whole. No collision faces are inserted along the section.
+Reserved particle slots and proxy slots share a device membership mask.
+Candidate generation covers the union. A positive vertex membership enables
+contact and a zero excludes the feature. A negative membership reserves swept
+clearance for a dormant particle, including its collision radius. This protects
+the next accepted anchor during compaction. Only positive slots contribute
+compliant contact forces, contact work or fluid wall impulses. Mesh history
+retires through normal row renewal. The switch clears old plane slots.
+Intact surfaces keep their original triangles and can be refined if
+a separate topology edit requires rebuilding a stretched mesh.
+Explicit edits outside resident contact damage rebind through the world
+transaction, preserving retained samples and transferring external loads.
 
 ### Commit and rollback
 
@@ -309,6 +344,36 @@ The new assembly needs a complete incidence build on its first sweep.
 `MeshBudget` sets the number of participating grid-stride workers. The
 accepted slot count determines coverage.
 
+### Separation at publication
+
+With self-contact enabled, FEM and rod tubes use an
+automatic opening for an omitted or zero `gap`. Its nominal width is
+
+```
+max(contact.radius + 2 * thickness, contact.rest_exclusion) + 4 * contact.dat_epsilon
+```
+
+Thickness is the maximum one-sided FEM collision thickness or the tube's
+collision thickness. The clearance avoids
+loading the compliant layer just because a vertex was duplicated. The
+last term supplies rounding margin. A positive tool gap overrides this
+choice. Pure particle edits create no duplicate surface and retain their
+zero-displacement option. When self-contact is off there is no automatic
+opening.
+
+Each cut uses the ordinary displacement and momentum transfer below.
+The staged world checks the proposed motion before publication.
+From the first solve, the ordinary VT and EE distance,
+admission, response and DAT rules apply. No edit history enters the
+contact kernels. An offset along a blade cannot prescribe the distance
+between all oblique features. Obstructed edits can fail, and opening
+part of a connected sheet can change its elastic energy.
+
+For fluid feedback, each MPM sample receives its share of the impulse at
+the wall. The moment of that impulse about the sample enters the APIC
+affine velocity through the grid second moment. This also works for a
+single supporting sample and collinear supports.
+
 ### Support planes at an imposed opening
 
 The event uses the same effective plane radius as force assembly, in
@@ -321,14 +386,23 @@ gap. This calculation is shared by FEM, particle samples and rod tubes.
 
 ### Relative motion during an edit
 
-Mesh pairs and sample/mesh pairs share the swept box query. A rod
-contributes its tube faces. Particle contacts use one point with its
-physical radius. Whether the particle or the triangle moves, test a
-common signed separation axis at both endpoints of the relative sweep.
-For oblique edge passes include the cross product of each corner's
-relative travel with the incident edges. A successful bound holds
-throughout the linear path. A failed certificate can conservatively
-reject a valid cut. This check covers the instantaneous imposed opening.
+After remeshing and transferring state, let d be the prescribed displacement
+and g the requested gap. For duplicated mesh samples initialize a fraction
+min(1, (2h + 32ε) / g) of d, where h is the maximum collision half-thickness
+of the edited mesh and ε is dat_epsilon. The default extra margin is 32 µm.
+This separates the two skins before querying distance gradients. The
+initial fraction is outside the continuous check. An obstacle entirely
+inside this distance can be missed. Exposed particles start at their
+accepted positions even when the same domain also contains a skin.
+
+The solver tests the remaining straight displacement with its ordinary
+swept search, plane constraints and DAT. Obstacles stay at the accepted
+pose. Read the smallest allowed fraction across the motion owners, including
+the shared MPM group. Advance all edited vertices by that fraction and
+repeat when the closest feature changes. A blocked path, invalid geometry
+or exhaustion of 16 searches rejects the entire edit. Partial publication
+would invalidate the momentum and history transfer. The operation advances
+neither the world clock nor the material state.
 
 ### Particle opening and momentum
 
@@ -362,9 +436,7 @@ The symmetric strain rate, deformation, plastic volume and accumulated
 plastic strain retain their physical meaning. The stored float32
 gradient of every stationary point is unchanged. Reset uses the new G.
 An imposed opening can change kinetic energy. It gives no guarantee for future grid
-transfers or constrained motion about a fixed world origin. A closed skin
-uses the same particle correction. Its cap construction and collision
-geometry remain separate from particle-sampled clearance checks.
+transfers or constrained motion about a fixed world origin.
 
 ### FEM mass and momentum
 

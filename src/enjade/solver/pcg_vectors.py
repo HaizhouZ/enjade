@@ -4,11 +4,12 @@ import cutlass
 from cutlass import cute
 
 from enjade.common.fields import Field
-from enjade.common.math import cofactor, packed_read
+from enjade.common.math import cofactor, dot, packed_read
+from enjade.common.views import local_arrays
 
 
 @cute.jit
-def prepare_soft(a, i):
+def prepare_soft(a, i, width: cutlass.Constexpr):
     # The right half accumulates the tangent. Grid-only inertia overwrites
     # it each sweep, while mixed assembly expects the buffer cleared.
     vertex = i if i < a.layout[0] else a.cap + a.embedded + i - a.layout[0]
@@ -16,7 +17,7 @@ def prepare_soft(a, i):
     h = cute.make_rmem_tensor(cute.make_layout((3, 3)), cutlass.Float32)
     for j in cutlass.range_constexpr(3):
         for k in cutlass.range_constexpr(3):
-            h[j, k] = a.inv[18 * i + 6 * j + 3 + k]
+            h[j, k] = a.inv[width * (3 * i + j) + 3 + k]
     det = (h[0, 0] * cofactor(h, 0, 0) + h[0, 1] * cofactor(h, 0, 1)
            + h[0, 2] * cofactor(h, 0, 2))
     for j in cutlass.range_constexpr(3):
@@ -24,9 +25,9 @@ def prepare_soft(a, i):
             a.rhs[3 * i + j] = 0.0
         for k in cutlass.range_constexpr(3):
             value = cofactor(h, k, j) / det if free and det > 0.0 else 0.0
-            a.inv[18 * i + 6 * j + k] = value
+            a.inv[width * (3 * i + j) + k] = value
             if a.grid_only == 0:
-                a.inv[18 * i + 6 * j + 3 + k] = 0.0
+                a.inv[width * (3 * i + j) + 3 + k] = 0.0
             if not cute.math.isfinite(value):
                 cute.arch.atomic_or(a.diagnostic.iterator, cutlass.Int32(1))
 
@@ -104,7 +105,7 @@ def update(a, iter, budget, init: cutlass.Constexpr, width: cutlass.Constexpr,
             cols = width if i >= soft else 3
             if cutlass.const_expr(init and is_mpm):
                 if i < soft:
-                    prepare_soft(a, i)
+                    prepare_soft(a, i, width)
             residual = cute.make_rmem_tensor(cute.make_layout((width,)), cutlass.Float32)
             for j in cutlass.range_constexpr(width):
                 if j < cols:
@@ -199,25 +200,70 @@ def direction(a, iter, budget, done):
 
 
 @cute.jit
-def mesh_action(a, iter, width: cutlass.Constexpr):
+def bsr_block(a, ref, column, y):
+    # Compact grid rows use full blocks. Mesh contact blocks may store
+    # only the six upper-triangle coefficients. Both share transpose refs.
+    for j in cutlass.range_constexpr(3):
+        value = y[j]
+        for k in cutlass.range_constexpr(3):
+            if cutlass.const_expr(a.cells is None):
+                entry = packed_read(a.coeff, ref, j, k)
+            else:
+                offset = 3 * k + j if (ref & 1) != 0 else 3 * j + k
+                entry = a.coeff[(ref >> 2) + offset]
+            value += entry * a.p[3 * column + k]
+        y[j] = value
+
+
+@cute.jit
+def bsr_row(a, i, lane, width: cutlass.Constexpr, lanes: cutlass.Constexpr):
+    y, = local_arrays(1)
+    y.fill(0.0)
+    for at in range(a.rows[4 * i] + lane, a.rows[4 * i + 1], lanes):
+        if cutlass.const_expr(lanes == 32):
+            q, = local_arrays(1)
+            q.fill(0.0)
+            bsr_block(a, a.meta[2 * at + 1], a.meta[2 * at], q)
+            for j in cutlass.range_constexpr(3):
+                y[j] += q[j]
+        else:
+            bsr_block(a, a.meta[2 * at + 1], a.meta[2 * at], y)
+    if cutlass.const_expr(lanes == 32):
+        for level in cutlass.range_constexpr(5):
+            for j in cutlass.range_constexpr(3):
+                y[j] += cute.arch.shuffle_sync_down(y[j], 16 >> level)
+    energy = cutlass.Float32(0)
+    if lane == 0:
+        grid = a.layout[0]
+        p, = local_arrays(1)
+        for j in cutlass.range_constexpr(3):
+            p[j] = a.p[3 * i + j]
+        if cutlass.const_expr(a.cells is None):
+            # Standard mesh rows keep the soft diagonal beside its inverse.
+            if i < a.layout[1]:
+                for j in cutlass.range_constexpr(3):
+                    for k in cutlass.range_constexpr(3):
+                        y[j] += a.inv[(3 * i + j) * width + 3 + k] * p[k]
+        for j in cutlass.range_constexpr(3):
+            if cutlass.const_expr(a.cells is not None):
+                if i < grid:
+                    cute.arch.atomic_add(a.ap.iterator + 3 * i + j, y[j])
+                else:
+                    a.ap[3 * i + j] = y[j]
+            else:
+                a.ap[3 * i + j] = y[j]
+        # Rod pull computes work in reduced section coordinates.
+        if i < grid or i >= grid + a.sections * a.k:
+            energy = dot(p, y)
+    return energy
+
+
+@cute.jit
+def mesh_action(a, iter, width: cutlass.Constexpr, lanes: cutlass.Constexpr):
     tid = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
     energy = cutlass.Float32(0)
-    for i in range(tid, a.layout[2], 128 * a.workers):
-        y = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
-        y.fill(0.0)
-        for at in range(a.rows[4 * i], a.rows[4 * i + 1]):
-            column, reference = a.meta[2 * at], a.meta[2 * at + 1]
-            for j in cutlass.range_constexpr(3):
-                for k in cutlass.range_constexpr(3):
-                    y[j] += packed_read(a.coeff, reference, j, k) * a.p[3 * column + k]
-        if i < a.layout[1]:
-            for j in cutlass.range_constexpr(3):
-                for k in cutlass.range_constexpr(3):
-                    y[j] += a.inv[(3 * i + j) * width + 3 + k] * a.p[3 * i + k]
-        for j in cutlass.range_constexpr(3):
-            a.ap[3 * i + j] = y[j]
-        if i >= a.sections * a.k:
-            energy += (y[0] * a.p[3 * i] + y[1] * a.p[3 * i + 1] + y[2] * a.p[3 * i + 2])
+    for i in range(tid // lanes, a.layout[2], (128 // lanes) * a.workers):
+        energy += bsr_row(a, i, tid % lanes, width, lanes)
     reduce(energy, a.sum, 2 * iter + 1)
 
 
@@ -227,8 +273,9 @@ def publish_mesh(a, width: cutlass.Constexpr):
     soft = a.layout[1]
     for i in range(tid, a.layout[2], 128 * a.workers):
         if i < soft:
-            for j in cutlass.range_constexpr(3):
-                a.soft_result[3 * i + j] = a.solution[3 * i + j]
+            if cutlass.const_expr(a.soft_result is not None):
+                for j in cutlass.range_constexpr(3):
+                    a.soft_result[3 * i + j] = a.solution[3 * i + j]
         else:
             if cutlass.const_expr(width == 12):
                 base = soft + 4 * ((i - soft) // 4)

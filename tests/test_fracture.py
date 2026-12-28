@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from solver_helpers import seed_crack
 
 from enjade import (
     FiberMaterial,
@@ -73,10 +74,10 @@ def test_cut_publication_rolls_back(monkeypatch, failure):
         else:
             patch.setattr(sim, "enable_graph", fail)
         with pytest.raises(RuntimeError, match="failed staged edit"):
-            editor.cut([0.031, 0, 0], [1, 1, 0])
+            seed_crack(editor, [0.031, 0, 0], [1, 1, 0])
     assert sim.world is before and sim.graph is graph and not editor.events
     sim.step()
-    assert editor.cut([0.031, 0, 0], [1, 1, 0]) is not None
+    assert seed_crack(editor, [0.031, 0, 0], [1, 1, 0]) is not None
 
 
 def test_tet_cut_preserves_history(tmp_path):
@@ -86,7 +87,7 @@ def test_tet_cut_preserves_history(tmp_path):
     w.set_targets(Q * [1.2, 1, 1])
     sim.step()
     history = w.reference_snapshot()
-    result = sim.topology.cut([0.031, 0, 0], [1, 1, 0])
+    result = seed_crack(sim.topology, [0.031, 0, 0], [1, 1, 0])
     assert len(result.parents) == 6
     w = sim.worlds[0]
     np.testing.assert_allclose(w.model.data.particle_mass.numpy().sum(), 0.004)
@@ -127,8 +128,8 @@ def test_separated_strands(paper):
     sim = Simulation(m, cfg=CFG)
     sim.enable_graph()
     sim.step()
-    assert sim.topology.cut([0, 0, 3], [0, 0, 1]) is None
-    mapping = sim.topology.cut([0.052, 0, 0], [1, 0, 0])
+    assert seed_crack(sim.topology, [0, 0, 3], [0, 0, 1]) is None
+    mapping = seed_crack(sim.topology, [0.052, 0, 0], [1, 0, 0])
     assert sim.graph is not None
     w = sim.worlds[0]
     tri = w.model.data.tri_indices.numpy()
@@ -158,8 +159,12 @@ def test_tensile_fracture():
     assert len(sim.worlds[0].model.data.tet_indices) == 4
 
 
-@pytest.mark.parametrize("kind", ["sand", "elastic", "notch", "snow", "clay"])
-def test_particle_cut(kind):
+@pytest.mark.parametrize(
+    "kind,gap",
+    [("sand", None), ("elastic", None), ("notch", 0.0),
+     ("snow", None), ("clay", None)],
+)
+def test_particle_cut(kind, gap):
     from enjade.model.particles import (
         MPMAlgo,
         MPMClay,
@@ -197,8 +202,8 @@ def test_particle_cut(kind):
     sim.enable_graph()
     sim.step()
     center = [0.397, 0.371, 0.4] if kind == "notch" else [0.397, 0, 0]
-    blade = {"radius": 0.029, "gap": 0.009} if kind == "notch" else {}
-    r = sim.topology.cut(center, [1, 0, 0], **blade)
+    blade = {"radius": 0.029, "gap": gap} if kind == "notch" else {}
+    r = seed_crack(sim.topology, center, [1, 0, 0], **blade)
     world = sim.worlds[0]
     new = world.model.mpm
     from solver_helpers import assert_affine_transfer
@@ -213,24 +218,29 @@ def test_particle_cut(kind):
         new.x.numpy()[r.side > 0, 0].min() - new.x.numpy()[r.side < 0, 0].max()
         > r.opening
     )
-    if kind in ("elastic", "notch"):
-        mesh = trimesh.Trimesh(
-            new.embedding_state.positions.numpy(),
-            world.model.surface_triangles.numpy() - new.nodes,
-            process=False,
-        )
-        assert mesh.is_watertight and mesh.is_winding_consistent
-        assert mesh.body_count == (1 if kind == "notch" else 2)
+    assert new.particle_contacts and not new.skin_count
+    assert new.fragment_count == (1 if kind == "notch" else 2)
+    assert (new.ligament is not None) == (kind == "notch")
+    np.testing.assert_array_equal(new.embedding_state.positions.numpy(), new.x.numpy())
     for _ in range(6):
         sim.step()
     new.check()
 
 
-def test_partial_tear_leaves_a_connected_sheet():
-    m = FiberMaterial().box([0.15, 0.15, 0.12], divisions=16)
-    sim = Simulation(m, cfg=CFG)
+@pytest.mark.parametrize("driven", [False, True])
+def test_partial_tear_leaves_a_connected_sheet(driven):
+    mat, size = FiberMaterial(), [0.15, 0.15, 0.12]
+    m = mat.box(size, divisions=10 if driven else 16)
+    if driven:
+        z = m.rest.numpy()[:, 2]
+        m = mat.box(size, divisions=10, pinned_vertices=np.flatnonzero((z < .001) | (z > .119)),
+                    plasticity=Plasticity(yield_angle=.14, fiber_yield=(.04, .04)))
+    sim = Simulation(m, cfg=SimulationCfg(dt=.002, gravity=(0, 0, 0)) if driven else CFG)
     sim.enable_graph()
-    mapping = sim.topology.cut([0.075, 0, 0.12], [1, 0, 0], radius=0.04)
+    if driven:
+        for _ in range(20):
+            sim.step()
+    mapping = seed_crack(sim.topology, [0.075, 0, 0.12], [1, 0, 0], radius=.046 if driven else .04)
     w = sim.worlds[0]
     assert len(w.positions()) > len(m.rest)
     tri = w.model.data.tri_indices.numpy()
@@ -238,7 +248,13 @@ def test_partial_tear_leaves_a_connected_sheet():
     np.testing.assert_allclose(
         m.data.particle_mass.numpy().sum(), 0.15**2 + 4 * 0.12 * 0.15, rtol=1e-6
     )
-    for _ in range(20):
+    x = w.positions()
+    for step in range(80 if driven else 20):
+        if driven:
+            # Both copies of a cut rim point share the prescribed motion.
+            target = x.copy()
+            target[x[:, 2] > .119, 2] -= .038 * min(1, step / 58)
+            w.set_targets(target)
         sim.step()
     assert np.isfinite(w.positions()).all()
 
@@ -271,7 +287,7 @@ def test_cut_tet_alongside_clay():
         k: getattr(w, k).numpy()[m.nodes : m.fem_offset]
         for k in ("position_data", "velocity", "target", "force")
     }
-    sim.topology.cut([0.34, 0.25, 0.2], [1, 0, 0])
+    seed_crack(sim.topology, [0.34, 0.25, 0.2], [1, 0, 0])
     new = sim.worlds[0].model.mpm
     assert new.fem_count > 4
     for key, expected in original.items():
@@ -313,9 +329,9 @@ def test_unloaded_j2_residual_and_recut():
     sim, plastic = shear(Plasticity(yield_stress=1000, hardening=3000))
     assert abs(elastic) < 1.0e-6 and plastic > 0.02
     mass = sim.worlds[0].model.data.particle_mass.numpy().sum()
-    assert sim.topology.cut([0.035, 0, 0], [1, 0, 0])
+    assert seed_crack(sim.topology, [0.035, 0, 0], [1, 0, 0])
     sim.step()
-    assert sim.topology.cut([0.07, 0, 0], [1, 0, 0])
+    assert seed_crack(sim.topology, [0.07, 0, 0], [1, 0, 0])
     sim.step()
     w = sim.worlds[0]
     assert w.model.data.particle_mass.numpy().sum() == pytest.approx(mass)
@@ -345,7 +361,7 @@ def test_cut_keeps_loaded_uncut_features():
     old = sim.world
     before = old.contact_snapshot(forces_only=True)
     assert len(before["keys"]) and np.linalg.norm(before["lam"]) > 0
-    mapping = sim.topology.cut([0.15, 0, 0], [1, 0, 0], gap=0.002)
+    mapping = seed_crack(sim.topology, [0.15, 0, 0], [1, 0, 0], gap=0.002)
     assert mapping and old.n < sim.world.n
     after = sim.world.contact_snapshot(forces_only=True)
     source = np.r_[mapping.ends[:, 0], np.arange(8, old.n)]
@@ -387,7 +403,7 @@ def test_cut_conserves_momentum_per_component():
     )
     sim = Simulation(model, cfg=CFG)
     sim.world.set_kinematics(q, vel)
-    result = sim.topology.cut([0, 0, 0], [1, 0, 0], gap=0.006)
+    result = seed_crack(sim.topology, [0, 0, 0], [1, 0, 0], gap=0.006)
     after = sim.world
     m = after.model.data.particle_mass.numpy()
     x, v = after.positions(), after.velocities()
@@ -442,7 +458,7 @@ def test_failure_is_local_but_tool_can_cut_both(paper):
     sim.step()
 
     # A real infinite blade still intersects both components.
-    event = Topology(strained()).cut([0.04, 0, 0], [1, 0, 0])
+    event = seed_crack(Topology(strained()), [0.04, 0, 0], [1, 0, 0])
     assert np.all(np.bincount(event.parents) > 1)
 
 
@@ -462,7 +478,7 @@ def test_one_sided_clamp_keeps_pose_and_target(paper):
     target = q + [0, 0, 0.0003]
     sim.world.set_targets(target)
     prior = sim.world.target.numpy()
-    event = sim.topology.cut([0.04, 0, 0], [1, 0, 0], gap=0.004)
+    event = seed_crack(sim.topology, [0.04, 0, 0], [1, 0, 0], gap=0.004)
     w = sim.world
     pin = w.model.data.particle_flags.numpy() == 0
     np.testing.assert_array_equal(w.positions()[pin], q[event.ends[pin, 0]])
@@ -483,7 +499,7 @@ def test_cut_between_opposing_clamps():
     )
     sim = Simulation(mesh, cfg=CFG)
     sim.enable_graph()
-    event = sim.topology.cut([0.04, 0, 0], [1, 0, 0], gap=0.003)
+    event = seed_crack(sim.topology, [0.04, 0, 0], [1, 0, 0], gap=0.003)
     pin = sim.world.model.data.particle_flags.numpy() == 0
     new = sim.world.positions()
     np.testing.assert_array_equal(new[pin], q[[0, 3]].astype("f4"))
@@ -512,16 +528,18 @@ def test_rejected_opening_preserves_world(obstacle):
     sim.enable_graph()
     old, graph, q = sim.world, sim.graph, sim.world.positions()
     with pytest.raises(ValueError, match=error):
-        sim.topology.cut(point, normal, gap=gap, radius=radius)
+        seed_crack(sim.topology, point, normal, gap=gap, radius=radius)
     assert not sim.topology.events and sim.world is old and sim.graph is graph
     np.testing.assert_array_equal(sim.world.positions(), q)
     if obstacle in ("rigid", "tet"):
-        assert sim.topology.cut(point, normal, gap=.005)
+        assert seed_crack(sim.topology, point, normal, gap=.005)
     sim.step()
 
 
 def test_face_clearance_for_coplanar_edges_and_moving_obstacles():
-    from enjade.model.opening import _separated
+    from solver_helpers import opening_chord
+
+    from enjade.model.opening import OpeningConflict
 
     tri = np.array([[0.0, 0, 0], [1.0, 0, 0], [0, 1.0, 0]])
     a = np.stack((tri, tri + [1, 0, 0]))
@@ -529,9 +547,10 @@ def test_face_clearance_for_coplanar_edges_and_moving_obstacles():
     # with no intersection at either endpoint.
     near = a + [0.6, 0.6, 0]
     b = np.stack((tri + [2, 0, 0], tri - [2, 0, 0]))
-    assert _separated(
-        np.stack([a] * 3), np.stack([near, near, b]), np.array([0.1, 0.15, 0.0])
-    ).tolist() == [True, False, False]
+    opening_chord(np.vstack((a[0], near[0])), np.vstack((a[1], near[1])), .05)
+    for other, skin in ((near, .075), (b, 1e-5)):
+        with pytest.raises(OpeningConflict):
+            opening_chord(np.vstack((a[0], other[0])), np.vstack((a[1], other[1])), skin)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -556,10 +575,10 @@ def test_folded_sheet_opening_preserves_return_flap(reverse):
     # Only the existing fold line at x=z=0 is in the blade disk. At
     # gap=20 mm the positive lip would travel 8 mm in z through the flap.
     with pytest.raises(ValueError, match="self-contact"):
-        top.cut([0, 0, 0], normal, radius=0.012, gap=0.02)
+        seed_crack(top, [0, 0, 0], normal, radius=0.012, gap=0.02)
     assert sim.world is old and sim.graph is graph and not top.events
     np.testing.assert_array_equal(old.positions(), x)
-    assert top.cut([0, 0, 0], normal, radius=0.012, gap=0.003)
+    assert seed_crack(top, [0, 0, 0], normal, radius=0.012, gap=0.003)
     sim.step()
 
 
@@ -608,7 +627,9 @@ def test_automatic_failure_requires_feasible_gap(paper, second_loaded):
 
 @pytest.mark.parametrize("crossing", [True, False])
 def test_opening_edge_crossing_without_vertex_hit(crossing):
-    from enjade.model.opening import OpeningConflict, _check_pairs
+    from solver_helpers import opening_chord
+
+    from enjade.model.opening import OpeningConflict
 
     # Two narrow strips overlap only at their interiors in xy. All six
     # vertices stay outside the opposite triangle throughout the sweep.
@@ -625,37 +646,21 @@ def test_opening_edge_crossing_without_vertex_hit(crossing):
     )
     y = x.copy()
     y[3:, 2] = 1 if crossing else -0.1
-    args = (
-        x,
-        y,
-        np.arange(6).reshape(2, 3),
-        np.zeros(6),
-        np.zeros(2, int),
-        np.array([False, True]),
-        np.arange(6),
-        np.repeat([0, 1], 3),
-        np.array([0, 0, 1]),
-    )
     if crossing:
         with pytest.raises(OpeningConflict, match="self-contact"):
-            _check_pairs(*args)
+            opening_chord(x, y, 1e-5)
     else:
-        _check_pairs(*args)
+        opening_chord(x, y, 1e-5)
 
 
 def test_opening_uses_actual_snapped_edge_direction():
-    from enjade.model.opening import _separated
+    from solver_helpers import opening_chord
 
-    # The split edge is slanted relative to the blade. Its two copies are
-    # coincident at t=0, then translate apart. Opposite index order matters.
-    edge = np.array([[0.0, 0, 0], [0.01, 0.05, 0], [0.0, 0, 0]])
-    a = np.stack([edge, edge + [0.002, 0, 0]])[None]
-    b = np.stack([edge, edge])[:, [1, 0, 1]][None]
-    for born, expected in ((True, True), (False, False)):
-        ok = _separated(
-            a, b, np.array([0.001]), np.array([born]), np.array([1.0, 0, 0])
-        )
-        assert ok.tolist() == [expected]
+    edge = np.array([[0., 0, 0], [.01, .05, 0]])
+    x = np.vstack((edge, [.05, 0, 0], edge[::-1], [-.05, 0, 0]))
+    y = x.copy()
+    y[:3, 0] += .002
+    opening_chord(x, y, .0005, gap=.002)
 
 
 @pytest.mark.parametrize("paper", [False, True])
@@ -682,7 +687,7 @@ def test_cut_transfers_point_loads_by_virtual_work(paper, through_vertex):
     force[1] = [-0.015, 0.03, 0]
     sim.world.set_forces(force)
     point = [0, 0, 0] if through_vertex else [0.04, 0, 0]
-    mapping = sim.topology.cut(point, [1, -0.5, 0], gap=0)
+    mapping = seed_crack(sim.topology, point, [1, -0.5, 0], gap=0)
     assert mapping is not None
     load = sim.world.force.numpy()
     x = sim.world.positions()
@@ -727,7 +732,7 @@ def test_recut_keeps_sheet_metric_under_plastic_stretch():
     for point, normal in (([0.043, 0, 0], [1, 0, 0]), ([0, 0.053, 0], [0, 1, 0])):
         x = sim.world.positions()[sim.world.model.data.tri_indices.numpy()]
         elastic = (x[:, 1:] - x[:, :1]).transpose(0, 2, 1) @ reference
-        mapping = sim.topology.cut(point, normal, gap=0)
+        mapping = seed_crack(sim.topology, point, normal, gap=0)
         assert mapping is not None
         q = mapping.interpolate(q)
         data = sim.world.model.data
@@ -769,7 +774,7 @@ def test_cut_new_hinges_use_parent_plate_rigidity(scored):
         contact=ContactSettings(self_contact=False),
     )
     sim = Simulation(model, cfg=CFG)
-    mapping = sim.topology.cut([0.04, 0, 0], [1, 0, 0], gap=0)
+    mapping = seed_crack(sim.topology, [0.04, 0, 0], [1, 0, 0], gap=0)
     assert mapping is not None
     data = sim.world.model.data
     tri = data.tri_indices.numpy()
@@ -815,7 +820,7 @@ def test_recut_keeps_tet_mass_on_material_volume(tmp_path):
             sim = Simulation(Model.load(snapshot), cfg=CFG)
             np.testing.assert_allclose(sim.world.positions(), x, atol=1e-7)
         old = sim.world.reference_snapshot()["equivalent_plastic_strain"]
-        mapping = sim.topology.cut([location] * 3, np.eye(3)[axis], gap=0)
+        mapping = seed_crack(sim.topology, [location] * 3, np.eye(3)[axis], gap=0)
         assert mapping is not None
         q = mapping.interpolate(q)
         x = mapping.interpolate(x)
@@ -855,7 +860,7 @@ def test_opened_skin_preserves_spin_and_child_velocity():
         cfg=SimulationCfg(dt=m.settings.dt, gravity=m.settings.gravity),
     )
     x, u = m.x.numpy().astype(float), m.v.numpy().astype(float)
-    event = sim.topology.cut([0.385, 0, 0], [1, 0, 0], gap=0.008)
+    event = seed_crack(sim.topology, [0.385, 0, 0], [1, 0, 0], gap=0.008)
     new = sim.world.model.mpm
     y, w = new.x.numpy().astype(float), new.v.numpy().astype(float)
     for side in (-1, 1):
@@ -886,7 +891,7 @@ def test_opposing_clamps_spread_cut_strain(kind, uneven):
         r = CosseratMaterial().create_rod(
             np.column_stack((axis, np.zeros((13, 2)))), pinned=[0, 12]
         )
-        a, b = r.cut(5, 1.0, gap=gap)
+        a, b = r._split(5, 1.0, gap=gap)
         y = np.concatenate([a.x[:, 0], b.x[:, 0]])
         orig = np.r_[axis[:7], axis[6:]]
         mass = np.r_[a.mass, b.mass]
@@ -918,7 +923,7 @@ def test_opposing_clamps_spread_cut_strain(kind, uneven):
             model = mat.create_model(q, cells, pinned_vertices=pin, **kw)
         s = Simulation(model, cfg=CFG)
         old = s.world.positions()
-        event = Topology(s).cut([axis[6], 0, 0], [1, 0, 0], gap=gap)
+        event = seed_crack(Topology(s), [axis[6], 0, 0], [1, 0, 0], gap=gap)
         orig = event.interpolate(old)[:, 0]
         y = s.world.positions()[:, 0]
         mass = s.world.model.data.particle_mass.numpy()
@@ -945,6 +950,407 @@ def test_cut_component_labels_use_local_vertices():
                       [1000007, 1000009, 1000008],
                       [1000003, 1000002, 1000000]])
     vertices, roots = _connectivity(cells)
-    np.testing.assert_array_equal(vertices, [1000000, 1000001, 1000002, 1000003,
-                                             1000005, 1000007, 1000008, 1000009])
+    np.testing.assert_array_equal(
+        vertices,
+        [1000000, 1000001, 1000002, 1000003, 1000005, 1000007, 1000008, 1000009],
+    )
     np.testing.assert_array_equal(roots, [0, 0, 0, 0, 4, 4, 4, 4])
+
+
+def test_crushed_carton_tear():
+    mat, size = FiberMaterial(), [0.15, 0.15, 0.12]
+    z = mat.box(size, divisions=10).rest.numpy()[:, 2]
+    m = mat.box(
+        size,
+        divisions=10,
+        pinned_vertices=np.flatnonzero((z < 0.001) | (z > 0.119)),
+        plasticity=Plasticity(yield_angle=0.14, fiber_yield=(0.002, 0.002)),
+    )
+    sim = Simulation(m, cfg=SimulationCfg(dt=0.002, gravity=(0, 0, 0)))
+    w = sim.world
+    initial = w.reference_snapshot()
+    q = w.positions()
+    for step in range(59):
+        x = q.copy()
+        x[z > 0.119, 2] -= 0.034 * step / 58
+        w.set_targets(x)
+        sim.step()
+    before = w.reference_snapshot()
+    assert np.max(abs(before["edge_rest_angle"] - initial["edge_rest_angle"])) > 0.1
+    assert np.max(abs(before["tri_poses"] - initial["tri_poses"])) > 0.01
+    e = sim.topology.tear((0.001, 0.001))
+    assert e
+    after = sim.world.reference_snapshot()
+
+    def angles(model, history, source):
+        return {
+            tuple(sorted(source[row[2:]])): v
+            for row, v in zip(
+                model.data.edge_indices.numpy(), history["edge_rest_angle"]
+            )
+            if row[1] >= 0 and min(source[row[2:]]) >= 0
+        }
+
+    a = angles(m, before, np.arange(len(q)))
+    b = angles(
+        sim.world.model, after, np.where(e.ends[:, 0] == e.ends[:, 1], e.ends[:, 0], -1)
+    )
+    ids = list(a.keys() & b.keys())
+    assert len(ids) > len(a) * 0.9
+    np.testing.assert_allclose([b[k] for k in ids], [a[k] for k in ids], atol=1e-7)
+    parents = np.flatnonzero(np.bincount(e.parents) == 1)
+    children = np.flatnonzero(np.isin(e.parents, parents))
+    assert len(children) > 0 and len(e.parents) > len(before["tri_poses"])
+    np.testing.assert_allclose(
+        after["tri_poses"][children],
+        before["tri_poses"][e.parents[children]],
+        atol=1e-4,
+    )
+    for _ in range(10):
+        sim.step()
+
+
+@pytest.mark.parametrize(
+    "paper,axis,speed",
+    [
+        (True, None, -0.2),
+        (True, None, 0.2),
+        (False, None, -0.2),
+        (False, None, 0.2),
+        (False, 0, -0.1),
+        (False, 1, -0.1),
+    ],
+)
+def test_new_lips_unilateral(paper, axis, speed):
+    """Independent SAT oracle after each accepted step, including recuts."""
+    from itertools import combinations
+
+    mesh = (
+        FiberMaterial().create_model(Q[:3], [[0, 1, 2]], direction=[1, 0, 0])
+        if paper
+        else Model.mesh(Q, tets=[[0, 1, 2, 3]])
+    )
+    sim = Simulation(mesh, cfg=CFG)
+    sim.enable_graph()
+    label = np.zeros(1, int)
+    cuts = (
+        [(0, 0.04)]
+        if axis is None
+        else [(0, 0.038), (axis, 0.063 if axis == 0 else 0.027)]
+    )
+    for j, (d, level) in enumerate(cuts):
+        before = sim.world.positions()
+        direction = np.eye(3)[d]
+        event = seed_crack(sim.topology, direction * level, direction, gap=0.0)
+        w = sim.world
+        delta = w.positions() - event.interpolate(before)
+        width = w.model.data.collision_thickness.numpy().max()
+        clearance = w.model.contact.radius + 2 * width
+        # Different parents balance their own first moments.
+        _, row, counts = np.unique(event.ends, axis=0, return_index=True, return_counts=True)
+        first = row[counts == 2]
+        assert len(first) > 0
+        np.testing.assert_array_equal(event.ends[first], event.ends[first + 1])
+        gaps = np.abs(delta[first, d] - delta[first + 1, d])
+        assert np.all((gaps >= clearance) & (gaps <= clearance + 5e-6))
+        np.testing.assert_allclose(delta[:, np.arange(3) != d], 0, atol=1e-8)
+        label = 2 * label[event.parents] + (event.side > 0)
+        cells = (
+            w.model.data.tri_indices if paper else w.model.data.tet_indices
+        ).numpy()
+        assert len(np.unique(label)) == (2 if j == 0 else 3 + d)
+        velocity = np.zeros_like(w.positions())
+        for k in np.unique(label):
+            ix = np.unique(cells[label == k])
+            velocity[ix, d] = speed if k % 2 else -speed
+            if j and d:
+                velocity[ix, 0] = speed if k >= 2 else -speed
+        w.velocity.copy_(velocity)
+        a, b = np.where(np.triu(label[:, None] != label[None, :]))
+        for _ in range(6):
+            sim.step()
+            x = w.positions().astype(float)[cells]
+            edges = np.stack(
+                [x[:, j] - x[:, i] for i, j in combinations(range(cells.shape[1]), 2)],
+                1,
+            )
+            if paper:
+                n = np.cross(
+                    np.concatenate((edges[a], edges[b]), axis=1), [0.0, 0.0, 1.0]
+                )
+            else:
+                assert np.linalg.det(x[:, 1:] - x[:, :1]).min() > 0
+                normals = np.stack(
+                    [
+                        np.cross(x[:, j] - x[:, i], x[:, k] - x[:, i])
+                        for i, j, k in combinations(range(4), 3)
+                    ],
+                    1,
+                )
+                n = np.concatenate(
+                    (
+                        normals[a],
+                        normals[b],
+                        np.cross(edges[a, :, None], edges[b, None]).reshape(
+                            len(a), 36, 3
+                        ),
+                    ),
+                    1,
+                )
+            lengths = np.linalg.norm(n, axis=2)
+            n /= np.maximum(lengths[:, :, None], 1e-30)
+            u, v = x[a] @ n.transpose(0, 2, 1), x[b] @ n.transpose(0, 2, 1)
+            gap = np.maximum(u.min(1) - v.max(1), v.min(1) - u.max(1))
+            clearance = np.where(lengths > 1e-12, gap, -np.inf).max(1)
+            assert clearance.min() >= -1e-6
+            assert np.linalg.norm(w.velocities(), axis=1).max() < 1.0
+        if speed > 0:
+            assert x[label == 1, :, 0].min() - x[label == 0, :, 0].max() > 1e-4
+
+
+def test_rigid_work_is_zero():
+    from enjade.model.damage import _deformation
+
+    rotation = np.roll(np.eye(3), 1, axis=0)
+    displacement, frame = _deformation(Q, Q @ rotation + [0.2, -0.4, 0.3])
+    np.testing.assert_allclose(displacement, 0, atol=1e-15)
+    np.testing.assert_allclose(frame, rotation, atol=1e-14)
+
+
+@pytest.mark.parametrize("axis", range(3))
+def test_material_opening_rotates_with_stress(axis):
+    from enjade.model.damage import _facet_direction, _principal, _stress
+
+    x = np.vstack((np.zeros(3), np.eye(3), -np.eye(3)))
+    cells = np.array([[0, 1, 2, 3], [0, 4, 3, 2], [0, 1, 3, 5], [0, 1, 6, 2]])
+    work = np.ones(len(cells))
+    props = np.ones((len(cells), 2))
+    R = np.eye(3) - 2 * np.outer([1, 2, 3], [1, 2, 3]) / 14
+    R[:, 0] *= -1
+    for rotation in (np.eye(3), R):
+        for stretch in (0.9 * np.eye(3), np.eye(3) + 0.2 * np.diag(np.eye(3)[axis])):
+            F = rotation @ stretch
+            tau = _stress(np.broadcast_to(F, (len(cells), 3, 3)), props)
+            for n in (_principal(tau), _facet_direction(x @ F.T, cells, tau, work)):
+                if stretch[axis, axis] < 1:
+                    assert n is None
+                else:
+                    assert abs(n @ rotation[:, axis]) == pytest.approx(1)
+
+
+def test_shell_opening_follows_fibre_stress():
+    from enjade.model.damage import _principal, _stress
+
+    F = 1.1 * np.eye(3)[None, :, :2]
+    for axis, fibres in enumerate(((10, 5), (5, 10))):
+        tau = _stress(F, np.array([[1, 1, 0, *fibres]]))
+        assert abs(_principal(tau)[axis]) == pytest.approx(1)
+
+
+def test_local_tet_fracture_opens_shared_face_without_subdivision():
+    from enjade.model.cut_geometry import split
+
+    points = np.vstack((np.zeros(3), np.eye(3), [0, 0, -1]))
+    cells = np.array([[0, 1, 2, 3], [0, 2, 1, 4]])
+    # A second, unloaded contact patch lies in the same fracture plane.
+    points = np.vstack((points, points + [3, 0, 0]))
+    cells = np.vstack((cells, cells + 5))
+    mapping, result, _basis, lip = split(
+        points, cells, np.array([0, 0, 0.1]), np.array([0, 0, 1]), 5., 0,
+        component=np.arange(len(points)) == 0,
+    )
+    assert not np.intersect1d(*result[:2]).size
+    assert np.intersect1d(*result[2:]).size == 3
+    np.testing.assert_array_equal(mapping.interpolate(points)[result], points[cells])
+    np.testing.assert_array_equal(mapping.parents, np.arange(len(cells)))
+    assert np.count_nonzero(lip) == 6
+
+
+@pytest.mark.parametrize(
+    "stretch,advance", [(0.9, False), (1.0, False), (1.004, False), (1.12, True)]
+)
+@pytest.mark.parametrize("history", [False, True])
+def test_tet_front_without_tool(stretch, advance, history):
+    """A pre-existing notch can run under internal tension after contact ends."""
+    x = np.vstack((Q, [0, 0, -0.1]))
+    model = Model.mesh(
+        x,
+        tets=[[0, 1, 2, 3], [0, 2, 1, 4]],
+        mass=1.0,
+        solid=(1.0e5, 0.3, 0),
+        plasticity=Plasticity(yield_stress=5000, hardening=1000) if history else None,
+    )
+    if history:
+        model.initial_plastic_strain = np.full(2, 0.2, dtype=np.float32)
+    sim = Simulation(model, cfg=CFG)
+    state = sim.topology.enable_fracture("fem", fracture_energy=1.0)
+    seed_crack(sim.topology, [0, 0, 0], [0, 0, 1], radius=0.05)
+    before = sim.world.model.data.tet_indices.numpy()
+    assert len(np.intersect1d(*before)) == 2
+    q = sim.world.positions() * [1, 1, stretch]
+    sim.world.set_kinematics(q, np.zeros_like(q))
+    sim.step()
+    after = sim.world.model.data.tet_indices.numpy()
+    assert state.work == 0
+    assert len(np.intersect1d(*after)) == (0 if advance else 2)
+    assert (state.spent > 0) == advance
+
+
+def test_independent_tet_fronts():
+    """Advancing the loaded notch leaves the unloaded one welded."""
+    x = np.vstack((Q, [0, 0, -0.1]))
+    cells = np.array([[0, 1, 2, 3], [0, 2, 1, 4]])
+    model = Model.mesh(
+        np.vstack((x, x + [0.3, 0, 0])),
+        tets=np.vstack((cells, cells + 5)),
+        mass=1.0,
+        solid=(1.0e5, 0.3, 0),
+    )
+    sim = Simulation(model, cfg=CFG)
+    sim.topology.enable_fracture("fem", fracture_energy=1.0)
+    for offset in (0.0, 0.3):
+        seed_crack(sim.topology, [offset, 0, 0], [0, 0, 1], radius=0.05)
+    for i in range(2):
+        q = sim.world.positions()
+        q[(q[:, 0] > 0.2) == i, 2] *= 1.12
+        sim.world.set_kinematics(q, np.zeros_like(q))
+        sim.step()
+        t = sim.world.model.data.tet_indices.numpy()
+        assert not np.intersect1d(*t[:2]).size
+        assert np.intersect1d(*t[2:]).size == (2 if i == 0 else 0)
+
+
+@pytest.mark.parametrize("skin", [False, True])
+def test_mpm_contact_front(skin, monkeypatch):
+    """Real contact, mixed sample order and an unloaded body sharing the field."""
+    pytest.importorskip("trimesh")
+    from contact_cut import mpm_block, wedge
+    from stflip_suite import shell
+
+    from enjade import MPMCfg, PlaneCfg, SceneCfg, TriangleMeshCfg
+
+    center = np.array([0.18, 0.18, 0.14])
+    block = mpm_block("clay", center, 0.001, skin)
+    origin = np.array([0.063, 0.168, 0.116])
+    x = origin + (np.indices((4, 4, 4)).reshape(3, -1).T + 0.5) * 0.006
+    vertices, faces = shell(np.full(3, 0.024), origin, 1, closed=True)
+    other = MPMCfg(
+        positions=x,
+        rest_volumes=block.rest_volumes,
+        material=block.material,
+        surface=None if skin else TriangleMeshCfg(vertices=vertices, faces=faces),
+    )
+    start = center + [0, 0, 0.024 + 0.049 + 0.006]
+    tool = wedge(np.array([0.006, 0.17, 0.098]), start, 0, False)
+    scene = SceneCfg(
+        mpm={"other": other, "target": block},
+        planes={"floor": PlaneCfg(offset=0.115)},
+        obstacles=(tool,),
+    )
+    sim = Simulation(scene, cfg=SimulationCfg(dt=0.001, sweeps=6))
+    sim.enable_graph()
+    state = sim.topology.enable_fracture("mpm", fracture_energy=1.0)
+    original = sim.world
+    graph = sim.graph
+    tensor = type(original.mpm.x)
+    read = tensor.numpy
+
+    def checked(value, *args, **kwargs):
+        # The synchronous simulation reports solver status once per step.
+        assert value is sim._status, "MPM fracture read back simulation data"
+        return read(value, *args, **kwargs)
+
+    first = None
+    for i in range(80):
+        sim.world.set_body_target("blade", start - [0, 0, i * 0.0005], [1, 0, 0, 0])
+        with monkeypatch.context() as guard:
+            guard.setattr(tensor, "numpy", checked)
+            sim.step()
+        assert sim.world is original and sim.graph is graph
+        m = sim.world.mpm
+        if i < 8:
+            assert state.work == state.spent == 0
+        if first is None and m.ligament is not None:
+            assert m.fragment_count == 1 and state.work >= state.spent > 0
+            from enjade.common.fields import Field
+            layout = sim.world.integers.numpy()
+            start_mask = layout[Field.collision_vertex_mask] + m.nodes
+            mask = layout[start_mask:start_mask + m.surface] > 0
+            assert np.all(mask[len(x):len(m.x)] == 1)
+            assert np.all(mask[:len(x)] == int(skin))
+            assert np.all(mask[len(m.x):] == int(not skin))
+            assert sim.topology.events
+            at_break, onset = state.work, i
+            first = m.ligament.edges.copy()
+            graph = sim.graph
+        elif first is not None and m.ligament is not None and len(m.ligament.edges) < len(first):
+            assert sim.graph is graph
+            assert set(map(tuple, m.ligament.edges)) < set(map(tuple, first))
+            assert m.ligament.edges.min() >= len(x)
+            assert np.unique(m.labels.numpy()[:len(x)]).size == 1
+            assert not state.energy[:len(x)].any()
+            m.check()
+            if i >= onset + 8 and state.work > at_break:
+                c = sim.world.contact_snapshot(forces_only=True)
+                ids = c["ids"][c["weights"] != 0] - m.nodes
+                assert np.any((ids >= len(x)) & (ids < len(m.x)))
+                assert mask[ids[(ids >= 0) & (ids < len(mask))]].all()
+                break
+    else:
+        pytest.fail("No continued contact work and local crack growth after initiation")
+    # Selected episode resets use the same GPU table as captured runs.
+    sim.reset([0])
+    assert state.link_count == state.retired_proxies == state.work == state.spent == 0
+    assert not state.energy.any()
+    active = sim.world.integers.numpy()[start_mask:start_mask + m.surface] > 0
+    assert np.all(active[:len(x)] == int(skin))
+    assert np.all(active[len(x):len(m.x)] == int(not skin))
+    assert active[len(m.x):].all()
+    sim.reset()
+    run = sim.capture_run()
+    assert run.launch(3).result()["error"] == 0
+    assert state.link_count == state.work == 0
+
+
+@pytest.mark.parametrize("skin,through", [(False, False), (True, True)])
+def test_mpm_intersecting_fronts(skin, through):
+    """Intersect a partial or complete cut with a transverse second pass."""
+    pytest.importorskip("trimesh")
+    from contact_cut import mpm_block, wedge
+    from enjade import PlaneCfg, SceneCfg
+
+    center = np.array([.18, .18, .14])
+    start = center + [0, 0, .108]
+    scene = SceneCfg(
+        mpm={"block": mpm_block("clay", center, .001, skin)},
+        planes={"floor": PlaneCfg(offset=.115)},
+        obstacles=(wedge(np.array([.006, .17, .098]), start, 0, False),),
+    )
+    sim = Simulation(scene, cfg=SimulationCfg(dt=.001, sweeps=6))
+    state = sim.topology.enable_fracture("mpm", fracture_energy=1.)
+    sim.enable_graph()
+    graph, m = sim.graph, sim.world.mpm
+    for i in range(810):
+        t = i if i < 400 else i-410
+        phase = np.clip(t/256 if t <= 276 else (386-t)/110, 0, 1)
+        stroke = .0825 if through or i >= 400 else .059
+        turn = np.clip((i-390)/18, 0, 1)
+        angle = np.pi/4 * turn
+        target = start + [.078*turn, 0, -stroke*(1-np.cos(np.pi*phase))/2]
+        sim.world.set_body_target("blade", target, [np.cos(angle), 0, 0, np.sin(angle)])
+        sim.step()
+        if i == 389:
+            assert len(np.unique(m.labels.numpy())) == 2 and m.fragment_count == 1 + through
+            broken = state.rest.numpy() < 0
+            assert broken.any()
+    assert sim.graph is graph and state.retired_proxies == int(skin)
+    assert m.fragment_count == (3 if through else 1)
+    assert (state.link_count == 0) == through
+    assert state.work * (1 - 1e-4) <= state.spent + state.energy.sum()
+    assert state.remaining_fields == 0
+    # Three banks meet: both arms of the first fracture and the new branch.
+    labels = m.labels.numpy()
+    assert np.all((state.rest.numpy() < 0)[broken])
+    pairs = state.reference[5].numpy()[state.rest.numpy() < 0]
+    banks = np.unique(np.sort(labels[pairs], axis=1), axis=0)
+    np.testing.assert_array_equal(banks, [[0, 1], [0, 2], [1, 2]])

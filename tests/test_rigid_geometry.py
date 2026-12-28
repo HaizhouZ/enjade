@@ -1,9 +1,12 @@
+from itertools import combinations_with_replacement
 from pathlib import Path
 
 import numpy as np
 import pytest
+from hypothesis import example, given, settings, strategies as st
 from scipy.spatial.transform import Rotation
-from solver_helpers import box, make_scene, probe_library
+from contact_matrix import BITS, DISTANCE_PAIRS, SHAPES, SIMPLEX
+from solver_helpers import assert_surface, box, make_scene, probe_library, shape_distance
 
 from enjade.model.body_model import rotation
 from enjade.model.data import BodyPhase
@@ -740,3 +743,309 @@ def test_rigid_budget_preserves_plane_early_exit():
     assert budget.batch_rigid(fixed, dynamic=False)
     assert not budget.batch_rigid(adaptive, dynamic=False)
     assert budget.batch_rigid(adaptive, dynamic=True)
+
+
+@pytest.mark.parametrize("affine", [False, True])
+@pytest.mark.parametrize("left,right", list(combinations_with_replacement(
+    ("sphere", "capsule", "box", "cylinder", "convex", "mesh"), 2)))
+def test_dat_shape_pairs(left, right, affine):
+    from solver_helpers import dat_pair
+
+    bodies = dat_pair(left, right)
+    bodies[0].velocity[0], bodies[1].velocity[0] = .15, -.15
+    cfg = SimulationCfg(dt=.002, gravity=(0., 0., 0.), sweeps=5,
+                        solver=SolverSettings(affine_bodies=affine, joint_dat=affine,
+                                              hybrid_dat_coordinates="unit" if affine else None))
+    sim = Simulation(Model.mesh([], bodies=bodies), cfg=cfg)
+    status = sim.capture_run().launch(2).result()
+    assert status["error"] == 0 and status["completed"] == 2
+    assert sim.world.contact_snapshot()["ids"].size
+    x = sim.world.body_pose.numpy()[:, 0]
+    assert x[1] - x[0] > .04
+    # Both trajectories must be clipped relative to their unconstrained .6 mm travel.
+    assert x[0] < .0006 and x[1] > .0402 - .0006
+
+
+@pytest.mark.parametrize("left,right", [("box", "box"), ("box", "cylinder"), ("convex", "convex")])
+def test_affine_face_gap_after_impact(left, right):
+    """After impact the two faces tilt slightly and their gap falls to microns."""
+    from solver_helpers import dat_pair
+
+    bodies = dat_pair(left, right)
+    bodies[0].velocity[0], bodies[1].velocity[0] = .15, -.15
+    cfg = SimulationCfg(dt=.002, gravity=(0., 0., 0.), sweeps=5,
+                        solver=SolverSettings(affine_bodies=True, joint_dat=False))
+    sim = Simulation(Model.mesh([], bodies=bodies), cfg=cfg)
+    sim.enable_graph()
+    for _ in range(12):
+        sim.step()
+    assert np.isfinite(sim.world.body_pose.numpy()).all()
+
+
+@pytest.mark.parametrize("shape", SHAPES[1:])
+@pytest.mark.parametrize("affine", BITS)
+def test_cut_sweep_uses_accepted_body_pose(shape, affine):
+    from enjade.model.opening import OpeningConflict
+    from solver_helpers import opening_chord
+    from solver_helpers import dat_pair
+
+    body = dat_pair(shape, "mesh")[0]
+    model = Model.mesh([], bodies=[body])
+    sim = Simulation(model, cfg=SimulationCfg(solver=SolverSettings(affine_bodies=affine)))
+    w = sim.world
+    w.body_pose[0, 0].fill_(.5)
+    if affine:
+        w.body_pose[0, 3].fill_(2.)
+    # No vertex trajectory hits the obstacle. Its center crosses the face interior.
+    tri = np.array([[[.40, -.1, .2], [.40, .1, .2], [.40, 0., .4]]])
+    with pytest.raises(OpeningConflict):
+        opening_chord(tri, tri + [.2, 0, 0], 1.e-5, body=w)
+    # The closest feature is inside an edge. Both endpoints are clear,
+    # but neither endpoint normal separates the full segment.
+    scale = 2 if affine else 1
+    for d, blocked in ((.045, False), (.025, True)):
+        edge = np.array([[[.5, d, .3], [.5 + scale*d, 0., .3], [.5 + scale*d, d, .3]]])
+        if blocked:
+            with pytest.raises(OpeningConflict):
+                opening_chord(edge, edge, 1.e-5, body=w)
+        else:
+            opening_chord(edge, edge, 1.e-5, body=w)
+    x = .5 + .02 * (2 if affine else 1)
+    p = np.array([[[x + .001, 0., .3]]])
+    opening_chord(p, p + [.01, 0, 0], .0005, body=w)
+    with pytest.raises(OpeningConflict):
+        opening_chord(p, p + [.01, 0, 0], .002, body=w)
+    # The swept box overlaps, but the oblique path clears even the box corner.
+    scale = 2 if affine else 1
+    a = np.array([[[.5, .05, .3]]])
+    opening_chord(a, a + [.05 * scale, -.05, 0], 1.e-5, body=w)
+
+
+@pytest.mark.parametrize("affine", [False, True])
+def test_cylinder_cap_clearance(affine):
+    from enjade.model.opening import OpeningConflict
+    from solver_helpers import opening_chord
+    from solver_helpers import dat_pair
+
+    model = Model.mesh([], bodies=[dat_pair("cylinder", "mesh")[0]])
+    sim = Simulation(model, cfg=SimulationCfg(solver=SolverSettings(affine_bodies=affine)))
+    # The face covers the cap but all three corners are outside the cylinder.
+    face = np.array([[[-.06, -.05, .321], [.06, -.05, .321], [0., .08, .321]]])
+    opening_chord(face, face + [0., 0., .02], .0005, body=sim.world)
+    with pytest.raises(OpeningConflict):
+        opening_chord(face, face + [0., 0., .02], .0015, body=sim.world)
+    with pytest.raises(OpeningConflict):
+        opening_chord(face, face - [0., 0., .05], 1.e-5, body=sim.world)
+
+
+def _support(body, frame, direction):
+    shape, = body.collision_shapes
+    point = shape.support(frame.T @ direction)
+    return frame @ (shape.vertices[point] if np.isscalar(point) else point)
+
+
+def _canonical(w, points, queries, count):
+    """Embed each synthetic simplex into the actual packed surface table."""
+    from enjade.common.fields import Field
+
+    data = w.integers.numpy().ravel()
+    start = data[Field.contact_features]
+    edge, face, _ = data[start:start+3]
+    key = 0
+    if count:
+        tri = data[Field.surface_tri_indices]
+        line = data[Field.surface_edge_indices]
+        key, indices = ((data[tri], data[tri:tri+1]), (edge, np.sort(data[line+2:line+4])),
+                        (face, data[tri:tri+3]))[count-1]
+        packed = np.zeros((len(points), edge, 3), np.float32)
+        packed[:, indices] = points[:, :count]
+        points = packed
+    return points, np.column_stack((queries, np.full(len(points), key, np.int32)))
+
+
+@pytest.mark.parametrize("a,b", DISTANCE_PAIRS)
+@pytest.mark.parametrize("affine", [False, True])
+@settings(max_examples=3, deadline=None, derandomize=True)
+@example(angle=0., shear=0., gap=2e-6)
+@example(angle=.51, shear=.18, gap=2e-6)
+@example(angle=-.734375, shear=.25, gap=1e-5)
+@given(angle=st.floats(-np.pi, np.pi), shear=st.floats(-.25, .25), gap=st.floats(2e-6, .02))
+def test_support_pair(a, b, affine, angle, shear, gap):
+    """Opposing supports give an exact distance without using the GPU distance algorithm."""
+    from solver_helpers import dat_pair
+
+    count = SIMPLEX.index(b)+1 if b in SIMPLEX else 0
+    bodies = dat_pair(a, "mesh" if count else b)
+    w = Simulation(Model.mesh([], bodies=bodies), cfg=SimulationCfg(
+        solver=SolverSettings(affine_bodies=affine))).world
+    n = 96
+    rng = np.random.default_rng(325)
+    pose = np.zeros((n+2, 2, 12 if affine else 7), np.float32)
+    pose[:, :, 3:] = np.eye(3).ravel() if affine else [1, 0, 0, 0]
+    points = np.zeros((n+2, 3, 3), np.float32)
+    ids = np.tile([0, 1, -1, -1, -1], (n+2, 1)).astype(np.int32)
+    if count:
+        ids[:, 1] = -1
+        ids[:, 2:2+count] = np.arange(count)
+    gaps = np.geomspace(gap, .03, n)
+    normals = (Rotation.from_euler("y", angle) * Rotation.random(n, random_state=rng)).as_matrix()
+    expected = np.empty((n, 2, 3))
+    for i, (normal, t, u) in enumerate(normals):
+        for side in range(1 if count else 2):
+            rot = Rotation.random(random_state=rng) if side else Rotation.identity()
+            frame = rot.as_matrix()
+            if affine:
+                frame[:, 1] += shear * frame[:, 0]
+                pose[i, side, 3:] = frame.T.ravel()
+            else:
+                pose[i, side, 3:] = np.roll(rot.as_quat(), 1)
+            if side == 0:
+                left = _support(bodies[0], frame, normal)
+                right = left + gaps[i]*normal
+                expected[i] = left, right
+            else:
+                pose[i, 1, :3] = right - _support(bodies[1], frame, -normal)
+        if count:
+            offsets = ([0*t], [t, -t], [t, u, -t-u])[count-1]
+            # Keep the supporting plane fixed, varying the dimension of its
+            # intersection with the simplex (vertex, edge or full carrier).
+            if i % count == 1:
+                offsets = [0*t, t+normal, u+normal][:count]
+            elif i % count == 2:
+                offsets = [t, -t, u+normal]
+            points[i, :count] = right + .01*np.array(offsets)
+        elif i % 2:
+            ids[i, :2] = [1, 0]
+            expected[i] = right, left
+            normals[i, 0] *= -1
+    # Interior and a crossing within a few ulps of the supporting plane.
+    if count:
+        z = np.float32(_support(bodies[0], np.eye(3), np.array([0, 0, 1]))[2])
+        points[-1, :, 2] = z + np.spacing(z)*np.array([-2, 6, 6])
+        if count > 1:
+            points[-1, :, 0] = [-.01, .01, 0] if a in ("box", "convex", "cylinder") else [0, .01, 0]
+            points[-1, 2, 1] = .01
+    else:
+        # Place the tilted support slightly inside the opposite side.
+        # Centering the feature too early would discard the tilt.
+        tilt = Rotation.from_euler("y", 6 * np.finfo(np.float32).eps)
+        matrix = tilt.as_matrix()
+        pose[-1, 1, 3:] = matrix.T.ravel() if affine else np.roll(tilt.as_quat(), 1)
+        support = _support(bodies[1], matrix, np.array([-1., 0, 0]))
+        pose[-1, 1, :3] = [.02 - support[0] - np.spacing(np.float32(.04)), 0, -support[2]]
+    for pts, query in ((points, ids), _canonical(w, points, ids, count)):
+        result, status, direction = shape_distance(w, pose, pts, query, reductions=True)
+        assert np.isfinite(result).all()
+        np.testing.assert_array_equal(status[:n, 0], 1)
+        np.testing.assert_array_equal(status[n:, 0], 2)
+        np.testing.assert_array_equal(result[n:, 0], 0)
+        tol = 8e-7 if affine else 1e-7
+        np.testing.assert_allclose(result[:n, 0], gaps, atol=tol)
+        np.testing.assert_allclose(np.linalg.norm(direction[:n], axis=1), 1, atol=1e-5)
+        # Witnesses may slide on a flat support but must stay on its plane.
+        witnesses = result[:n, 1:].reshape(n, 2, 3)
+        for side in range(1 if count else 2):
+            # The query order can differ from body order.
+            sample = witnesses[np.arange(n), (ids[:n, 0] != side).astype(int)]
+            q = pose[:n, side].astype(float)
+            frames = (q[:, 3:].reshape(-1, 3, 3).transpose(0, 2, 1) if affine else
+                      Rotation.from_quat(np.roll(q[:, 3:], -1, axis=1)).as_matrix())
+            local = np.linalg.solve(frames, (sample - q[:, :3])[..., None])[..., 0]
+            assert_surface(bodies[side].collision_shapes[0], local)
+        residual = np.einsum("nij,nj->ni", witnesses - expected, normals[:, 0])
+        np.testing.assert_allclose(residual, 0, atol=tol)
+        span = witnesses[:, 0] - witnesses[:, 1]
+        np.testing.assert_allclose(np.linalg.norm(span, axis=1), result[:n, 0], atol=2e-8)
+        # A certified dual direction may differ from the normalized primal
+        # span, but it must reproduce the gap within the solve tolerance.
+        projected = np.einsum("ij,ij->i", span, direction[:n])
+        np.testing.assert_allclose(projected, gaps, atol=tol)
+        if not affine:
+            np.testing.assert_allclose(span, direction[:n] * result[:n, :1],
+                                       atol=2e-8 if "cylinder" in (a, b) else 2e-7)
+        if not affine and "cylinder" in (a, b):
+            np.testing.assert_allclose(result[:n, 1:].reshape(n, 2, 3), expected, atol=2e-6)
+            np.testing.assert_allclose(direction[:n], -normals[:, 0], atol=4e-3)
+
+
+def test_cylinder_axial_features():
+    from solver_helpers import dat_pair
+
+    w = Simulation(Model.mesh([], bodies=dat_pair("cylinder", "cylinder")), cfg=SimulationCfg(
+        solver=SolverSettings(affine_bodies=False))).world
+    # Parallel sides, caps, rims, containment, then perpendicular axes
+    # with interior/interior, cap/side and intersecting closest features.
+    offsets = [[.05, 0, .01], [.01, 0, .05], [.043, 0, .044], [0, 0, 0],
+               [0, .05, 0], [.05, 0, 0], [.01, .01, 0]]
+    n = len(offsets)
+    pose = np.zeros((n, 2, 7), np.float32)
+    pose[:, :, 3] = 1
+    pose[:, 1, :3] = offsets
+    pose[4:, 1, 3:] = np.array([1, 0, 1, 0]) / np.sqrt(2)
+    ids = np.tile([0, 1, -1, -1, -1], (n, 1)).astype(np.int32)
+    result, status, normal = shape_distance(w, pose, np.zeros((n, 3, 3), np.float32), ids)
+    np.testing.assert_array_equal(status[:, 0], [1, 1, 1, 2, 1, 1, 2])
+    np.testing.assert_allclose(result[:, 0], [.01, .01, .005, 0, .01, .01, 0], atol=1e-8)
+    np.testing.assert_allclose(result[:, 1:4] - result[:, 4:], normal * result[:, :1], atol=1e-8)
+
+
+@pytest.mark.parametrize("affine", [False, True])
+@pytest.mark.parametrize("target", ["capsule", "box", "convex", "cylinder", "edge"])
+@settings(max_examples=3, deadline=None)
+@example(seed=123)
+@example(seed=614)
+@given(seed=st.integers(0, 2**32 - 1))
+def test_cylinder_centered_contact(target, affine, seed):
+    """Rigid changes of frame and endpoint order preserve a symmetric line contact."""
+    from solver_helpers import dat_pair
+
+    edge = target == "edge"
+    bodies = dat_pair("cylinder", "mesh" if edge else target)
+    w = Simulation(Model.mesh([], bodies=bodies), cfg=SimulationCfg(
+        solver=SolverSettings(affine_bodies=affine))).world
+    n = 128
+    rng = np.random.default_rng(seed)
+    rotation = Rotation.random(n, random_state=rng)
+    frame = rotation.as_matrix().transpose(0, 2, 1).reshape(n, 9) if affine else np.roll(rotation.as_quat(), 1, axis=1)
+    pose = np.zeros((n, 2, 3 + frame.shape[1]), np.float32)
+    pose[:, :, 3:] = frame[:, None]
+    if target in ("cylinder", "capsule"):
+        spin = rotation * Rotation.from_euler("z", np.linspace(0., np.pi, n)[:, None])
+        pose[:, 1, 3:] = spin.as_matrix().transpose(0, 2, 1).reshape(n, 9) if affine else np.roll(spin.as_quat(), 1, axis=1)
+    pose[:, 0, :3] = rng.uniform(-.05, .05, (n, 3))
+    origin = pose[:, 0, :3].astype(float)
+    points = np.zeros((n, 3, 3), np.float32)
+    ids = np.tile([0, 1, -1, -1, -1], (n, 1)).astype(np.int32)
+    if edge:
+        ids[:, 1:] = [-1, 0, 1, -1]
+        points[:, 0] = origin + rotation.apply([-.01, 0, .03])
+        points[:, 1] = origin + rotation.apply([.01, 0, .03])
+        direction = [0, 0, 1]
+    else:
+        pose[:, 1, :3] = origin + rotation.apply([.05, 0, 0])
+        direction = [1, 0, 0]
+    normal = rotation.apply(direction)
+    for reverse in (False, True):
+        if reverse:
+            i = 2 if edge else 0
+            ids[:, [i, i+1]] = ids[:, [i+1, i]]
+        result, status, _ = shape_distance(w, pose, points, ids)
+        np.testing.assert_array_equal(status[:, 0], 1)
+        np.testing.assert_allclose(result[:, 0], .01, atol=3e-8)
+        a, b = (.03, .02) if reverse and not edge else (.02, .03)
+        np.testing.assert_allclose(result[:, 1:4], origin + a * normal, atol=5e-7)
+        np.testing.assert_allclose(result[:, 4:], origin + b * normal, atol=5e-7)
+
+
+def test_affine_cylinder_capsule_cap():
+    from solver_helpers import dat_pair
+
+    w = Simulation(Model.mesh([], bodies=dat_pair("cylinder", "capsule")), cfg=SimulationCfg(
+        solver=SolverSettings(affine_bodies=True))).world
+    pose = np.zeros((2, 2, 12), np.float32)
+    pose[:, :, 3:] = np.eye(3).ravel()
+    pose[:, 1, 2] = .06
+    ids = np.array([[0, 1, -1, -1, -1], [1, 0, -1, -1, -1]], np.int32)
+    result, status, _ = shape_distance(w, pose, np.zeros((2, 3, 3), np.float32), ids)
+    np.testing.assert_array_equal(status[:, 0], 1)
+    np.testing.assert_allclose(result[:, 0], .01, atol=1e-7)

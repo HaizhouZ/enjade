@@ -15,7 +15,6 @@ from enjade.contact.runtime_dat import DATRefinementAlgo
 from enjade.model.body_model import BodyMode
 from enjade.model.data import TransitionPhase
 from enjade.model.joints import JointKind
-from enjade.model.primitive import PrimitiveKind
 from enjade.solver._schedule.assembly import AssemblyPlan
 from enjade.solver._schedule.outer import OuterSchedule
 from enjade.solver.refinement import Refinement
@@ -253,17 +252,11 @@ class TrialLineSearchAlgo:
             or model.contact.reference_area
             or any(b.mode != BodyMode.DYNAMIC for b in model.bodies)
             or any(
-                len(b.collision_surface)
-                or b.convex_parts
+                b.has_nonround_geometry
                 or b.slot_count != sum(s.plane_samples() for s in b.primitives)
                 for b in model.bodies
             )
             or any(j.kind != JointKind.REVOLUTE or j.parent < 0 for j in model.joints)
-            or any(
-                s.kind not in (PrimitiveKind.SPHERE, PrimitiveKind.CAPSULE)
-                for b in model.bodies
-                for s in b.primitives
-            )
         ):
             return (
                 "Rigid line search requires floating bodies with revolute joints, at most "
@@ -492,6 +485,8 @@ class DualStateSolve(BindingOwner):
         self.iterations = OuterSchedule()
 
         world = contact.search_pages.world
+        if joint_dat and not world.model.soft_vertex_count:
+            point_dat = False
         spatial_points = hybrid_dat and not joint_dat
         self._bind_transitions(world, point_dat or spatial_points, joint_dat)
         # Rigid meshes already own a complete curved coverage buffer.
@@ -740,17 +735,16 @@ class DualStateSolve(BindingOwner):
         if joint_dat:
             from enjade.model.joint_dat import JointBlockStep
 
-            if body is None or body.joint_data is None:
-                raise ValueError("Joint DAT requires rigid bodies with joints")
+            if body is None:
+                raise ValueError("Joint DAT requires rigid bodies")
             final_rows = 0
-            if hybrid_dat and not w.model.analytic_collision:
+            if hybrid_dat and contact.mesh_contacts and not w.model.analytic_collision:
                 from ._hybrid_dat.spatial import final_row_capacity
                 final_rows = final_row_capacity(w.model, self.dat.search_data.capacity)
             self.joint_acceptance = JointBlockStep(
                 w.model,
                 self.integration,
                 body.data,
-                body.joint_data.frames,
                 self.dat.candidates,
                 self.dat.search_data,
                 self.dat.iteration,
@@ -910,7 +904,7 @@ class DualStateSolve(BindingOwner):
         assert rigid.points is not None
         programs().solver.dual_state_local_pcg.joint_anchor(publish)(
             joint.Rows.as_cute(0), rigid.trial.as_cute(2), rigid.factor.as_cute(1),
-            joint.JointPrevious.as_cute(1), joint.Path.as_cute(3),
+            joint.JointPrevious.as_cute(1),
             joint._body_columns.as_cute(0), rigid.anchor.as_cute(2),
             rigid.points.as_cute(2), rigid.motion.as_cute(2), rigid.curve.as_cute(2),
             *self._state_args(), gpu.current_stream().native_handle,
@@ -925,11 +919,11 @@ class DualStateSolve(BindingOwner):
             return self.section_accept(False)
         if self.joint_acceptance is not None:
             joint = self.joint_acceptance
-            fused = (joint.round_pairs or joint.mixed) and self._fused_anchor
+            fused = (joint.round_pairs or joint.candidate_rows) and self._fused_anchor
             if fused:
                 self._joint_anchor(joint, False)
             else:
-                bind = self.transitions if joint.round_pairs or joint.mixed else self.states
+                bind = self.transitions if joint.round_pairs or joint.candidate_rows else self.states
                 for stage in bind[TransitionPhase.ANCHOR_BIND]:
                     stage()
                 joint.call_path()

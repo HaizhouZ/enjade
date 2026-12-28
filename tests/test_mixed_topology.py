@@ -1,12 +1,14 @@
 import numpy as np
 import pytest
-from enjade import Topology, CosseratMaterial, Simulation, Model, SimulationCfg
-from enjade.model.particles import MPMAlgo, MPMSettings, MPMClay
+from solver_helpers import seed_crack, seed_section
+
+from enjade import CosseratMaterial, Model, Simulation, SimulationCfg, Topology
+from enjade.model.particles import MPMAlgo, MPMClay, MPMSettings
 from enjade.solver.rod import CudaRod
 
 
 def _mixed_bundle(shell=False, reserve=1, clearance=0.0):
-    from enjade import Plasticity, FiberMaterial
+    from enjade import FiberMaterial, Plasticity
 
     q = np.vstack([np.zeros(3), np.eye(3) * 0.053]) + [0.24, 0.18, 0.2]
     if shell:
@@ -57,7 +59,7 @@ def test_mixed_bundle_material_sequence(shell):
     load = w.force.numpy()
     load[-1, 1] = 0.001
     w.set_forces(load)
-    assert top.cut(
+    assert seed_crack(top,
         [0.26, 0.20, 0.22], [1, 0, 0], radius=0.05, gap=0.004, material="fem"
     )
     assert r.graph is not graph
@@ -74,7 +76,7 @@ def test_mixed_bundle_material_sequence(shell):
     w = r.simulation.world
     tail = w.positions()[w.model.mpm.fem_offset :]
     refs = w.reference_snapshot()
-    assert top.cut([0.26, 0.45, 0.31], [1, 0, 0], gap=0.004, material="mpm")
+    assert seed_crack(top, [0.26, 0.45, 0.31], [1, 0, 0], gap=0.004, material="mpm")
     w = r.simulation.world
     assert w.model.mpm.fragment_count == 2
     assert w.model.mpm.fem_offset == r.offset
@@ -86,9 +88,7 @@ def test_mixed_bundle_material_sequence(shell):
     w = r.simulation.world
     mesh = w.positions()[r.offset + r.k * r.n :]
     points = w.model.mpm.x.numpy()
-    assert top.cut(
-        [0.267, 0.33, 0.27], [1, 0, 0], radius=0.01, gap=0.004, material="rod"
-    )
+    assert seed_section(top, 5, gap=.004)
     w = r.simulation.world
     np.testing.assert_array_equal(w.positions()[r.offset + r.k * r.n :], mesh)
     np.testing.assert_array_equal(w.model.mpm.x.numpy(), points)
@@ -110,7 +110,7 @@ def test_mixed_bundle_section_grid(reserve):
     r = _mixed_bundle(reserve=reserve, clearance=0.008)
     graph = r.graph
     top = Topology(r)
-    assert top.cut([0.26, 0.45, 0.31], [1, 0, 0], material="mpm", gap=0)
+    assert seed_crack(top, [0.26, 0.45, 0.31], [1, 0, 0], material="mpm", gap=0)
     assert (r.graph is graph) == (reserve == 2)
     sim = r.simulation
     m = sim.world.model.mpm
@@ -156,53 +156,43 @@ def _closed_skin_system(bundle):
 
 
 @pytest.mark.parametrize("bundle", [False, True])
-def test_mixed_bundle_closed_skin(bundle):
-    import trimesh
-
+@pytest.mark.parametrize("gap", [0., .002])
+def test_mixed_bundle_closed_skin(bundle, gap):
     system, world = _closed_skin_system(bundle)
     system.step()
     top = Topology(system)
     graph = system.graph
-    with pytest.raises(ValueError, match="positive opening"):
-        top.cut([0.113, 0, 0], [1, 0, 0], gap=0, material="mpm")
+    with pytest.raises(ValueError, match="Invalid fracture opening"):
+        seed_crack(top, [0.113, 0, 0], [1, 0, 0], gap=-1, material="mpm")
     assert system.graph is graph and not top.events
     for axis, value in ((0, 0.113), (1, 0.071)):
         old = world()
         m = old.model.mpm
         tail = old.positions()[m.fem_offset :]
         v = old.velocities()[m.fem_offset :]
-        assert top.cut(
-            np.eye(3)[axis] * value, np.eye(3)[axis], gap=0.002, material="mpm"
+        assert seed_crack(top,
+            np.eye(3)[axis] * value, np.eye(3)[axis], gap=gap, material="mpm"
         )
         w = world()
         new = w.model.mpm
         np.testing.assert_array_equal(w.positions()[new.fem_offset :], tail)
         np.testing.assert_array_equal(w.velocities()[new.fem_offset :], v)
         np.testing.assert_array_equal(new.F.numpy(), m.F.numpy())
-        faces = w.model.surface_triangles.numpy()
-        faces = faces[faces[:, 0] < new.fem_offset] - new.nodes
-        points = new.embedding_state.positions.numpy()
-        skin = trimesh.Trimesh(points, faces, process=False)
-        assert skin.is_watertight and skin.is_winding_consistent
-        assert skin.body_count == new.fragment_count == 2 ** (axis + 1)
-        labels = new.skin_labels.numpy()
-        assert len(labels) == len(points)
-        assert np.all(labels[faces] == labels[faces[:, :1]])
+        assert new.particle_contacts and new.point_count == len(new.x)
+        assert new.skin_labels is None and new.point_ids is None
+        assert new.fragment_count == 2 ** (axis + 1)
+        assert np.all(w.model.surface_triangles.numpy() >= new.fem_offset)
+        np.testing.assert_array_equal(new.embedding_state.positions.numpy(), new.x.numpy())
         for label in range(new.fragment_count):
             for i, cut in enumerate((0.113, 0.071)[: axis + 1]):
-                signs = np.sign(points[labels == label, i] - cut)
-                assert np.all(
-                    signs
-                    == np.sign(
-                        new.x.numpy()[new.labels.numpy() == label, i].mean() - cut
-                    )
-                )
+                x = new.x.numpy()[new.labels.numpy() == label, i]
+                assert (x < cut).all() or (x > cut).all()
         system.step()
         if bundle:
             system.download()
         new.check()
     if bundle:
-        assert top.cut([0.081, 0.038, 0.043], [1, 0, 0], material="rod")
+        assert seed_section(top, 2)
         system.step()
         system.download()
         assert world().model.mpm.fragment_count == 4
@@ -215,8 +205,8 @@ def test_mixed_bundle_failure(mode):
     w = r.simulation.world
     graph = r.graph
     with pytest.raises(ValueError, match="Topology"):
-        Topology(r.simulation).cut([0.26, 0, 0], [1, 0, 0], material="mpm")
-    assert top.cut([1, 1, 1], [1, 0, 0], material="fem") is None
+        seed_crack(Topology(r.simulation), [0.26, 0, 0], [1, 0, 0], material="mpm")
+    assert seed_crack(top, [1, 1, 1], [1, 0, 0], material="fem") is None
     assert not top.events and graph is r.graph
     q = w.positions()
     q[-4:, 0] += (q[-4:, 0] - 0.24) * 0.1
@@ -248,18 +238,17 @@ def test_mixed_bundle_rejects_disabled_grid():
 def test_mixed_bundle_refine_untouched_skin(edit):
     system, world = _closed_skin_system(edit != "standalone")
     top = Topology(system)
-    assert top.cut([0.113, 0, 0], [1, 0, 0], gap=0.002, material="mpm")
     w = world()
     m = w.model.mpm
-    # Stretch a closed, two-field material until the longest edge needs
+    # Stretch an intact closed material until the longest edge needs
     # subdivision during a rebuild of another material.
     x = m.x.numpy()
-    x[:, 2] = 0.049 + 1.6 * (x[:, 2] - 0.049)
+    x[:, 2] = 0.049 + 2.0 * (x[:, 2] - 0.049)
     m.x.copy_(x)
     q = w.positions()
     vel = w.velocities()
     sl = slice(m.nodes, m.fem_offset)
-    q[sl, 2] = 0.049 + 1.6 * (q[sl, 2] - 0.049)
+    q[sl, 2] = 0.049 + 2.0 * (q[sl, 2] - 0.049)
     vel[sl] = q[sl] * 0.2
     w.set_kinematics(q, vel)
     w.set_targets(q)
@@ -267,18 +256,15 @@ def test_mixed_bundle_refine_untouched_skin(edit):
     f[m.nodes, 2] = 0.0001
     w.set_forces(f)
     if edit == "rod":
-        assert top.cut([0.081, 0.038, 0.043], [1, 0, 0], material="rod")
+        assert seed_section(top, 2)
     else:
-        assert top.cut([0, 0, 0.05], [0, 0, 1], material="fem")
+        assert seed_crack(top, [0, 0, 0.05], [0, 0, 1], material="fem")
     nw = world()
     n = nw.model.mpm
     assert n.surface > m.surface
-    labels = n.skin_labels.numpy()
-    assert len(labels) == n.surface
-    np.testing.assert_array_equal(labels[: m.surface], m.skin_labels.numpy())
+    assert n.skin_count == n.surface and n.fragment_count == 1
     faces = nw.model.surface_triangles.numpy()
-    faces = faces[faces[:, 0] < n.fem_offset] - n.nodes
-    assert np.all(labels[faces] == labels[faces[:, :1]])
+    assert np.any(faces[:, 0] < n.fem_offset)
     ns = slice(n.nodes, n.fem_offset)
     pos = nw.positions()[ns]
     np.testing.assert_array_equal(pos[: m.surface], q[sl])
@@ -292,7 +278,7 @@ def test_mixed_bundle_refine_untouched_skin(edit):
 
 
 @pytest.mark.parametrize("bundle", [True, False])
-def test_mixed_bundle_skin_force_on_lip(bundle):
+def test_mixed_bundle_proxy_load_transfer(bundle):
     system, world = _closed_skin_system(bundle)
     w = world()
     m = w.model.mpm
@@ -301,18 +287,14 @@ def test_mixed_bundle_skin_force_on_lip(bundle):
     load = w.force.numpy()
     load[m.nodes + hit] = [0.0, 0.0002, 0.0001]
     w.set_forces(load)
-    assert Topology(system).cut([0.115, 0, 0], [1, 0, 0], material="mpm", gap=0.002)
+    assert seed_crack(Topology(system), [0.115, 0, 0], [1, 0, 0], material="mpm", gap=0.002)
     nw = world()
     n = nw.model.mpm
     force = nw.force.numpy()[n.nodes : n.fem_offset]
-    ids = np.flatnonzero(np.any(force != 0, axis=1))
-    assert len(ids) == 2 and len(np.unique(n.skin_labels.numpy()[ids])) == 2
-    np.testing.assert_allclose(
-        force[ids], np.repeat(load[[m.nodes + hit]], 2, axis=0) / 2
-    )
-    np.testing.assert_allclose(
-        n.embedding_state.positions.numpy()[ids].mean(0), q[hit], atol=1.0e-7
-    )
+    assert not n.skin_count
+    applied = load[m.nodes + hit]
+    np.testing.assert_allclose(force.sum(0), applied, atol=1.0e-10)
+    np.testing.assert_allclose(np.cross(n.x.numpy() - q[hit], force).sum(0), 0, atol=1.0e-11)
     system.step()
     if bundle:
         system.download()

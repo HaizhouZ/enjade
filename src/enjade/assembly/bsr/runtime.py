@@ -887,9 +887,9 @@ def collect_lever(integers, positions, body_points, history_data, trial, lever_d
 
 
 @cute.jit
-def body_coefficient(
-    body_mode, mass_matrix, body_ranges, body_partial, joint_offsets, joint_partial, joint_entries, joint_ids, joint_cross, contact_offsets, contact_ends, contact_sources, contact_ids, integers, contact_inputs, positions, history_data, trial, contact_weights, soft, body, a, peer, b, peers, result, analytic, contact_terms=True
-):
+def body_coefficient(body_mode, mass_matrix, body_ranges, body_partial, joint_offsets,
+                     joint_partial, joint_entries, joint_ids, joint_cross,
+                     body, a, peer, b, result):
     result[0] = cutlass.Float32(0)
     if body_mode[body] == 0:
         if body == peer:
@@ -905,52 +905,6 @@ def body_coefficient(
                 joint, side = entry // 2, entry % 2
                 if joint_ids[joint, 1 - side] == peer:
                     result[0] += (joint_cross[0, joint, a, b] if body < peer else joint_cross[0, joint, b, a])
-            if contact_terms and peers[peer] != 0:
-                ra, rb = ContactLeverData.local(), ContactLeverData.local()
-                for vertex in range(
-                    soft + body_ranges[body], soft + body_ranges[body + 1]
-                ):
-                    for at in range(
-                        contact_offsets[0, vertex], contact_ends[0, vertex]
-                    ):
-                        code = contact_sources[0, at]
-                        slot = code // 4
-                        relevant = cutlass.Boolean(False)
-                        for corner in cutlass.range_constexpr(4):
-                            u = contact_ids[0, corner, slot]
-                            if u >= 0:
-                                relevant = (
-                                    relevant
-                                    or integers[
-                                        0,
-                                        integers[0, Field.vertex_body]
-                                        + u,
-                                    ]
-                                    == peer
-                                )
-                        if relevant:
-                            collect_lever(integers, positions, None, history_data, trial,
-                                ra, contact_ids, contact_weights, slot, slot, body, analytic
-                            )
-                            collect_lever(integers, positions, None, history_data, trial,
-                                rb, contact_ids, contact_weights, slot, slot, peer, analytic
-                            )
-                            if code % 4 == ra.first[0]:
-                                for i in cutlass.range_constexpr(3):
-                                    for j in cutlass.range_constexpr(3):
-                                        left = body_jacobian(
-                                            None, body, ra.weight[0], ra.lever, i, a, 6
-                                        )
-                                        right = body_jacobian(
-                                            None, peer, rb.weight[0], rb.lever, j, b, 6
-                                        )
-                                        result[0] += (
-                                            left
-                                            * contact_inputs[
-                                                0, slot, 11 + sym_index(i, j, 3)
-                                            ]
-                                            * right
-                                        )
 
 
 @cute.jit
@@ -1032,12 +986,12 @@ def source_less(a, b, keys):
 
 
 @cute.jit
-def find_column(metadata, begin, end, column):
+def find_column(metadata, begin, end, column, field: cutlass.Constexpr = 0):
     low = cutlass.Int32(begin)
     high = cutlass.Int32(end)
     while low < high:
         middle = (low + high) // 2
-        if metadata[middle, 0] < column:
+        if metadata[middle, field] < column:
             low = middle + 1
         else:
             high = middle
@@ -1596,7 +1550,7 @@ def body_cross_contacts(
 
 
 @cute.jit
-def joint_affine_cross(rows: cute.Tensor, metadata: cute.Tensor, coefficients: cute.Tensor, integers: cute.Tensor, body_mode: cute.Tensor, body_basis: cute.Tensor, joint_offsets: cute.Tensor, joint_entries: cute.Tensor, joint_ids: cute.Tensor, joint_cross: cute.Tensor, body, thread):
+def joint_affine_cross(rows: cute.Tensor, metadata: cute.Tensor, coefficients: cute.Tensor, soft, body_mode: cute.Tensor, body_basis: cute.Tensor, joint_offsets: cute.Tensor, joint_entries: cute.Tensor, joint_ids: cute.Tensor, joint_cross: cute.Tensor, body, thread):
     """Transform each joint cross block once, in shared memory, before contacts."""
     work = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((12, 12), order=(1, 0)))
     for at in range(cutlass.Int32(joint_offsets[body]), cutlass.Int32(joint_offsets[body + 1])):
@@ -1623,8 +1577,8 @@ def joint_affine_cross(rows: cute.Tensor, metadata: cute.Tensor, coefficients: c
                 for k in cutlass.range_constexpr(12):
                     value += cutlass.Float32(body_basis[0, body, k, a]) * work[k, b]
                 node, column = (
-                    cutlass.Int32(integers[0, Field.soft_vertex_count]) + 4 * body + a // 3,
-                    cutlass.Int32(integers[0, Field.soft_vertex_count]) + 4 * peer + b // 3,
+                    soft + 4 * body + a // 3,
+                    soft + 4 * peer + b // 3,
                 )
                 destination = find_column(
                     metadata, cutlass.Int32(rows[4 * node]), cutlass.Int32(rows[4 * node + 1]), column
@@ -1747,15 +1701,17 @@ def _body(body_dofs: cutlass.Constexpr, diagnostic: cute.Tensor, inverse: cute.T
     body = cute.arch.block_idx()[0]
     thread = cute.arch.thread_idx()[0]
     soft = cutlass.Int32(integers[0, Field.soft_vertex_count])
-    # Keep peer flags beyond the shared contact/joint work buffers.
-    peers = cute.make_tensor(cute.arch.get_dyn_smem(cutlass.Int32) + 1024, cute.make_layout(cute.size(body_mode, mode=[0])))
+    # Cross-body contact work follows occupied peer bits. Joint-only
+    # neighbors retain their blocks even when no contact bit is set.
+    words = cute.ceil_div(cute.size(body_mode, mode=[0]), 32)
+    peers = cute.make_tensor(cute.arch.get_dyn_smem(cutlass.Int32) + 1024, cute.make_layout(words))
     result = cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Float32)
     if diagnostic[0, 0] == 0:
         # _counts stores the sum of incidence lengths in the terminal
         # offset. Interior offsets are arena addresses, not a prefix sum.
         entries = cutlass.Int32(contact_offsets[0, cute.size(contact_ends, mode=[1])])
-        if entries > 0:
-            for j in range(thread, cute.size(body_mode, mode=[0]), threads):
+        if entries > 0 and body_mode[body] == 0:
+            for j in range(thread, words, threads):
                 peers[j] = 0
             cute.arch.sync_threads()
             for vertex in range(
@@ -1777,7 +1733,7 @@ def _body(body_dofs: cutlass.Constexpr, diagnostic: cute.Tensor, inverse: cute.T
                                 cutlass.Int32(integers[0, Field.vertex_body]) + u,
                             ])
                             if peer > body:
-                                cute.arch.atomic_or(peers.iterator + (peer) * 1, cutlass.Int32(1))
+                                cute.arch.atomic_or(peers.iterator + peer // 32, cutlass.Int32(1) << (peer % 32))
             cute.arch.sync_threads()
         for part in cutlass.range_constexpr(body_dofs // 3):
             node = soft + body * (body_dofs // 3) + part
@@ -1805,28 +1761,25 @@ def _body(body_dofs: cutlass.Constexpr, diagnostic: cute.Tensor, inverse: cute.T
                             ]
                     else:
                         body_coefficient(
-                            body_mode, mass_matrix, body_ranges, body_partial, joint_offsets, joint_partial, joint_entries, joint_ids, joint_cross, contact_offsets, contact_ends, contact_sources, history_ids, integers, contact_inputs, positions, history_data, body_trial, history_weights,
-                            soft,
-                            body,
-                            row_dof - soft * 3 - body * 6,
-                            (col_dof - soft * 3) // 6,
-                            (col_dof - soft * 3) % 6,
-                            peers,
-                            result,
-                            analytic,
-                            contact_terms=False,
+                            body_mode, mass_matrix, body_ranges, body_partial, joint_offsets,
+                            joint_partial, joint_entries, joint_ids, joint_cross,
+                            body, row_dof - soft * 3 - body * 6, (col_dof - soft * 3) // 6,
+                            (col_dof - soft * 3) % 6, result,
                         )
                     coefficients[(cutlass.Int32(metadata[at, 1]) >> 2) + j % 9] = (
                         result[0]
                     )
         cute.arch.sync_threads()
         if cutlass.const_expr(body_dofs == 12):
-            joint_affine_cross(rows, metadata, coefficients, integers, body_mode, body_basis, joint_offsets, joint_entries, joint_ids, joint_cross, body, thread)
+            joint_affine_cross(rows, metadata, coefficients, soft, body_mode, body_basis, joint_offsets, joint_entries, joint_ids, joint_cross, body, thread)
         records = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((14, 32), order=(1, 0)))
         valid = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_ordered_layout((32,), order=(0,)))
         if entries > 0 and cutlass.Int32(body_mode[body]) == 0:
-            for peer in range(body + 1, cute.size(body_mode, mode=[0])):
-                if peers[peer] != 0:
+            for word in range((body + 1) // 32, words):
+                mask = cutlass.Uint32(peers[word])
+                while mask != 0:
+                    peer = 32 * word + cutlass.Int32(cute.arch.clz(cute.arch.brev(mask)))
+                    mask &= mask - cutlass.Uint32(1)
                     body_cross_contacts(rows, metadata, coefficients, contact_ends, contact_sources, integers, positions, history_data, history_ids, history_weights, contact_inputs, contact_offsets, body_ranges, body_basis, body_points, body_trial,
                         body,
                         peer,
@@ -1856,7 +1809,7 @@ def body(*args):
     a = body.arguments(*args)
     count = cute.size(a.body_mode, mode=[0])
     threads = 256 if cutlass.const_expr(a.body_dofs == 12) else 128
-    shared = cute.ceil_div(count * 4, 16) * 16 + 4096
+    shared = cute.ceil_div(count, 128) * 16 + 4096
     if count > 0:
         _body(*args[:-1]).launch(grid=(count, 1, 1), block=(threads, 1, 1), smem=shared, stream=a.stream)
 
@@ -2654,8 +2607,7 @@ references = linear_kernel(_references, lambda a: (cute.size(a.rows, mode=[0]) -
 
 
 @cute.kernel
-def _support_bits(body_parts: cutlass.Constexpr, bits: cute.Tensor, pairs: cute.Tensor, pair_rows: cute.Tensor, material_rows: cute.Tensor, material_columns: cute.Tensor, joint_offsets: cute.Tensor, joint_entries: cute.Tensor, joint_ids: cute.Tensor):
-    from enjade.assembly.preparation import _row_start
+def _support_bits(body_parts: cutlass.Constexpr, bits: cute.Tensor, material_rows: cute.Tensor, material_columns: cute.Tensor, joint_offsets: cute.Tensor, joint_entries: cute.Tensor, joint_ids: cute.Tensor):
     soft = cute.size(material_rows, mode=[0]) - 1
     nodes = cute.size(bits, mode=[0])
     words = cute.ceil_div(nodes, 32)
@@ -2667,10 +2619,7 @@ def _support_bits(body_parts: cutlass.Constexpr, bits: cute.Tensor, pairs: cute.
         if cute.size(bits, mode=[1]) > words:
             # Before the first contact update all material words are valid.
             bits[row, words] = cutlass.Uint32(0xffffffff) >> (32 - cute.ceil_div(words, 32))
-        if row == 0:
-            pair_rows[soft] = cute.size(pairs, mode=[0])
         if row < soft:
-            pair_rows[row] = _row_start(pairs, row)
             for entry in range(
                 cutlass.Int32(material_rows[row]), cutlass.Int32(material_rows[row + 1])
             ):
@@ -3039,7 +2988,7 @@ _AOT_ENTRIES = (
     (contact, (('diagnostic', 'Int32', 2), ('active_rows', 'Int32', 1), ('inverse', 'Float32', 2), ('rows', 'Int32', 1), ('metadata', 'Int32', 2), ('coefficients', 'Float32', 1), ('forces', 'Float32', 2), ('reserve', 'Int32', 1), ('rhs', 'Float32', 1), ('integers', 'Int32', 2), ('scalars', 'Float32', 2), ('positions', 'Float32', 3), ('numeric_counts', 'Int32', 2), ('history_data', 'Float32', 3), ('contact_inputs', 'Float32', 3), ('material_offsets', 'Int32', 1), ('incidence', 'Int32', 1), ('births', 'Int32', 2), ('body_basis', 'Float32', 4), ('body_points', 'Float32', 3), ('body_trial', 'Float32', 3), ('plane_table', 'Float32', 3), ('plane_active', 'Int32', 3), ('plane_state', 'Float32', 4), ('plane_depth', 'Float32', 3), ('plane_tangent', 'Float32', 4), ('plane_compliance', 'Float32', 3), cutlass.Boolean, cutlass.Float32,)),
     (body, (('diagnostic', 'Int32', 2), ('inverse', 'Float32', 2), ('rows', 'Int32', 1), ('metadata', 'Int32', 2), ('coefficients', 'Float32', 1), ('contact_ends', 'Int32', 2), ('contact_sources', 'Int32', 2), ('rhs', 'Float32', 1), ('residual', 'Float32', 3), ('integers', 'Int32', 2), ('positions', 'Float32', 3), ('history_data', 'Float32', 3), ('history_ids', 'Int32', 3), ('history_weights', 'Float32', 3), ('contact_inputs', 'Float32', 3), ('contact_offsets', 'Int32', 2), ('body_mode', 'Int32', 1), ('body_ranges', 'Int32', 1), ('body_inverse', 'Float32', 4), ('mass_matrix', 'Float32', 3), ('body_partial', 'Float32', 3), ('body_basis', 'Float32', 4), ('body_points', 'Float32', 3), ('body_trial', 'Float32', 3), ('body_diagonal', 'Float32', 6), ('body_rhs', 'Float32', 3), ('joint_offsets', 'Int32', 1), ('joint_entries', 'Int32', 1), ('joint_ids', 'Int32', 2), ('joint_partial', 'Float32', 3), ('joint_cross', 'Float32', 4), cutlass.Boolean,)),
     (publish, (('inverse', 'Float32', 2), ('diagnostic', 'Int32', 2), ('residual', 'Float32', 3), ('rhs', 'Float32', 1), ('integers', 'Int32', 2), ('scalars', 'Float32', 2), ('rows', 'Int32', 1), ('metadata', 'Int32', 2), ('coefficients', 'Float32', 1),)),
-    (support_bits, (('bits', 'Uint32', 2), ('pairs', 'Int32', 2), ('pair_rows', 'Int32', 1), ('material_rows', 'Int32', 1), ('material_columns', 'Int32', 1), ('joint_offsets', 'Int32', 1), ('joint_entries', 'Int32', 1), ('joint_ids', 'Int32', 2),)),
+    (support_bits, (('bits', 'Uint32', 2), ('material_rows', 'Int32', 1), ('material_columns', 'Int32', 1), ('joint_offsets', 'Int32', 1), ('joint_entries', 'Int32', 1), ('joint_ids', 'Int32', 2),)),
     (support_degrees, (('bits', 'Uint32', 2), ('degrees', 'Int32', 1),)),
 )
 

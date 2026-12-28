@@ -18,7 +18,6 @@ class Field:
     section_start = 13
     section_end = 14
     section_width = 15
-    # 16..17 reserved for ABI compatibility.
     contact_offsets = 18
     contact_inc = 19
     dat_candidates = 20

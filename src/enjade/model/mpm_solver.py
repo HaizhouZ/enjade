@@ -6,10 +6,12 @@ from cutlass import cute
 from cutlass.utils import SmemAllocator
 from enjade.aot.declarations import kernel_exports, kernel_launcher, tensor_arguments, variants, worker_kernel
 from enjade.common.fields import Field
+from enjade.common.views import local_arrays
+from enjade.contact.response import affine_point_jacobian
 
 from enjade.assembly.bsr.runtime import (
     add_inertia, block_scan, body_coefficient, contact_point, find_column, jacobian,
-    material_pair_sum, plane_axis_response, vertex_force,
+    joint_affine_cross, material_pair_sum, plane_axis_response, vertex_force,
 )
 from enjade.common.math import determinant as determinant3, nextafter, sym_index
 
@@ -241,7 +243,7 @@ def grid_lift(*args):
 
 
 @cute.kernel
-def _contact(trial: cute.Tensor, control: cute.Tensor, history_data: cute.Tensor, history_rows: cute.Tensor, contact_inputs: cute.Tensor, coefficients: cute.Tensor, diagnostic: cute.Tensor, inverse: cute.Tensor, metadata: cute.Tensor, rhs: cute.Tensor, rows: cute.Tensor, grid_ids: cute.Tensor, layout: cute.Tensor, mapped: cute.Tensor, integers: cute.Tensor, positions: cute.Tensor, ids: cute.Tensor, weights: cute.Tensor, status: cute.Tensor, analytic: cutlass.Boolean, solver_soft: cutlass.Int32, workers: cutlass.Int32):
+def _contact(width: cutlass.Constexpr, body_basis: Optional[cute.Tensor], body_points: Optional[cute.Tensor], trial: cute.Tensor, control: cute.Tensor, history_data: cute.Tensor, history_rows: cute.Tensor, contact_inputs: cute.Tensor, coefficients: cute.Tensor, diagnostic: cute.Tensor, inverse: cute.Tensor, metadata: cute.Tensor, rhs: cute.Tensor, rows: cute.Tensor, grid_ids: cute.Tensor, layout: cute.Tensor, mapped: cute.Tensor, integers: cute.Tensor, positions: cute.Tensor, ids: cute.Tensor, weights: cute.Tensor, status: cute.Tensor, analytic: cutlass.Boolean, solver_soft: cutlass.Int32, workers: cutlass.Int32):
     smem = SmemAllocator()
     block = cute.arch.block_idx()[0]
     thread = cute.arch.thread_idx()[0]
@@ -318,26 +320,37 @@ def _contact(trial: cute.Tensor, control: cute.Tensor, history_data: cute.Tensor
                                 scale = weight
                             for a in cutlass.range_constexpr(3):
                                 contact_jacobian[thread, a, a] = scale
-                        elif part < 2:
+                        elif part < width // 3:
                             body = cutlass.Int32(integers[
                                 0,
                                 cutlass.Int32(integers[0, Field.vertex_body])
                                 + vertex,
                             ])
-                            node = cutlass.Int32(layout[1]) + 2 * body + part
-                            contact_point(
-                                positions, history_data, trial,
-                                slot, corner, vertex, point, analytic
-                            )
-                            for a in cutlass.range_constexpr(3):
-                                point[a] = weight * (
-                                    point[a] - trial[0, body, a]
+                            node = cutlass.Int32(layout[1]) + (width // 3) * body + part
+                            if cutlass.const_expr(width == 12):
+                                for k in cutlass.range_constexpr(3):
+                                    point[k] = body_points[vertex - solver_soft, k, 0]
+                                    if analytic:
+                                        if history_data[0, 16 + corner, slot] > 0:
+                                            point[k] = history_data[0, 20 + 3 * corner + k, slot]
+                                for a in cutlass.range_constexpr(3):
+                                    for b in cutlass.range_constexpr(3):
+                                        contact_jacobian[thread, a, b] = weight * affine_point_jacobian(
+                                            body_basis, 0, body, point, a, b + 3 * part)
+                            else:
+                                contact_point(
+                                    positions, history_data, trial,
+                                    slot, corner, vertex, point, analytic
                                 )
-                            for a in cutlass.range_constexpr(3):
-                                for b in cutlass.range_constexpr(3):
-                                    contact_jacobian[thread, a, b] = (
-                                        (weight * cutlass.Float32(a == b) if part == 0 else jacobian(point, a, b + 3))
+                                for a in cutlass.range_constexpr(3):
+                                    point[a] = weight * (
+                                        point[a] - trial[0, body, a]
                                     )
+                                for a in cutlass.range_constexpr(3):
+                                    for b in cutlass.range_constexpr(3):
+                                        contact_jacobian[thread, a, b] = (
+                                            (weight * cutlass.Float32(a == b) if part == 0 else jacobian(point, a, b + 3))
+                                        )
                     contact_nodes[thread] = node
                 cute.arch.sync_threads()
                 combined = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
@@ -379,7 +392,11 @@ def _contact(trial: cute.Tensor, control: cute.Tensor, history_data: cute.Tensor
                     left = contact_order[pair_index // count]
                     right = contact_order[pair_index % count]
                     row, column = contact_nodes[left], contact_nodes[right]
-                    if row < cutlass.Int32(layout[1]) and row <= column:
+                    soft = cutlass.Int32(layout[1])
+                    # Self blocks already include body contact. All cross
+                    # blocks use the same aggregated endpoint Jacobians.
+                    emit = row < soft or (row - soft) // (width // 3) != (column - soft) // (width // 3)
+                    if emit and row <= column:
                         at = find_column(
                             metadata,
                             cutlass.Int32(rows[4 * row]),
@@ -393,7 +410,12 @@ def _contact(trial: cute.Tensor, control: cute.Tensor, history_data: cute.Tensor
                             for a in cutlass.range_constexpr(3):
                                 for b in cutlass.range_constexpr(3):
                                     value = cutlass.Float32(0)
-                                    if column < cutlass.Int32(layout[1]):
+                                    if row >= soft:
+                                        for k in cutlass.range_constexpr(3):
+                                            for l in cutlass.range_constexpr(3):
+                                                value += (contact_jacobian[left, k, a] * contact_stiffness[k, l]
+                                                          * contact_jacobian[right, l, b])
+                                    elif column < soft:
                                         value = (
                                             contact_jacobian[left, 0, 0]
                                             * contact_stiffness[a, b]
@@ -432,7 +454,7 @@ def _contact(trial: cute.Tensor, control: cute.Tensor, history_data: cute.Tensor
                 cute.arch.sync_threads()
 
 
-@variants(())
+@variants((6,), (12,))
 @kernel_launcher(_contact)
 @cute.jit
 def contact(*args):
@@ -441,52 +463,7 @@ def contact(*args):
 
 
 @cute.jit
-def material_block(factors, pairs, contributions, sources, vertex, column, h, tri_count):
-    # The compact BSR also contains contact-only entries. Search the
-    # immutable upper triangle by geometric vertex IDs, independent of
-    # how many grid rows are active this frame.
-    lo, hi = cutlass.Int32(0), cutlass.Int32(cute.size(pairs, mode=[0]))
-    while lo < hi:
-        mid = (lo + hi) // 2
-        row = cutlass.Int32(pairs[mid, 0])
-        if row < vertex or (row == vertex and pairs[mid, 1] < column):
-            lo = mid + 1
-        else:
-            hi = mid
-    if lo < cute.size(pairs, mode=[0]):
-        if pairs[lo, 0] == vertex and pairs[lo, 1] == column:
-            material_pair_sum(factors, contributions, sources, lo, h, tri_count, True, 0, 1)
-
-
-@cute.jit
-def _numeric_rigid(mass_matrix, body_mode, body_partial, body_ranges, trial, history_data, history_ids, history_weights, contact_inputs, contact_ends, contact_sources, layout, integers, positions, joint_cross, joint_entries, joint_ids, joint_offsets, joint_partial, contact_offsets, analytic, solver_soft, peers, row, column, h):
-    block_result = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
-    block_body, block_part = (
-        (row - cutlass.Int32(layout[1])) // 2,
-        (row - cutlass.Int32(layout[1])) % 2,
-    )
-    block_peer, block_other = (
-        (column - cutlass.Int32(layout[1])) // 2,
-        (column - cutlass.Int32(layout[1])) % 2,
-    )
-    for block_a in cutlass.range_constexpr(3):
-        for block_b in cutlass.range_constexpr(3):
-            body_coefficient(
-                body_mode, mass_matrix, body_ranges, body_partial, joint_offsets, joint_partial, joint_entries, joint_ids, joint_cross, contact_offsets, contact_ends, contact_sources, history_ids, integers, contact_inputs, positions, history_data, trial, history_weights,
-                solver_soft,
-                block_body,
-                3 * block_part + block_a,
-                block_peer,
-                3 * block_other + block_b,
-                peers,
-                block_result,
-                analytic,
-            )
-            h[block_a, block_b] = block_result[0]
-
-
-@cute.jit
-def _numeric_block(mass_matrix, body_mode, body_partial, body_ranges, trial, history_data, history_ids, history_weights, contact_inputs, coefficients, contact_ends, contact_sources, diagnostic, factors, inverse, metadata, rows, grid_ids, layout, integers, positions, joint_cross, joint_entries, joint_ids, joint_offsets, joint_partial, contact_offsets, pairs, contributions, sources, ids, status, analytic, solver_soft, tri_count, peers, row, vertex, at, column):
+def _numeric_block(body_diagonal, mass_matrix, body_mode, body_partial, body_ranges, coefficients, diagnostic, factors, inverse, metadata, rows, grid_ids, layout, joint_cross, joint_entries, joint_ids, joint_offsets, joint_partial, pairs, pair_rows, contributions, sources, ids, status, tri_count, row, vertex, at, column):
     h = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
     for a in cutlass.range_constexpr(3):
         for b in cutlass.range_constexpr(3):
@@ -500,10 +477,30 @@ def _numeric_block(mass_matrix, body_mode, body_partial, body_ranges, trial, his
                 for b in cutlass.range_constexpr(3):
                     h[a, b] = inverse[3 * row + a, 3 + b]
         elif column < cutlass.Int32(layout[1]):
-            material_block(factors, pairs, contributions, sources, vertex,
-                           geometry_row(layout, grid_ids, ids, column), h, tri_count)
+            peer = geometry_row(layout, grid_ids, ids, column)
+            end = pair_rows[vertex + 1]
+            task = find_column(pairs, pair_rows[vertex], end, peer, 1)
+            if task < end:
+                if pairs[task, 1] == peer:
+                    material_pair_sum(factors, contributions, sources, task, h, tri_count, True, 0, 1)
     elif row >= layout[1]:
-        _numeric_rigid(mass_matrix, body_mode, body_partial, body_ranges, trial, history_data, history_ids, history_weights, contact_inputs, contact_ends, contact_sources, layout, integers, positions, joint_cross, joint_entries, joint_ids, joint_offsets, joint_partial, contact_offsets, analytic, solver_soft, peers, row, column, h)
+        if cutlass.const_expr(body_diagonal is not None):
+            i, j = row - layout[1], column - layout[1]
+            if i // 4 == j // 4:
+                for a in cutlass.range_constexpr(3):
+                    for b in cutlass.range_constexpr(3):
+                        h[a, b] = body_diagonal[0, i // 4, i % 4, j % 4, a, b]
+        else:
+            i, j = row - layout[1], column - layout[1]
+            result, = local_arrays(1, (1,))
+            for a in cutlass.range_constexpr(3):
+                for b in cutlass.range_constexpr(3):
+                    body_coefficient(
+                        body_mode, mass_matrix, body_ranges, body_partial, joint_offsets,
+                        joint_partial, joint_entries, joint_ids, joint_cross,
+                        i // 2, 3 * (i % 2) + a, j // 2, 3 * (j % 2) + b, result,
+                    )
+                    h[a, b] = result[0]
     for a in cutlass.range_constexpr(3):
         for b in cutlass.range_constexpr(3):
             coefficients[9 * at + 3 * a + b] = h[a, b]
@@ -526,22 +523,15 @@ def _numeric_block(mass_matrix, body_mode, body_partial, body_ranges, trial, his
 
 @cute.kernel
 def _numeric(
+    width: cutlass.Constexpr,
     diagnostic: cute.Tensor, inverse: cute.Tensor, rows: cute.Tensor, metadata: cute.Tensor, coefficients: cute.Tensor,
-    contact_ends: cute.Tensor, contact_sources: cute.Tensor, rhs: cute.Tensor, residual: cute.Tensor,
-    integers: cute.Tensor, positions: cute.Tensor, history_data: cute.Tensor, history_ids: cute.Tensor,
-    history_weights: cute.Tensor, contact_inputs: cute.Tensor, contact_offsets: cute.Tensor,
-    body_mode: cute.Tensor, body_ranges: cute.Tensor, body_inverse: cute.Tensor, mass_matrix: cute.Tensor, body_partial: cute.Tensor,
-    trial: cute.Tensor, joint_offsets: cute.Tensor, joint_entries: cute.Tensor, joint_ids: cute.Tensor, joint_partial: cute.Tensor, joint_cross: cute.Tensor,
-    factors: cute.Tensor, grid_ids: cute.Tensor, layout: cute.Tensor, pairs: cute.Tensor, contributions: cute.Tensor, sources: cute.Tensor,
-    ids: cute.Tensor, status: cute.Tensor, analytic: cutlass.Boolean, solver_soft: cutlass.Int32, tri_count: cutlass.Int32, workers: cutlass.Int32):
-    # All rows read the same rigid peer mask. Publish it once per CTA.
+    rhs: cute.Tensor, residual: cute.Tensor,
+    body_mode: cute.Tensor, body_ranges: cute.Tensor, body_inverse: cute.Tensor, mass_matrix: Optional[cute.Tensor], body_partial: Optional[cute.Tensor],
+    body_diagonal: Optional[cute.Tensor], body_rhs: Optional[cute.Tensor], body_basis: Optional[cute.Tensor],
+    joint_offsets: cute.Tensor, joint_entries: cute.Tensor, joint_ids: cute.Tensor, joint_partial: cute.Tensor, joint_cross: cute.Tensor,
+    factors: cute.Tensor, grid_ids: cute.Tensor, layout: cute.Tensor, pairs: cute.Tensor, pair_rows: cute.Tensor, contributions: cute.Tensor, sources: cute.Tensor,
+    ids: cute.Tensor, status: cute.Tensor, solver_soft: cutlass.Int32, tri_count: cutlass.Int32, workers: cutlass.Int32):
     tid = cute.arch.thread_idx()[0]
-    bodies = cute.size(body_mode, mode=[0])
-    peers = cute.make_tensor(cute.arch.get_dyn_smem(cutlass.Int32), cute.make_layout(bodies))
-    if bodies > 0:
-        for at in range(tid, bodies, 128):
-            peers[at] = peers.element_type(1)
-        cute.arch.sync_threads()
     # Each contact contributes up to 16 lifted endpoints. Longer rows
     # traverse the remaining columns in the same half warp.
     thread = tid % 16
@@ -562,28 +552,41 @@ def _numeric(
             ):
                 column = cutlass.Int32(metadata[at, 0])
                 if column >= row:
-                    _numeric_block(mass_matrix, body_mode, body_partial, body_ranges, trial, history_data, history_ids, history_weights, contact_inputs, coefficients, contact_ends, contact_sources, diagnostic, factors, inverse, metadata, rows, grid_ids, layout, integers, positions, joint_cross, joint_entries, joint_ids, joint_offsets, joint_partial, contact_offsets, pairs, contributions, sources, ids, status, analytic, solver_soft, tri_count, peers, row, vertex, at, column)
+                    _numeric_block(body_diagonal, mass_matrix, body_mode, body_partial, body_ranges, coefficients, diagnostic, factors, inverse, metadata, rows, grid_ids, layout, joint_cross, joint_entries, joint_ids, joint_offsets, joint_partial, pairs, pair_rows, contributions, sources, ids, status, tri_count, row, vertex, at, column)
             if row >= cutlass.Int32(layout[1]) and thread < 3:
                 body, part = (
-                    (row - cutlass.Int32(layout[1])) // 2,
-                    (row - cutlass.Int32(layout[1])) % 2,
+                    (row - cutlass.Int32(layout[1])) // (width // 3),
+                    (row - cutlass.Int32(layout[1])) % (width // 3),
                 )
-                rhs[3 * row + thread] = residual[
-                    solver_soft + 2 * body + part, thread, 0
-                ]
-                for b in cutlass.range_constexpr(6):
+                if cutlass.const_expr(width == 12):
+                    rhs[3 * row + thread] = body_rhs[0, body, 3 * part + thread]
+                else:
+                    rhs[3 * row + thread] = residual[solver_soft + 2 * body + part, thread, 0]
+                for b in cutlass.range_constexpr(width):
                     inverse[3 * row + thread, b] = body_inverse[
                         body, 3 * part + thread, b, 0
                     ]
 
 
-@variants(())
+@cute.kernel
+def _compact_cross(rows: cute.Tensor, metadata: cute.Tensor, coefficients: cute.Tensor, layout: cute.Tensor,
+                   mode: cute.Tensor, basis: cute.Tensor, offsets: cute.Tensor, entries: cute.Tensor,
+                   ids: cute.Tensor, cross: cute.Tensor):
+    joint_affine_cross(rows, metadata, coefficients, layout[1], mode, basis, offsets, entries,
+                       ids, cross, cute.arch.block_idx()[0], cute.arch.thread_idx()[0])
+
+
+@variants((6,), (12,))
 @kernel_launcher(_numeric)
 @cute.jit
 def numeric(*args):
     a = numeric.arguments(*args)
-    shared = cute.ceil_div(cute.size(a.body_mode, mode=[0]) * 4, 16) * 16
-    _numeric(*args[:-1]).launch(grid=(a.workers, 1, 1), block=(128, 1, 1), smem=shared, stream=a.stream)
+    _numeric(*args[:-1]).launch(grid=(a.workers, 1, 1), block=(128, 1, 1), stream=a.stream)
+    if cutlass.const_expr(a.width == 12):
+        if cute.size(a.joint_entries, mode=[0]) > 0:
+            _compact_cross(a.rows, a.metadata, a.coefficients, a.layout, a.body_mode, a.body_basis,
+                           a.joint_offsets, a.joint_entries, a.joint_ids, a.joint_cross).launch(
+                grid=(cute.size(a.body_mode, mode=[0]), 1, 1), block=(256, 1, 1), smem=576, stream=a.stream)
 
 
 @cute.kernel
@@ -618,9 +621,9 @@ def bulk_diagonal(*args):
                                       block=(64, 1, 1), stream=a.stream)
 
 @cute.kernel
-def _compact_body_bulk(diagonal: cute.Tensor, layout: cute.Tensor, geometry_soft: cutlass.Int32, bodies: cutlass.Int32):
+def _compact_body_bulk(diagonal: cute.Tensor, layout: cute.Tensor, geometry_soft: cutlass.Int32, dofs: cutlass.Int32):
     if cute.arch.thread_idx()[0] == 0:
-        for i in range(6 * bodies):
+        for i in range(dofs):
             diagonal[0, 3 * cutlass.Int32(layout[1]) + i] = diagonal[0, 3 * geometry_soft + i]
 
 @variants(())
@@ -628,7 +631,7 @@ def _compact_body_bulk(diagonal: cute.Tensor, layout: cute.Tensor, geometry_soft
 @cute.jit
 def compact_body_bulk(*args):
     a = compact_body_bulk.arguments(*args)
-    if a.bodies > 0:
+    if a.dofs > 0:
         _compact_body_bulk(*args[:-1]).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=a.stream)
 
 
@@ -706,18 +709,26 @@ def aot_exports():
 _LAYOUT = {
     name: (rank, kind)
     for rank, kind, fields in (
+        (6, "f", "body_diagonal"),
         (1, "i", "body_mode body_ranges grid_ids incidence contributions sources joint_entries joint_offsets layout material_offsets mpm_status rows status labels"),
         (2, "i", "contact_ends contact_offsets contact_sources control diagnostic history_rows ids integers joint_ids mapped metadata world_status"),
         (3, "i", "history_ids plane_active"),
         (2, "i", "pairs"),
+        (1, "i", "pair_rows"),
         (1, "f", "coefficients rhs parameters volume mass plastic_volume determinant radius"),
         (2, "f", "diagonal factors forces inverse scalars weights world_displacement samples x v F G"),
-        (3, "f", "body_partial contact_inputs displacement history_data history_weights joint_partial mass_matrix plane_compliance plane_table positions residual solution trial"),
-        (4, "f", "body_inverse joint_cross plane_state plane_tangent"),
+        (3, "f", "body_points body_rhs body_partial contact_inputs displacement history_data history_weights joint_partial mass_matrix plane_compliance plane_table positions residual solution trial"),
+        (4, "f", "body_basis body_inverse joint_cross plane_state plane_tangent"),
     )
     for name in fields.split()
 }
 
 
 def aot_arguments(function, choices):
-    return tensor_arguments(function, choices, _LAYOUT.__getitem__, lambda name: choices[0])
+    def enabled(name):
+        if name in ("mass_matrix", "body_partial"):
+            return choices[0] == 6
+        if name in ("body_diagonal", "body_rhs", "body_basis", "body_points"):
+            return choices[0] == 12
+        return choices[0]
+    return tensor_arguments(function, choices, _LAYOUT.__getitem__, enabled)

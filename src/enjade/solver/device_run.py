@@ -457,9 +457,8 @@ class RunRecordingAlgo(StateRecord, lifetime=Lifetime.CAPTURE):
         self.rod = world.rod
         if batch is not None:
             self.positions = gpu.empty((frames, world.n, 3))
-        assets = world.model.assets or dict.fromkeys(world.model.shell_names, "fem")
-        for name, kind in assets.items():
-            span = world.model.sample_slice(name)
+        for name in world.model.assets or world.model.shell_names:
+            kind, span = world.model.sample_layout(name)
             if kind == "fem":
                 self.samples[name] = self.positions[:, span]
                 continue

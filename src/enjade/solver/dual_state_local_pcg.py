@@ -213,7 +213,7 @@ def parallel_transition(*args):
 def _joint_anchor(
     publish: cutlass.Constexpr, rows: cute.Tensor,
     body_transition_data_trial: cute.Tensor, body_transition_data_factor: cute.Tensor,
-    fractions: cute.Tensor, path: cute.Tensor, columns: cute.Tensor,
+    fractions: cute.Tensor, columns: cute.Tensor,
     body_transition_data_anchor: cute.Tensor, body_transition_data_points: cute.Tensor,
     body_transition_data_motion: cute.Tensor, body_transition_data_curve: cute.Tensor,
     diagnostic: cute.Tensor, integration_aligned: cute.Tensor, integration_anchor: cute.Tensor,
@@ -228,18 +228,15 @@ def _joint_anchor(
     # One block owns all body coordinates and surface points of this world.
     w = cute.arch.block_idx()[0]
     lane = cute.arch.thread_idx()[0]
-    for at in cutlass.range(lane, 12 * cute.size(path, mode=[1]), 128):
+    for at in cutlass.range(lane, 12 * cute.size(body_transition_data_motion, mode=[1]), 128):
         if cutlass.const_expr(publish):
-            publish_coordinate(fractions, path, columns, integration_status,
+            publish_coordinate(fractions, body_transition_data_motion, columns, integration_status,
                                body_transition_data_anchor, w, at)
         else:
             # The maximal path and the affine sweep share a single delta.
             body, k = at // 12, at % 12
             delta = body_transition_data_trial[w, body, k] - body_transition_data_anchor[w, body, k]
             body_transition_data_motion[w, body, k] = delta
-            column = columns[body]
-            if column >= 0:
-                path[w, body, column, k] = delta
             if k == 0:
                 body_transition_data_factor[w, body] = 1.0
             if at == 0:
@@ -264,7 +261,7 @@ def _joint_anchor(
                      integration_velocity, plane_table)
 
 
-joint_anchor = batched_kernel(_joint_anchor, "path", (False,), (True,), tile=None)
+joint_anchor = batched_kernel(_joint_anchor, "body_transition_data_motion", (False,), (True,), tile=None)
 
 
 @cute.kernel
@@ -431,7 +428,7 @@ def aot_exports():
 def aot_arguments(function, choices):
 
     layouts = {'diagnostic': (2, 'i'), 'integration_aligned': (3, 'f'), 'integration_anchor': (3, 'f'), 'integration_displacement': (3, 'f'), 'integration_factors': (2, 'f'), 'integration_integers': (2, 'i'), 'integration_positions': (3, 'f'), 'integration_scalars': (2, 'f'), 'integration_status': (2, 'i'), 'integration_target': (3, 'f'), 'integration_trial': (3, 'f'), 'integration_velocity': (3, 'f'), 'plane_table': (3, 'f'), 'body_transition_assembly_displacement': (3, 'f'), 'body_transition_data_anchor': (3, 'f'), 'body_transition_data_committed': (3, 'f'), 'body_transition_data_curve': (3, 'f'), 'body_transition_data_factor': (2, 'f'), 'body_transition_data_force': (3, 'f'), 'body_transition_data_inertia': (3, 'f'), 'body_transition_data_mode': (1, 'i'), 'body_transition_data_motion': (3, 'f'), 'body_transition_data_params': (3, 'f'), 'body_transition_data_points': (3, 'f'), 'body_transition_data_prior': (3, 'f'), 'body_transition_data_rdot': (4, 'f'), 'body_transition_data_target': (3, 'f'), 'body_transition_data_trial': (3, 'f'), 'body_transition_data_velocity': (3, 'f'), 'integration_gravity': (2, 'f'), 'body_transition_data_basis': (4, 'f'), 'body_transition_data_parameters': (3, 'f'), 'arg_complete_cursor': (2, 'i'), 'arg_complete_degrees': (2, 'i'), 'arg_complete_local_error': (1, 'i'), 'arg_complete_plane_active': (3, 'i'), 'arg_complete_plane_counts': (1, 'i'), 'arg_complete_plane_depth': (3, 'f'), 'arg_complete_plane_previous_normals': (3, 'f'), 'arg_complete_plane_recovered': (4, 'f'), 'arg_complete_plane_state': (4, 'f'), 'arg_complete_plane_table': (3, 'f'), 'arg_contact_history_control': (2, 'i'), 'arg_contact_history_data': (3, 'f'), 'arg_contact_history_ids': (3, 'i'), 'arg_contact_history_previous': (2, 'i'), 'arg_contact_history_rows': (2, 'i'), 'arg_contact_history_state': (3, 'f'), 'arg_contact_history_weights': (3, 'f'), 'arg_contact_inputs': (3, 'f'), 'arg_integration_displacement': (3, 'f'), 'arg_integration_factors': (2, 'f'), 'arg_integration_integers': (2, 'i'), 'arg_integration_positions': (3, 'f'), 'arg_integration_scalars': (2, 'f'), 'arg_integration_settings': (2, 'f'), 'arg_integration_status': (2, 'i'), 'arg_body_pose': (3, 'f'), 'arg_body_prior': (3, 'f')}
-    layouts.update(rows=(1, "i"), fractions=(2, "f"), path=(4, "f"), columns=(1, "i"))
+    layouts.update(rows=(1, "i"), fractions=(2, "f"), columns=(1, "i"))
     if function is analytic_refresh:
         from enjade.contact.views import contact_layout
         layouts["active"] = (1, "i")

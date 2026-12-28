@@ -69,9 +69,9 @@ def restore_contacts(old, new, *, source=None, moved=None):
     if source is not None:
         mapping, shift = _feature_map(old, new, source)
     else:
-        m = old.model.mpm
-        start, stop = m.nodes, m.fem_offset
-        shift = new.model.mpm.nodes - start
+        span = old.model.material_slice("mpm")
+        start, stop = span.start, span.stop
+        shift = new.model.material_slice("mpm").start - start
         if new.n - old.n != shift or old.cap != new.cap:
             raise ValueError("Field replacement changed the collision layout")
         if moved is not None:

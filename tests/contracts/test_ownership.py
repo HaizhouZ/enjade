@@ -6,7 +6,7 @@ from types import FunctionType, MemberDescriptorType, MethodType
 from weakref import ReferenceType
 
 import pytest
-from solver_helpers import box
+from solver_helpers import box, seed_section
 
 from enjade import CudaRod, Simulation, SimulationCfg
 
@@ -92,12 +92,7 @@ def test_ownership(scene):
     sim.enable_graph()
     sim.step()
     check(sim)
-    assert sim.topology.cut(
-        sim.positions("rope" if model.fluids else "rod")[0, :2].mean(0),
-        (1, 0, 0),
-        material="rod",
-        gap=0.004,
-    )
+    assert seed_section(sim.topology, 0, gap=.004)
     check(sim)
 
 
@@ -105,7 +100,7 @@ def test_standalone_controller_stays_outside_world():
     rod = CudaRod(strand(), 0.002, contact=True)
     rod.step()
     check(rod.simulation)
-    rod.cut(5, gap=0.004)
+    seed_section(rod, 5, gap=0.004)
     rod.step()
     check(rod.simulation)
 

@@ -29,20 +29,24 @@ class MaterialTopologyData(StateRecord, Generic[TensorT, SizeT], lifetime=Lifeti
     tri_count: SizeT
 
 
-def material_row_tiles(pairs: gpu.Tensor, soft: int) -> gpu.Tensor:
+def material_row_tiles(pairs: gpu.Tensor, soft: int, tiled: bool) -> tuple[gpu.Tensor, gpu.Tensor]:
     """Build the immutable lane map once per shared topology, outside graph capture."""
-    if not len(pairs):
-        return gpu.empty((2, 0), dtype=gpu.int32)
+    rows = gpu.empty(soft + 1, dtype=gpu.int32)
+    if not soft:
+        rows.fill_(0)
+        return rows, gpu.empty((2, 0), dtype=gpu.int32)
     kernels = programs().assembly.preparation
     stream = gpu.current_stream().native_handle
-    ends = gpu.empty(soft, dtype=gpu.int32)
-    kernels.tile_counts(pairs.as_cute(1), ends.as_cute(0), stream)
+    ends = gpu.empty(soft if tiled else 0, dtype=gpu.int32)
+    kernels.tile_counts(pairs.as_cute(1), rows.as_cute(0), ends.as_cute(0), stream)
+    if not tiled:
+        return rows, gpu.empty((2, 0), dtype=gpu.int32)
     device.scan(ends, inplace=True)
     segments = int(ends[soft - 1 : soft].numpy()[0])
     tiles = gpu.empty((2, ((segments + 3) // 4) * 32), dtype=gpu.int32)
     tiles.fill_(-1)
-    kernels.row_tiles(pairs.as_cute(1), ends.as_cute(0), tiles.as_cute(1), stream)
-    return tiles
+    kernels.row_tiles(pairs.as_cute(1), rows.as_cute(0), ends.as_cute(0), tiles.as_cute(1), stream)
+    return rows, tiles
 
 
 @dataclass(eq=False)
@@ -50,6 +54,7 @@ class MaterialConnectivityData(StateRecord, Generic[TensorT], lifetime=Lifetime.
     offsets: TensorT = field(init=False)
     incidence: TensorT = field(init=False)
     pairs: TensorT = field(init=False)
+    pair_rows: TensorT = field(init=False)
     tiles: TensorT = field(init=False)
     contributions: TensorT = field(init=False)
     sources: TensorT = field(init=False)
@@ -162,4 +167,4 @@ class MaterialPlanAlgo:
             data.contributions = data.offsets = data.rows
             data.columns = data.incidence
             data.static_capacity = 8 * soft
-        data.tiles = material_row_tiles(data.pairs, soft)
+        data.pair_rows, data.tiles = material_row_tiles(data.pairs, soft, world.model.mpm is None)

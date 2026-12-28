@@ -46,19 +46,66 @@ imports. Keep the allowed graph in `pyproject.toml`. Material code sees the
 narrow scheduling protocols. The checker inspects the common dispatch site
 without trying to infer object ownership from the spelling of a method call.
 
-The contact checker reads the production `DAT_PRIMITIVES` table and source
+The contact checker reads the production `SHAPE_KINDS` and `ROUND_PRIMITIVES` tables and source
 ASTs without importing the simulation or launching kernels. A new scene field, primitive, motion mode or joint kind
 requires updating the declared axes. Check the declared geometry capabilities against the separate CuTe selectors.
 
+Use `Model.sample_layout` for named reads and recordings and `Model.material_slice`
+for packed vertex ranges. MPM stores point slots followed by skin slots.
+Use `point_count`, `skin_count` and `sample_labels` in contact order.
+For resident fracture these are capacities. The device membership mask
+determines which slots participate in contact. Particle indices need not
+be sample indices.
+A body's `collision_shapes` lists primitives then convex parts. Its mesh faces
+come from `collision_surface`. Round-only kernels share `has_nonround_geometry`.
+
+The static matrix factors material laws by their exposed geometry before
+crossing FEM layout, rod, grid layout, rigid geometry, joint and plane presence
+with fluid mode, editable walls and conservation. Each admitted scene is
+crossed with every topology target and operation. Rows describe planner
+availability, including rejected combinations. They do not guarantee that a
+particular blade, gap or contact configuration permits a cut. The checker
+also verifies independent fluid feedback launches and post-edit rebinding.
+
+The opening matrix crosses supported edit operations and edited representations
+with the solid contact geometries. It checks that material planners submit remeshed
+vertex displacements through the same pre-publication DAT call, including
+mixed MPM surfaces. Distinct MPM point fields retain a closest-approach
+check because their interaction takes place on the grid. ST-FLIP rebinds its walls after an accepted edit.
+Use `python tests/contact_matrix.py --csv` to inspect the rows.
+
 The contact matrix checks both operand orders and reports each symmetric pair
-once. It distinguishes prescribed motion, explicit rejection and candidate
-routes. Each cell uses one configuration. Dynamic rigid DAT uses a joint
-with a support body when needed. Fluid coupling uses triangulated walls and
-affine dynamic bodies. Grid contacts use local DAT when required. A rejection
+once. The joint matrix varies both motion modes, both shape kinds, the
+joint type and whether connected bodies may collide. When adjacency removes
+the only mesh pair, the scalar solve retains joint and plane limits without
+requiring a contact tree. The matrix distinguishes prescribed motion, explicit rejection and candidate
+routes. Each cell uses one configuration. Dynamic rigid DAT can bind a single moving body without a joint. The fluid boundary includes planes, rigid shapes and exposed MPM particles.
+Both six-coordinate and affine rigid predictors receive fluid impulses.
+The solid search omits internal pairs of the same MPM velocity field.
+A shared domain may contain independent fracture fields. Grid contacts use local DAT when required. A rejection
 applies to that configuration only. Distance predicates, VT/EE scanning,
 joint eligibility, frame scheduling, solver bindings and topology dispatch
 are checked separately. The checks inspect selected branches and call sites.
 They cannot establish numerical convergence or prove end-to-end contact.
+
+Run `python -m pytest --long tests/test_mixed_dat.py::test_only_connected_pair`
+to exercise each joint matrix entry with at least one moving endpoint on
+the GPU. Every case checks graph completion and finite poses. Cases with a
+dynamic endpoint also check contact publication against the adjacency
+policy. The default suite runs a small mesh and capsule subset.
+
+### Sparse material rows
+
+The material plan owns the upper-triangle row offsets in geometric vertex
+order. A change in active grid size only changes the mapping to solver rows.
+Mesh assembly uses a tiled traversal. Compact assembly looks up each FEM
+column within its geometric row and leaves contact-only blocks to contact
+assembly. Both sum the same element factors.
+
+MeshBudget selects the resident sparse row width at bind time. Mesh and
+mixed products share block multiplication and transpose handling. Grid
+scatter products accumulate atomically alongside the sparse rows. The
+standalone mesh solver caches assembled blocks in shared memory.
 
 ### Binding a solver
 
@@ -135,6 +182,39 @@ state transactions on Python 3.11 and 3.12. It does not execute CUDA.
 
 Keep material-specific physics, native interop and cross-stream regressions
 when the shared checks cannot observe their failure modes.
+
+### Fracture and coupling across domains
+
+Synchronous worlds use contact work and material stress for contact-driven
+fracture. The solver supplies ordinary mesh contact forces. Particle skins
+and fluid loading have the limitations described in the material guide.
+
+1. Use only accepted material states and signed contact loads. Changing
+   a tool name must not affect damage. Tool geometry and velocity enter
+   through the contact solver.
+2. Remove rigid motion and accumulate work over material neighbours
+   or connected load patches. A blocked edit retains its work. Trial iterations
+   cannot publish irreversible damage.
+3. Publish material history and connectivity together through the World
+   transaction. Preserve mass, plastic strain, surviving creases and clamps.
+   Initialize the clearance for contact gradients and use the public DAT
+   path for the remaining opening. Keep ordinary contact for reentry.
+
+| Domain | Physical contribution and representation |
+| --- | --- |
+| Volume FEM | Initiate on loaded patches. Extend existing cracks under local tensile and shear loads, preserving J2 history and independent fronts. |
+| Shell FEM, cloth and paper | Use edge forces, bending moments and material directions. Preserve plastic strain and crease history on surviving elements. |
+| Cosserat rod | Resolve section forces and moments using all six degrees of freedom. Preserve the rod block preconditioner. |
+| Solid MPM | Map material links to the shared grid with the transfer weights. Allow independent velocities across a crack and preserve intact ligaments, plasticity and compaction. Keep the matrix-free operator. |
+| Rigid and articulated bodies | Return reactions and torques to the dynamic body. Account for prescribed motion as external work. Only explicitly breakable connections have a failure law. |
+| ST-FLIP | Use the partitioned pressure and impulse exchange. Refresh moving walls after a split, including newly exposed fragments. Fluid separation requires no solid damage variable. |
+
+Cross each supported fracture target with its admissible loading partners
+and check both operand orders. Include loading without tool contact,
+compression during failure, unloading, separation, recontact and mixed
+World reset. Check plastic history across edits and repeat with smaller steps. Report actual tool travel, connected pieces and
+damage outside the loaded region separately from the number of edits.
+Passing a dispatch check alone does not certify any of these measurements.
 
 ## Choosing a check
 

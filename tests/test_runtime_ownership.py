@@ -2,9 +2,9 @@
 
 import numpy as np
 import pytest
-from solver_helpers import box
-
 from contracts.scenes import moving_box, pinned_strand
+from solver_helpers import box, seed_crack, seed_section
+
 from enjade import Simulation, SimulationCfg, SolverSettings
 from enjade.common import runtime as gpu
 from enjade.model.body_model import rotation
@@ -173,7 +173,7 @@ def test_rod_stream_order_across_cut(contact, monkeypatch):
     assert (reader, writer) in joins
     joins.clear()
     with gpu.stream(writer):
-        assert Topology(rod).cut([0.105, 0, 0], [1, 0, 0], gap=0.002)
+        assert seed_section(Topology(rod), 10, gap=.002)
     assert (writer, reader) in joins
     with gpu.stream(reader):
         rod.step()
@@ -219,7 +219,7 @@ def test_rod_alternating_streams_match_serial_after_cut():
         for i in range(8):
             with gpu.stream(b):
                 if i == 4:
-                    assert Topology(rod).cut([0.105, 0, 0], [1, 0, 0], gap=0.002)
+                    assert seed_section(Topology(rod), 10, gap=.002)
                 rod.set_load(gravity=(0, i / 8, -9.81))
             with gpu.stream(a):
                 rod.step()
@@ -258,7 +258,7 @@ def test_retired_mesh_bindings_release_without_cyclic_gc():
                 tracked[f"{stage}.{name}"] = weakref.ref(obj)
 
         record("initial")
-        assert Topology(sim).cut([0.035, 0, 0], [1, 0, 0])
+        assert seed_crack(Topology(sim), [0.035, 0, 0], [1, 0, 0])
         sim.step()
         record("rebound")
         return tracked
@@ -486,7 +486,7 @@ def test_rod_graph_misalignment_invalidates_shared_owner(monkeypatch):
         rod.reset,
         rod.simulation.step,
         rod.simulation.world.positions,
-        lambda: Topology(rod).cut([0.1, 0, 0], [1, 0, 0]),
+        lambda: seed_section(Topology(rod), 9, 1),
     )
     for action in actions:
         with pytest.raises(RuntimeError, match="716.*cudaGraphLaunch.*replay"):

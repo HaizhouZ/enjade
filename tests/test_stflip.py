@@ -4,10 +4,11 @@ import itertools
 
 import numpy as np
 import pytest
+from contracts.scenes import fluid_settings as settings
+from contracts.scenes import plate, slider, solid, water
+from solver_helpers import seed_crack, seed_section
 
-from contracts.scenes import fluid_settings as settings, plate, solid, water
 from enjade import ShellMaterial, SolverSettings
-from contracts.scenes import slider
 from enjade.solver.stflip import STFLIP, STFLIPSettings
 
 
@@ -97,7 +98,7 @@ def test_articulated_impulse():
     assert f.world.body_velocity.numpy()[1, 2] < -0.01
     np.testing.assert_allclose(
         f.world.body_velocity.numpy()[1, :3] * b[1].mass,
-        f.impulse.numpy()[-8:].sum(0),
+        f.impulse.numpy()[f.owner.numpy() == 1].sum(0),
         atol=1e-6,
     )
     f.step()
@@ -241,11 +242,11 @@ def test_wall_cut(monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(STFLIP, "_restore_flow", reject_rebind)
         with pytest.raises(RuntimeError, match="fluid migration failed"):
-            f.cut([0.14, 0.1, 0], [1, 0, 0], gap=0.04)
+            seed_crack(f._editor(), [0.14, 0.1, 0], [1, 0, 0], gap=0.04)
     assert f.handle is handle and f.simulation.graph is graph
     assert f.simulation.world is world
     f.check()
-    assert f.cut([0.14, 0.1, 0], [1, 0, 0], gap=0.04)
+    assert seed_crack(f._editor(), [0.14, 0.1, 0], [1, 0, 0], gap=0.04)
     np.testing.assert_array_equal(f.x.numpy(), old)
     assert f.args.nt > 2
     for _ in range(12):
@@ -505,7 +506,7 @@ def test_immersed_rod_fem_and_plastic_skin():
         j = f.impulse.numpy()
         loads += [np.linalg.norm(j[a:b]) for a, b in itertools.pairwise(ids)]
     assert np.all(loads > 0)
-    assert len(np.unique(f.material_ids.numpy())) > f.material_ids.shape[1]
+    assert len(np.unique(f.skin_ids.numpy())) > f.skin_ids.shape[1]
     assert f.rod.frames == 12
     f.reset()
     f.step()
@@ -526,7 +527,7 @@ def test_replaced_rod_invalidates_coupling_before_writes(contact_rod):
     flow = STFLIP(points, np.zeros_like(points), settings(0.002), rod=rod)
     flow.step()
     flow.check()
-    rod.cut(4, gap=0.002)
+    seed_section(rod, 4, gap=0.002)
     rod.step()
     before = rod.nodes.numpy()
     frames = rod.frames
@@ -563,25 +564,71 @@ def test_stale_rod_rejected_before_binding_and_replay(contact_rod):
         np.testing.assert_array_equal(flow.x.numpy(), before[1])
 
 
-def test_cut_skin_impulse_stays_on_loaded_fragment():
-    from enjade import Topology
+@pytest.mark.parametrize("continuous", [False, True])
+def test_skin_impulse_has_local_support_and_preserves_moment(continuous):
+    from contracts.scenes import fluid_scene
+    from solver_helpers import apic_spin
+    from stflip_suite import shell
 
+    from enjade import MPMCfg, MPMSettings, Simulation, TriangleMeshCfg
+
+    scene = fluid_scene("none")
+    cfg = MPMSettings(nodes=24, spacing=.012, dt=.002, sweeps=5, continuous_embedding=continuous)
+    for name, center in zip(("a", "b"), (.065, .205), strict=True):
+        c = np.array([center, .18, .14])
+        x = (np.indices((2, 2, 2)).reshape(3, -1).T - .5) * .006 + c
+        vertices, faces = shell(np.full(3, .012), c - .006, 1, True)
+        scene.mpm[name] = MPMCfg(positions=x, rest_volumes=.006**3, settings=cfg,
+                                 surface=TriangleMeshCfg(vertices=vertices, faces=faces))
+    sim = Simulation(scene)
+    flow, m = sim.world.flow, sim.world.mpm
+    start = sim.world.model.material_slice("skin").start
+    force = np.zeros(flow.impulse.shape, np.float32)
+    force[start] = [1e-5, -2e-5, 3e-5]
+    flow.impulse.copy_(force)
+    flow._feedback(flow.impulse)
+    mass = m.mass.numpy().astype(float)
+    x = m.x.numpy().astype(float)
+    impulse = mass[:, None] * m.v.numpy()
+    spin = apic_spin(x, m.G.numpy().reshape(-1, 3, 3), mass, cfg.spacing)
+    np.testing.assert_array_equal(impulse[8:], 0)
+    np.testing.assert_array_equal(spin[8:], 0)
+    np.testing.assert_allclose(impulse.sum(0), force[start], atol=2e-11)
+    arm = x - flow.now.numpy()[start]
+    np.testing.assert_allclose((np.cross(arm, impulse) + spin).sum(0), 0, atol=2e-12)
+    flow.check()
+
+    # Move the loaded sample out of both particle stencils. Stale weights
+    # would kick the original block again instead of detecting lost support.
+    sim.world.position_data[start:start + 1].copy_(np.array([[.135, .18, .14]], np.float32))
+    before = m.v.numpy()
+    flow._feedback(flow.impulse)
+    with pytest.raises(RuntimeError, match="code 8 "):
+        flow.check()
+    np.testing.assert_array_equal(m.v.numpy(), before)
+
+
+def test_cut_skin_impulse_stays_on_loaded_fragment():
     from stflip_suite import mixture
+
+    from enjade import Topology
 
     rod = mixture(0.002)
     editor = Topology(rod)
     for axis, value in enumerate((0.107, 0.071)):
         normal = np.eye(3)[axis]
-        assert editor.cut(normal * value, normal, gap=0.002, material="mpm")
+        assert seed_crack(editor, normal * value, normal, gap=0.002, material="mpm")
     points = water()
     flow = STFLIP(points, points * 0, settings(0.002), rod=rod)
     m = flow.world.model.mpm
     labels = m.labels.numpy()
     assert np.bincount(labels).min() < 16
-    skin = m.skin_labels.numpy()
+    assert not m.skin_count
+    owner = flow.owner.numpy()
     impulse = np.zeros(flow.impulse.shape, np.float32)
-    for field in np.unique(skin):
-        sample = m.nodes + np.flatnonzero(skin == field)[0]
+    for field in np.unique(labels):
+        particle = np.flatnonzero(labels == field)[0]
+        sample = np.flatnonzero(owner == -2 - particle)[0]
         impulse[sample, 2] = 1e-6
         flow.impulse.copy_(impulse)
         before = m.v.numpy()
@@ -651,3 +698,110 @@ def test_wall_cells_match_swept_boxes(monkeypatch, bins):
             i, k = pairs[k]
             expected.remove((cell, i))
     assert not expected
+
+
+@pytest.mark.parametrize("wall", ["plane", "box", "sphere", "capsule", "cylinder", "convex", "particles", "mixed", "separate"])
+def test_domain_boundary(wall):
+    from contracts.scenes import fluid_scene
+    from solver_helpers import apic_spin, dat_pair
+
+    from enjade import (
+        MPMCfg,
+        MPMClay,
+        MPMSettings,
+        PlaneCfg,
+        SceneCfg,
+        Simulation,
+        STFLIPCfg,
+    )
+
+    x = water(3)
+    cfg = settings(.002, gravity=(0, 0, -9.81))
+    scene = SceneCfg(fluids={"water": STFLIPCfg(positions=x, velocities=np.tile([0., 0., -5.], (len(x), 1)), settings=cfg)})
+    if wall == "plane":
+        scene.planes["floor"] = PlaneCfg(normal=(0, 0, 1), offset=.12)
+    elif wall not in ("particles", "mixed", "separate"):
+        slab, _ = dat_pair(wall, "mesh")
+        slab.translation[:] = [.134, .134, .09 if wall == "capsule" else .10]
+        scene.obstacles = (slab,)
+    else:
+        if wall != "particles":
+            scene.mpm.update(fluid_scene("mixed").mpm)
+        scene.mpm["clay2"] = MPMCfg(
+            positions=np.indices((5, 5, 2)).reshape(3, -1).T * .006 + [.122, .122, .112],
+            rest_volumes=.006**3, material=MPMClay(),
+            fragments=np.ones(50, np.int32) if wall == "separate" else None,
+            settings=MPMSettings(nodes=24, spacing=.012, dt=cfg.dt, sweeps=5))
+    sim = Simulation(scene)
+    assert sim.capture_run().launch(3).result()["error"] == 0
+    flow = sim.world.flow
+    flow.check()
+    faces = flow.tri.numpy()
+    assert (np.diff(np.sort(faces, axis=1), axis=1) > 0).all()
+    if wall == "separate":
+        assert sim.world.has_mesh_contact_pairs()
+        m = sim.world.model.mpm
+        np.testing.assert_array_equal(m.skin_labels.numpy()[:len(m.point_ids)], 1)
+        np.testing.assert_array_equal(m.skin_labels.numpy()[len(m.point_ids):], 0)
+    if wall == "mixed":
+        # The skin must remain visible to the fluid, with no internal VT/EE search.
+        assert len(flow.tri) > 8 * len(sim.world.model.mpm.point_ids)
+        assert len(flow.skin_ids) == sim.world.model.mpm.surface - flow.shell_count
+        assert not sim.world.has_mesh_contact_pairs()
+        assert not sim.world.tree_specs
+        m = sim.world.model.mpm
+        np.testing.assert_allclose(m.embedding_state.positions.numpy()[:len(m.point_ids)],
+                                   m.x.numpy()[m.point_ids], atol=1e-6)
+    if wall == "plane":
+        assert flow.x.numpy()[:, 2].min() >= .12099
+    elif scene.obstacles:
+        assert sim.world.body_velocity.numpy()[0, 2] < -.06
+    else:
+        assert sim.world.model.mpm.v.numpy()[:, 2].min() < -.06
+    if flow.shell_count:
+        # A zero-resultant couple must survive transfer to the APIC spin.
+        from enjade.common import runtime as gpu
+
+        m = sim.world.model.mpm
+        ids = np.arange(len(m.x)) if m.point_ids is None else m.point_ids
+        first = len(flow.now) - 6 * len(ids)
+        offsets = flow.now.numpy()[first:].reshape(-1, 6, 3) - m.x.numpy()[ids, None]
+        impulse = np.zeros(flow.now.shape, np.float32)
+        load = impulse[first:].reshape(-1, 6, 3)
+        load[:, :3] = np.roll(np.eye(3), 1, axis=1) * 1.e-5
+        load[:, 3:] = -load[:, :3]
+        # Superpose translation on alternating samples. Other materials
+        # in the same grid must receive neither impulse nor spin.
+        load[1::2] += np.array([1., -2., 3.], np.float32) * 1.e-6
+        before = m.G.numpy().astype(float)
+        v = m.v.numpy()
+        flow.impulse.copy_(gpu.tensor(impulse))
+        flow._feedback(flow.impulse)
+        linear = np.zeros_like(v)
+        angular = np.zeros_like(v)
+        linear[ids] = load.sum(1)
+        angular[ids] = np.cross(offsets, load).sum(1)
+        mass = m.mass.numpy()
+        np.testing.assert_allclose((m.v.numpy() - v) * mass[:, None], linear, atol=2e-10)
+        delta = (m.G.numpy() - before).reshape(-1, 3, 3)
+        spin = apic_spin(m.x.numpy().astype(float), delta, mass, m.settings.spacing)
+        np.testing.assert_allclose(spin, angular, atol=2e-11)
+        np.testing.assert_allclose(delta + delta.transpose(0, 2, 1), 0., atol=2e-5)
+
+
+@pytest.mark.parametrize("plane", [False, True])
+def test_zero_radius_keeps_other_boundaries(plane):
+    from dataclasses import replace
+
+    from contracts.scenes import fluid_scene
+
+    from enjade import PlaneCfg, Simulation
+
+    scene = fluid_scene("none")
+    clay = fluid_scene("mixed").mpm["clay"]
+    scene.mpm["points"] = replace(clay, surface=None, settings=replace(clay.settings, particle_radius_ratio=0))
+    if plane:
+        scene.planes["floor"] = PlaneCfg(normal=(0, 0, 1), offset=.12)
+    sim = Simulation(scene)
+    assert len(sim.world.flow.tri) == 2 * int(plane)
+    assert sim.capture_run().launch(2).result()["error"] == 0

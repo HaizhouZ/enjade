@@ -918,7 +918,8 @@ def test_grid_embedding_uses_shared_mesh_queues(mpm_scenes, obstacle, limited, m
         from enjade.solver._schedule.policy import MeshBudget
 
         monkeypatch.setattr(MeshBudget, "share", property(lambda self: 1))
-    m, sim = mpm_scenes.local_scene(True, obstacle=obstacle, elastic=True, sweeps=5)
+    # Cover the initial external gap so the cache has cross-domain work before impact.
+    m, sim = mpm_scenes.local_scene(True, obstacle=obstacle, elastic=True, sweeps=5, cache_slack=.004)
     sim.solver_options.audit_contact_queues = True
     sim.enable_graph()
     for _ in range(4):
@@ -927,6 +928,8 @@ def test_grid_embedding_uses_shared_mesh_queues(mpm_scenes, obstacle, limited, m
     report, = sim.execution_report()
     _assert_candidates(report)
     assert sum(report["cache"]) == 16
+    ids = sim.world.contact_snapshot()["ids"]
+    assert len(ids) and np.all((ids >= m.fem_offset).any(axis=1))
     for phase in ("anchor", "incremental", "terminal"):
         assert sum(row[0] for row in report[phase + "_keys"]) > 0
 

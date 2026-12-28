@@ -4,11 +4,13 @@ from collections.abc import Mapping
 from itertools import combinations
 
 import numpy as np
-from hypothesis import example, given, settings, strategies as st
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
+from solver_helpers import box, seed_section
 
 from enjade import Simulation, SimulationCfg, SolverSettings
 from enjade.common.fields import Field
-from solver_helpers import box
+
 from .scenes import groups, mixed
 
 
@@ -99,7 +101,7 @@ def test_pair_coverage(angle, travel, cut, hit):
     names = {name for group in groups(scene).values() if isinstance(group, Mapping) for name in group}
     sim = Simulation(scene, cfg=SimulationCfg(dt=0.002, solver=SolverSettings(hybrid_dat_coordinates="unit")))
     if cut:
-        assert sim.topology.cut((0.112, 0.04, 0.1), (1, 0, 0), material="rod", gap=0.004) is not None
+        assert seed_section(sim.topology, 4, gap=.004) is not None
     model = sim.world.model
     (solver,) = sim._solvers
     solver._prepare_frame()

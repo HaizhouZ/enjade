@@ -1,12 +1,13 @@
 """Run the same workloads in separate processes for each checkout."""
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from statistics import median
 from time import perf_counter
 
 import numpy as np
-from contracts.scenes import fluid_scene, snapshot
+from contracts.scenes import fluid_scene, slider, snapshot
 from cuda.bindings import runtime as cu
 from solver_helpers import box
 
@@ -21,12 +22,23 @@ from enjade import (
     SolverSettings,
 )
 from enjade.common import runtime as gpu
+from enjade.model.primitive import Primitive
 from enjade.model.scene import cloth
 
 
 def cases(long):
     yield "rigid", SceneCfg(obstacles=(box(angular=(.2, .1, .4)),)), 1, None
     yield "fem", cloth(21), 1, None
+    for kind in ("mesh", "box"):
+        bodies, joint = slider()
+        if kind == "box":
+            bodies[1].primitives = (Primitive.box([.02] * 3),)
+        sheet = cloth(9, size=.14, height=.144, pinned=False)
+        for body in bodies:
+            body.translation[:2] -= np.array([.14, .14])
+        model = sheet.with_bodies(bodies, joints=[joint])
+        model.contact.capacity = 1024
+        yield f"joint-{kind}", model, 1, SimulationCfg(dt=.004, sweeps=5, solver=SolverSettings.mesh_hybrid())
     yield "rod", SceneCfg(rods={"rope": RodCfg(centerline=np.linspace(
         [.04, .04, .1], [1.32, .04, .1], 129), pinned=(0,))}), 1, None
     for n in ([8, 16, 32] if long else [16]):
@@ -38,6 +50,10 @@ def cases(long):
     for n in ([1, 4, 16] if long else [4]):
         yield f"mixed{n}", fluid_scene("mixed"), n, None
     if long:
+        scene = fluid_scene("mixed")
+        clay = scene.mpm["clay"]
+        scene.mpm["points"] = replace(clay, positions=clay.positions - [.06, .04, .025], surface=None)
+        yield "mixed-samples", scene, 1, None
         for radius in (0, 2):
             cfg = SimulationCfg(sweeps=5, solver=SolverSettings(pcg_radius=radius, inner=8))
             yield f"plane{radius}", cloth(33, height=.0009, pinned=False), 1, cfg

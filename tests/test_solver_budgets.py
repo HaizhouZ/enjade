@@ -22,17 +22,17 @@ def test_invalid_budgets_rejected_before_device_setup(value):
 def test_failed_updates_are_atomic(replace):
     grid = Model.mesh([], mpm=particles())
     grid.contact.normal_form = "minmap"
-    affine = SolverSettings(affine_bodies=True, hybrid_dat_coordinates=None)
-    cfg = SimulationCfg(dt=.001, sweeps=5, solver=affine if replace else SolverSettings())
+    unsupported = SolverSettings(pcg_radius=1, hybrid_dat_coordinates=None)
+    cfg = SimulationCfg(dt=.001, sweeps=5, solver=unsupported if replace else SolverSettings())
     sim = Simulation(cloth(5) if replace else grid, cfg=cfg, num_envs=2)
     Simulation._validate_solver_configuration([cloth(5), grid], SolverSettings())
     run = sim.capture_run() if replace else None
     worlds, solvers = tuple(sim.worlds), tuple(sim._solvers)
-    with pytest.raises(ValueError, match="6D rigid"):
+    with pytest.raises(ValueError, match="block Jacobi"):
         if replace:
             sim.replace_world(1, grid, None, None)
         else:
-            sim.solver_options = affine
+            sim.solver_options = unsupported
     assert sim.solver_options == cfg.solver and sim.device_run is run
     assert tuple(sim.worlds) == worlds and tuple(sim._solvers) == solvers
     if run:

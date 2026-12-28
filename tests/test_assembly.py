@@ -32,7 +32,7 @@ def check_topology():
                     )
         topology = MaterialTopologyData(gpu.tensor(elements), triangles)
         plan = MaterialPlanAlgo(
-            SimpleNamespace(plan=topology), SimpleNamespace(model=SimpleNamespace(soft_vertex_count=vertices))
+            SimpleNamespace(plan=topology), SimpleNamespace(model=SimpleNamespace(soft_vertex_count=vertices, mpm=None))
         ).data
         pairs, offsets, sources = plan.pairs.numpy(), plan.contributions.numpy(), plan.sources.numpy()
         actual = {
@@ -576,7 +576,9 @@ def test_material_tiles_irregular_rows():
     for sizes in ([], [1], [8, 9, 33, 17, 1], [2, 64, 3, 128, 1, 35, 7]):
         pairs = np.array([(i, i + j) for i, n in enumerate(sizes) for j in range(n)],
                          dtype=np.int32).reshape(-1, 2)
-        tasks, vertices = material_row_tiles(gpu.tensor(pairs), len(sizes)).numpy()
+        rows, tiles = material_row_tiles(gpu.tensor(pairs), len(sizes), tiled=True)
+        np.testing.assert_array_equal(rows.numpy(), np.cumsum([0, *sizes]))
+        tasks, vertices = tiles.numpy()
         assert len(tasks) % 32 == 0
         np.testing.assert_array_equal(np.sort(tasks[tasks >= 0]), np.arange(len(pairs)))
         np.testing.assert_array_equal(np.sort(vertices[vertices >= 0]), np.arange(len(sizes)))

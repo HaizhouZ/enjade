@@ -22,19 +22,19 @@ def _scalar_joint_rows(
     ids: cute.Tensor,
     rows: cute.Tensor,
     status: cute.Tensor,
-    columns: cutlass.Int32,
     stride: cutlass.Int32,
-    endpoints: cutlass.Int32,
+    terminal: cutlass.Int32,
 ):
     # One warp per joint, one signed constraint per lane.
     # Atomic reservation preserves the CUDA append/failure semantics; the order
     # among concurrently scheduled blocks/lanes is not deterministic.
     joint, lane = cute.arch.block_idx()[0], cute.arch.thread_idx()[0]
-    p, c, slide = desc[4 * joint], desc[4 * joint + 1], desc[4 * joint + 2] != 0
+    p, c, slide = desc[6 * joint], desc[6 * joint + 1], desc[6 * joint + 2] != 0
     k, sign = lane // 2, (1 if lane % 2 != 0 else -1)
-    if k < (11 if slide else 6):
+    signed_count = desc[6 * joint + 4]
+    if lane < signed_count:
         gp, gc, bound, valid = jacobi_joint_bound(
-            anchor, trial, frames, joint, p, c, slide, k, sign, status, True)
+            anchor, trial, frames, joint, p, c, slide, signed_count, k, sign, status, True)
         pc, cc = cutlass.Int32(-1), body_columns[c]
         if p >= 0:
             pc = body_columns[p]
@@ -46,7 +46,7 @@ def _scalar_joint_rows(
             row = cute.arch.atomic_add(rows.iterator, cutlass.Int32(1))
             if row >= stride:
                 cute.arch.atomic_or(status.iterator + 2, cutlass.Int32(1))
-            elif endpoints == 2:
+            elif terminal == 1:
                 # World and static parents contribute zero, with a valid dummy index.
                 ids[2 * row], ids[2 * row + 1] = max(pc, 0), max(cc, 0)
                 soft[2 * row], soft[2 * row + 1] = cutlass.Float32(gp), cutlass.Float32(gc)
@@ -56,23 +56,19 @@ def _scalar_joint_rows(
                 scale[2 * row] = 1.0 / norm
                 scale[2 * row + 1] = max(cutlass.Float32(gp), 0.0) + max(cutlass.Float32(gc), 0.0)
                 budget[row] = cutlass.Float32(bound) / norm
-                if endpoints == 1:
-                    # Keep the same column order as a dense scan, even for
-                    # reversed joint edges and static parents.
-                    first = pc <= cc
-                    ids[2 * row], ids[2 * row + 1] = max(min(pc, cc), 0), max(max(pc, cc), 0)
-                    for h in cutlass.range_constexpr(2):
-                        value = cutlass.Float32(gp if first == (h == 0) else gc)
-                        raw[row >> 5, joint_tile_slot(h, row)] = value
-                        local[row >> 5, joint_tile_slot(h, row)] = value / norm
+                # Keep the same column order as a dense scan, even for
+                # reversed joint edges and static parents.
+                first = pc <= cc
+                ids[2 * row], ids[2 * row + 1] = max(min(pc, cc), 0), max(max(pc, cc), 0)
+                for h in cutlass.range_constexpr(2):
+                    value = cutlass.Float32(gp if first == (h == 0) else gc)
+                    raw[row >> 5, joint_tile_slot(h, row)] = value
+                    local[row >> 5, joint_tile_slot(h, row)] = value / norm
+                if terminal == 2:
+                    soft[2 * row] = cutlass.Int32(-1).bitcast(cutlass.Float32)
+                    soft[2 * row + 1] = cutlass.Int32(32 * joint + lane).bitcast(cutlass.Float32)
                 else:
-                    for col in cutlass.range(columns):
-                        value = gc if col == cc else (gp if col == pc else cutlass.Float64(0.0))
-                        raw[row >> 5, joint_tile_slot(col, row)] = cutlass.Float32(value)
-                        local[row >> 5, joint_tile_slot(col, row)] = cutlass.Float32(value) / norm
-                    # Stable key for the ordered rigid LP.
-                    ids[2 * row], ids[2 * row + 1] = -1, 32 * joint + lane
-                soft[2 * row], soft[2 * row + 1] = cutlass.Float32(0.0), cutlass.Float32(0.0)
+                    soft[2 * row], soft[2 * row + 1] = cutlass.Float32(0.0), cutlass.Float32(0.0)
                 bounds[row] = cutlass.Float32(bound)
 
 
@@ -156,14 +152,14 @@ def append_scalar(anchor: cute.Tensor, trial: cute.Tensor, desc: cute.Tensor,
                   local: cute.Tensor, scale: cute.Tensor, budget: cute.Tensor,
                   frames: cute.Tensor, body_columns: cute.Tensor, raw: cute.Tensor,
                   bounds: cute.Tensor, soft: cute.Tensor, ids: cute.Tensor, rows: cute.Tensor,
-                  status: cute.Tensor, columns: cutlass.Int32, joints: cutlass.Int32,
-                  stride: cutlass.Int32, endpoints: cutlass.Int32, stream: cuda.CUstream):
+                  status: cute.Tensor, joints: cutlass.Int32,
+                  stride: cutlass.Int32, terminal: cutlass.Int32, stream: cuda.CUstream):
     """Append maximal joint bounds to the local Jacobi rows."""
     if joints > 0:
         _scalar_joint_rows(anchor, trial, desc, local, scale, budget, frames, body_columns,
-                           raw, bounds, soft, ids, rows, status, columns, stride, endpoints).launch(
+                           raw, bounds, soft, ids, rows, status, stride, terminal).launch(
                                grid=[joints, 1, 1], block=[32, 1, 1], stream=stream)
-    if endpoints == 2:
+    if terminal == 1:
         _order_endpoints(local, raw, scale, budget, bounds, soft, ids, rows, stride).launch(
             grid=[1, 1, 1], block=[128, 1, 1], stream=stream)
 

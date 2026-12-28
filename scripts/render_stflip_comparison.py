@@ -278,7 +278,6 @@ names = {
     "shake": "横向晃动后停杯",
     "wave": "驻波衰减",
     "float": "自由浮块",
-    "cut": "切开柔性水袋",
     "bag": "柔性水袋",
     "paper": "纤维纸盒盛水",
     "pool": "水滴撞击水面",
@@ -294,7 +293,7 @@ names = {
 
 def experiment(case):
     dirs = [root / f"{v}-suite" / f"{case}-125-6" for v in versions]
-    if case in ("cut", "bag", "paper", "gas"):
+    if case in ("bag", "paper", "gas"):
         dirs[0] = root / "well00-other" / dirs[0].name
     if a.every_step:
         dirs = [root / f"{v}-capture" / f"{case}-125-6" for v in versions]
@@ -306,14 +305,7 @@ def experiment(case):
     solids = [
         read(d, "solid.npz") if (d / "solid.npz").exists() else None for d in dirs
     ]
-    meshes = [
-        {
-            z: read(d, z + ".npz")
-            for z in ["mesh", "opening"]
-            if (d / (z + ".npz")).exists()
-        }
-        for d in dirs
-    ]
+    meshes = [read(d, "mesh.npz") if (d / "mesh.npz").exists() else None for d in dirs]
     n = min(len(d["t"]) for d in data)
     for i in range(n):
         t = data[0]["t"][i]
@@ -340,7 +332,7 @@ def experiment(case):
                 in ("shake", "cylinder", "wave", "thin", "still", "deep", "float")
                 else center[2]
             )
-            if case in ("bag", "cut", "paper"):
+            if case in ("bag", "paper"):
                 center[2] = 0.064
             if case == "mixed":
                 center[2] = 0.042
@@ -348,13 +340,8 @@ def experiment(case):
             if solid is not None:
                 # Record at step 1, then every fourth/fifth/etc step.
                 idx = round(t * 125) - 1
-                cut = idx >= len(solid["first"])
-                mesh = meshes[k]["opening" if cut else "mesh"]
-                points = (
-                    solid["second"][idx - len(solid["first"])]
-                    if cut
-                    else solid["first"][idx]
-                )
+                mesh = meshes[k]
+                points = solid["first"][idx]
                 tri = mesh["tri"] - (len(mesh["q"]) - len(points))
                 if case not in ("mixed", "float"):
                     tri = tri[points[tri].mean(1)[:, 1] > b[1] / 2]

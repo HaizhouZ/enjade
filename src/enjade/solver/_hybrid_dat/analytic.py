@@ -248,13 +248,11 @@ def _motion_shapes(model):
 
     shapes, owners = [], []
     for i, body in enumerate(model.bodies):
-        if body.convex_parts or len(body.collision_surface):
+        if body.has_nonround_geometry:
             raise ValueError("Primitive motion bounds require sphere/capsule collision geometry only")
         points = np.asarray(body.points, dtype=np.float64)
         covered = np.zeros(len(points), dtype=bool)
         for shape in body.primitives:
-            if shape.kind not in (PrimitiveKind.SPHERE, PrimitiveKind.CAPSULE):
-                raise ValueError("Expected sphere or capsule motion geometry")
             axis = np.zeros(3)
             if shape.kind == PrimitiveKind.CAPSULE:
                 axis = shape.rotation[:, 2].astype(float) * shape.size[1]

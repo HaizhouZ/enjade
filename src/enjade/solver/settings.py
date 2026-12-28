@@ -209,9 +209,7 @@ def _auto_coordinates(model, options):
     if model.mpm is not None:
         from ._schedule.policy import MeshBudget
 
-        if options.joint_dat or options.affine_bodies:
-            return None
-        return "unit" if MeshBudget.requires_local_grid_contact(model) else None
+        return "unit" if MeshBudget.requires_local_grid_contact(model) and options.affine_bodies == options.joint_dat else None
     if (not model.soft_vertex_count or model.analytic_collision or model.joints
             or not model.contact.self_contact or not len(model.data.tri_indices)
             or model.data.dat_group is not None or any(b.mode != "static" for b in model.bodies)):
@@ -228,6 +226,11 @@ def effective_settings(worlds, requested):
         if len(modes) == 1:
             requested = replace(requested, hybrid_dat_coordinates=modes.pop())
     return requested
+
+
+def requires_section_lp(model):
+    return (getattr(model, "rod_sections", None) is not None and model.mpm is None
+            and (model.analytic_collision or any(b.mode != "static" for b in model.bodies)))
 
 
 def world_settings(world, common):
@@ -265,23 +268,15 @@ def validate_solver_configuration(models, options):
     models = tuple(models)
     for model in models:
         validate_contact_binding(model.contact, options.cloth_only_fb_offset)
+        if requires_section_lp(model) and not (
+            options.affine_bodies and options.joint_dat and options.point_dat
+            and options.hybrid_dat_coordinates in ("auto", "unit")
+        ):
+            raise ValueError("Rod sections with analytic or moving obstacles require SolverSettings.mesh_hybrid()")
         if getattr(model, "rod_sections", None) and (options.pcg_radius or options.coarse_modes):
             raise ValueError("Rod sections use chain preconditioning")
         if model.mpm is not None:
             from ._schedule.policy import MeshBudget
-
-            if model.contact.self_contact and model.analytic_collision:
-                from enjade.model.primitive import DAT_PRIMITIVES
-
-                surface = "particles" if model.mpm.particle_contacts else "triangles"
-                allowed = DAT_PRIMITIVES[surface]
-                for body in model.bodies:
-                    invalid = next((p.kind.value for p in body.primitives if p.kind not in allowed), None)
-                    if body.convex_parts or invalid:
-                        raise ValueError(
-                            f"Unsupported MPM contact geometry: {surface} against {invalid or 'convex'}. "
-                            "Use a triangulated rigid collision surface."
-                        )
 
             # The topology determines the required route independently of
             # user switches. A disabled route must never change eligibility.
@@ -297,7 +292,7 @@ def validate_solver_configuration(models, options):
                 )
             if options.pcg_radius:
                 raise ValueError("Matrix-free MPM requires block Jacobi PCG")
-            if options.point_dat:
+            if options.point_dat and not options.joint_dat:
                 raise ValueError("Independent Point DAT is incompatible with MPM embeddings")
             if options.hybrid_dat_coordinates in ("unit", "mm") and (
                 options.hybrid_dat_coordinates != "unit" or ((len(model.planes) or model.bodies) and not model.mpm.settings.local_dat)
@@ -325,5 +320,3 @@ def validate_solver_configuration(models, options):
                 raise ValueError("Cloth PD and coarse modes require a triangle shell")
             if options.coarse_modes > model.soft_vertex_count:
                 raise ValueError("coarse_modes exceeds the cloth vertex count")
-    if options.affine_bodies and any(model.mpm is not None for model in models):
-        raise ValueError("MPM currently requires 6D rigid bodies")

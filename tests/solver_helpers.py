@@ -1,8 +1,22 @@
 """Shared independent solver references and model fixtures."""
 from functools import lru_cache
 from pathlib import Path
+
 import numpy as np
+
 from enjade.model.body_model import BodyModel
+
+
+def apic_spin(x, G, mass, spacing):
+    """Per-particle angular momentum carried by the APIC velocity gradient."""
+    # A trilinear distribution on cell centers followed by equal weights
+    # on the eight corners has diagonal second moment D. The corner term
+    # is h^2/4, independent of the subcell phase.
+    phase = (x / spacing - 0.5) % 1
+    D = spacing**2 * (0.25 + phase * (1 - phase))
+    B = G * D[..., None, :]
+    spin = (B - B.swapaxes(-1, -2))[..., [2, 0, 1], [1, 2, 0]]
+    return mass[:, None] * spin
 
 
 def box(mode="dynamic", center=(0, 0, 0.5), angular=(0, 0, 0)):
@@ -41,6 +55,21 @@ def box(mode="dynamic", center=(0, 0, 0.5), angular=(0, 0, 0)):
         translation=center,
         angular_velocity=angular,
     )
+
+
+def dat_pair(left, right, modes=("dynamic", "dynamic")):
+    """Equal lateral extents make the initial gap independent of representation."""
+    from enjade.model.primitive import ConvexPolyhedron, Primitive
+
+    bodies = [box(mode=m, center=(x, 0., .3)) for m, x in zip(modes, (0., .0402), strict=True)]
+    shapes = dict(sphere=Primitive.sphere(.02), capsule=Primitive.capsule(.02, .01),
+                  box=Primitive.box([.02]*3), cylinder=Primitive.cylinder(.02, .02))
+    for b, kind in zip(bodies, (left, right), strict=True):
+        if kind == "convex":
+            b.convex_parts = (ConvexPolyhedron(b.points, b.triangles),)
+        elif kind != "mesh":
+            b.primitives = (shapes[kind],)
+    return bodies
 
 
 def matrix(owner, operator=None, *, raw=False):
@@ -140,6 +169,85 @@ def probe_library():
     return load_module(str(Path(__file__).resolve().parents[1] / "build/native/unit_probes.so"))
 
 
+def assert_surface(shape, points):
+    """Independent boundary residual in body coordinates."""
+    from scipy.spatial import ConvexHull
+
+    from enjade.model.primitive import ConvexPolyhedron
+
+    if isinstance(shape, ConvexPolyhedron):
+        planes = ConvexHull(shape.vertices).equations
+        residual = (points @ planes[:, :3].T + planes[:, 3]).max(1)
+    else:
+        x = (points - shape.translation) @ shape.rotation
+        r = shape.size[0]
+        if shape.kind == "box":
+            residual = (abs(x) - shape.size).max(1)
+        elif shape.kind == "cylinder":
+            residual = np.maximum(np.linalg.norm(x[:, :2], axis=1) - r, abs(x[:, 2]) - shape.size[1])
+        else:
+            if shape.kind == "capsule":
+                x[:, 2] -= np.clip(x[:, 2], -shape.size[1], shape.size[1])
+            residual = np.linalg.norm(x, axis=1) - r
+    np.testing.assert_allclose(residual, 0., atol=2e-6)
+
+
+def shape_distance(w, pose, points, ids, *, reductions=False):
+    from enjade.common import runtime as gpu
+
+    n = len(ids)
+    canonical = ids.shape[1] == 6
+    args = [gpu.tensor(x) for x in (pose, points, ids)] + [
+        gpu.zeros((n, 1, 11 if canonical else 7)), gpu.zeros((n, 1, 8 if canonical else 2), dtype=gpu.int32), gpu.zeros((n, 1, 3))]
+    probe_library()["shape_distance"](w.integers.as_cute(), w.scalars.as_cute(),
+        *(v.as_cute() for v in args), gpu.current_stream().native_handle)
+    result, status, direction = (v.numpy()[:, 0] for v in args[-3:])
+    if canonical:
+        _check_feature(w, points, ids, result, status, reductions)
+    return result[:, :7], status[:, :2], direction
+
+
+def _check_feature(w, points, query, result, status, reductions):
+    from enjade.common.fields import Field, ShapeField
+
+    data = w.integers.numpy().ravel()
+    edge, face, shape = data[data[Field.contact_features]:][:3]
+    proxies = data[data[data[Field.shape_geometry] + ShapeField.proxies]:]
+    keys, ids, weights = status[:, 2:4], status[:, 4:], result[:, 7:]
+    np.testing.assert_array_equal(keys[:, 0], shape + query[:, 0])
+    np.testing.assert_array_equal(ids[:, 0], proxies[query[:, 0]])
+    np.testing.assert_array_equal(weights[:, 0], 1.)
+    np.testing.assert_allclose(weights[:, 1:].sum(1), -1., atol=2e-6)
+    assert (weights[:, 1:] <= 0).all(), weights[:, 1:].max()
+    np.testing.assert_array_equal(weights[ids < 0], 0.)
+    if query[0, 1] >= 0:
+        np.testing.assert_array_equal(keys[:, 1], shape + query[:, 1])
+        np.testing.assert_array_equal(ids[:, 1], proxies[query[:, 1]])
+        np.testing.assert_array_equal(ids[:, 2:], -1)
+        return
+    live = status[:, 0] == 1
+    assert (keys[:, 1] <= query[:, 5]).all()
+    if reductions and query[0, 5] >= edge:
+        assert (keys[live, 1] < edge).any()
+    if reductions and query[0, 5] >= face:
+        assert ((keys[live, 1] >= edge) & (keys[live, 1] < face)).any()
+    # Decode the published key independently of the kernel, then reconstruct
+    # the mesh point at which a unit contact force would act.
+    for key, row in zip(keys[:, 1], ids[:, 1:], strict=True):
+        if key < edge:
+            expected = [key]
+        elif key < face:
+            base = data[Field.surface_edge_indices] + 4 * (key - edge)
+            expected = sorted(data[base+2:base+4])
+        else:
+            base = data[Field.surface_tri_indices] + 3 * (key - face)
+            expected = data[base:base+3].tolist()
+        assert row.tolist() == expected + [-1]*(3-len(expected))
+    span = points[np.arange(len(ids))[:, None], ids[:, 1:]]
+    witness = np.einsum("ijk,ij->ik", span, -weights[:, 1:])
+    np.testing.assert_allclose(witness[live], result[live, 4:7], atol=2e-7)
+
+
 def joint_scene(worlds=1, mode=True, passes=8):
     from enjade.model.joints import JointModel
     from enjade.model.scene import cloth
@@ -191,3 +299,38 @@ def assert_affine_transfer(before, after):
     assert np.all(abs(new_rate - rate) <= bound)
     assert np.all(abs(new_spin - spin) <= bound)
     np.testing.assert_array_equal(after.initial_G.numpy(), after.G.numpy())
+
+
+def opening_chord(start, end, thickness, *, body=None, gap=None):
+    """Exercise the production chord on real packed faces and isolated points."""
+    from enjade import Model, Simulation, SimulationCfg, SolverSettings
+
+    x = np.asarray(start).reshape(-1, 3)
+    y = np.asarray(end).reshape(-1, 3)
+    triangles = np.arange(len(x) // 3 * 3).reshape(-1, 3)
+    bodies = () if body is None else body.model.bodies
+    affine = body is not None and body.body_pose.shape[1] == 12
+    sim = Simulation(Model.mesh(y, triangles, collision_thickness=thickness, bodies=bodies),
+                     cfg=SimulationCfg(solver=SolverSettings(affine_bodies=affine)))
+    if body is not None:
+        sim.world.body_pose.copy_(body.body_pose)
+        local = bodies[0].solver_coordinates
+        sim.world.position_data[len(x):].copy_(body._witness_points(
+            body.body_pose.numpy(), np.zeros(len(local), int), local))
+    sim._open_vertices(0, 0, y - x, gap)
+
+
+def seed_crack(editor, point, normal, *, material=None, index=0, radius=np.inf, end=None, **options):
+    """Inject a known material crack to isolate state migration from nucleation."""
+    from enjade.model.damage import Crack
+
+    return editor._apply("fracture", index, material, Crack(point, normal, end, radius), **options)
+
+
+def seed_section(owner, edge, fraction=0.5, *, strand=0, **options):
+    from enjade import Topology
+    from enjade.model.damage import Crack
+
+    editor = owner if isinstance(owner, Topology) else Topology(owner)
+    section = Crack(np.zeros(3), np.zeros(3), None, 0, edge=edge, fraction=fraction)
+    return editor._apply("fracture", strand, "rod", section, **options)

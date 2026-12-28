@@ -436,17 +436,17 @@ def _caps(cap: cute.Tensor, offset: I, n: I, k: I, workers: I):
 
 @cute.kernel
 def _rows(count: cute.Tensor, columns: cute.Tensor, values: cute.Tensor, packed: cute.Tensor,
-          cols: I, offset: I, n: I, k: I, workers: I):
+          cols: I, stride: I, offset: I, n: I, k: I, workers: I):
     tid = 64 * cute.arch.block_idx()[0] + cute.arch.thread_idx()[0]
     for i in range(tid, n, 64 * workers):
-        base = cols + 9 + 3 * (offset + i * k)
+        base = cols + 9 + stride * (offset + i * k)
         total = S(0)
         for j in range(k):
-            total += packed[base + 3 * j]
-            packed[base + 3 * j] = S(0)
+            total += packed[base + stride * j]
+            packed[base + stride * j] = S(0)
         packed[base] = total
     rows = count[0]
-    first, last = 3 * offset, 3 * (offset + n * k)
+    first, last = stride * offset, stride * (offset + n * k)
     for r in range(tid, rows, 64 * workers):
         a, b = columns[2 * r], columns[2 * r + 1]
         if a < 0 and b == a - 7:
@@ -455,7 +455,7 @@ def _rows(count: cute.Tensor, columns: cute.Tensor, values: cute.Tensor, packed:
             for j in range(14):
                 c = columns[base + j]
                 if c >= first and c < last and values[j * rows + r] != 0:
-                    c -= (c - first) % (3 * k)
+                    c -= (c - first) % (stride * k)
                     columns[base + j] = c
                     l = I(0)
                     while l < j:
@@ -466,10 +466,10 @@ def _rows(count: cute.Tensor, columns: cute.Tensor, values: cute.Tensor, packed:
                         l += 1
         else:
             if a >= first and a < last:
-                a -= (a - first) % (3 * k)
+                a -= (a - first) % (stride * k)
                 columns[2 * r] = a
             if b >= first and b < last:
-                b -= (b - first) % (3 * k)
+                b -= (b - first) % (stride * k)
                 columns[2 * r + 1] = b
             if a == b and a >= first and a < last:
                 values[r] += values[7 * rows + r]
@@ -477,11 +477,27 @@ def _rows(count: cute.Tensor, columns: cute.Tensor, values: cute.Tensor, packed:
 
 
 @cute.kernel
-def _accept(unit: cute.Tensor, offset: I, n: I, k: I, workers: I):
+def _pair_rows(count: cute.Tensor, columns: cute.Tensor, coeffs: cute.Tensor,
+               offset: I, n: I, k: I, workers: I):
+    """Fold both signed pair endpoints onto the section before LP normalization."""
+    tid = 64 * cute.arch.block_idx()[0] + cute.arch.thread_idx()[0]
+    for r in range(tid, count[0], 64 * workers):
+        for h in cutlass.range_constexpr(2):
+            j = 2 * r + h
+            c = columns[j]
+            if offset <= c and c < offset + n * k:
+                columns[j] = c - (c - offset) % k
+        if columns[2*r] == columns[2*r+1]:
+            coeffs[2*r] += coeffs[2*r+1]
+            coeffs[2*r+1] = S(0)
+
+
+@cute.kernel
+def _accept(unit: cute.Tensor, stride: I, offset: I, n: I, k: I, workers: I):
     tid = 64 * cute.arch.block_idx()[0] + cute.arch.thread_idx()[0]
     for i in range(tid, n, 64 * workers):
         for j in range(1, k):
-            unit[3 * (offset + i * k + j)] = unit[3 * (offset + i * k)]
+            unit[stride * (offset + i * k + j)] = unit[stride * (offset + i * k)]
 
 
 @cute.kernel
@@ -528,6 +544,7 @@ latch = worker_kernel(_latch, 1)
 motion = worker_kernel(_motion, 64)
 caps = worker_kernel(_caps, 64)
 rows = worker_kernel(_rows, 64)
+pair_rows = worker_kernel(_pair_rows, 64)
 accept = worker_kernel(_accept, 64)
 feedback = worker_kernel(_feedback, 128)
 record = worker_kernel(_record, 128)
@@ -535,7 +552,7 @@ record = worker_kernel(_record, 128)
 
 def aot_exports():
     return kernel_exports("solver_rod_kernels", assemble, retract, predict, fit, commit, latch,
-                          motion, caps, rows, accept, feedback, record)
+                          motion, caps, rows, pair_rows, accept, feedback, record)
 
 
 def aot_arguments(function, choices):
@@ -543,7 +560,7 @@ def aot_arguments(function, choices):
         if name in {"layout", "status", "contact", "clock", "count", "columns"}:
             return 1, "i"
         if name in {"target", "force", "q", "velocity", "gravity", "anchor", "delta", "cap",
-                    "packed", "unit", "output"} or (name == "work" and choices[0]):
+                    "packed", "unit", "output", "coeffs"} or (name == "work" and choices[0]):
             return 1, "f"
         return 1, "d"
 

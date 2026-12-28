@@ -81,11 +81,8 @@ def test_world_isolation(selected, resets):
             fluid.settings = replace(fluid.settings, dynamic_topology=False)
     cfg = None
     if scene.obstacles and (scene.fluids or scene.rods):
-        if scene.mpm:
-            # Grid DAT uses 6D bodies. Fluid feedback to dynamic bodies requires affine DOFs.
-            scene.obstacles = (box(mode="static", center=(.08, .20, .21)),)
-        elif not scene.rods and not scene.cloth:
-            cfg = SimulationCfg(dt=.002, solver=SolverSettings(affine_bodies=True))
+        if not scene.rods and not scene.cloth:
+            cfg = SimulationCfg(dt=.002, solver=SolverSettings(affine_bodies=True, joint_dat=bool(scene.mpm)))
         else:
             scene.obstacles = (box(mode="static", center=(.02, .20, .21)), *scene.obstacles)
             scene.joints = (JointModel(0, 1, "prismatic", parent_position=(.03, 0, 0),

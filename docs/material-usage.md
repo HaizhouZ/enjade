@@ -21,7 +21,7 @@ scene = SceneCfg(
 )
 sim = Simulation(scene)
 sim.step()
-sim.topology.cut([.31, .31, .31], [1, 0, 0], material="mpm", gap=0)
+sim.topology.enable_fracture("mpm", fracture_energy=1.0)
 sim.step()
 print(sim.time, sim.mpm.fragment_count, sim.positions("rope")[0].shape)
 ```
@@ -62,7 +62,7 @@ sim.step()
 sim.reset([1, 4])
 assert [w.frames for w in sim.worlds] == [1, 0, 1, 1, 0, 1, 1, 1]
 sim.set_forces(np.zeros((13, 3)), material="rod", env_ids=[1])
-sim.topology.cut([.31, .31, .31], [1, 0, 0], material="mpm", env_id=1, gap=0)
+sim.topology.enable_fracture("mpm", env_id=1, fracture_energy=1.0)
 print(sim.worlds[1].topology, sim.positions("clay", device="cuda").shape)
 ```
 
@@ -80,9 +80,7 @@ sim.set_forces(np.zeros_like(values), material="rod", packed=True)
 
 Packed loads concatenate all sections or independent FEM vertices in
 ascending selected environment order. Rod edits use `strand` within a
-world. To constrain a plane cut to one cloth, pass
-`material="fem", name="sheet", env_id=1` to `sim.topology.cut`. Omitting
-`name` lets the blade intersect all cloth meshes.
+world.
 
 Use `run = sim.capture_run(record=5)`, then
 `run.launch([2] * sim.num_envs).result()` and inspect
@@ -112,6 +110,12 @@ Rigid bodies, FEM, rods and MPM share the solid solve. The MPM material
 product remains matrix-free and rods use section blocks. ST-FLIP advances
 its own pressure grid and exchanges motion and reaction forces with
 the solid solve through the fluid coupling stages.
+
+In a rod scene without MPM, analytic shapes or moving bodies require
+`SolverSettings.mesh_hybrid()` with unit coordinates. The section markers
+must advance together, which requires the affine body and joint/point DAT
+options. Simulation rejects incompatible settings before binding a world.
+The standalone `CudaRod` constructor selects these options automatically.
 
 ### Fluid contact
 
@@ -165,8 +169,30 @@ print(sim.positions("snow").shape)
 Each MPM material contributes its own mass, elastic moments and plastic
 history. Object names do not create collision pairs or velocity fields.
 Overlapping grid supports exchange momentum and can stick. Use distinct
-fragment labels for surfaces that must separate. MPM coupled to water
-requires a closed `MPMCfg.surface` for every MPM object. For cuts with water
+fragment labels for surfaces that must separate. In a shared grid, a closed
+skin and particle samples may coexist. Each named skin belongs to one field.
+The solid search skips same-field pairs, including across object names.
+
+ST-FLIP uses the shared swept triangle search. Planes span the fluid box.
+Boxes and convex faces are triangulated, while rounded shapes use a
+spacing-dependent tessellation. Exposed MPM particles use six vertices
+and eight triangles each for fluid queries only. Each octahedron approximates
+the contact radius and returns its summed impulse to the owning particle.
+Setting `particle_radius_ratio=0` omits these octahedra and leaves the other
+fluid boundaries intact. They add no solid contact features.
+A closed skin generally needs fewer fluid triangles
+for a dense volume. Neither representation guarantees a watertight seal
+between individual grains. Fluid feedback is partitioned and does not add
+fluid unknowns to the solid DAT solve.
+
+For a closed MPM skin, ST-FLIP projects each impulse through the current
+four-node solid embedding. Nodes with mass distribute the impulse to
+particles in the same velocity field according to their local mass
+contributions. The APIC spin carries the moment about each particle.
+An impulse with no supported node raises ST-FLIP error 8. Exposed
+particles receive their own boundary impulses directly.
+
+For cuts with water
 or bonded layers, set `STFLIPSettings(dynamic_topology=True)`. Coupling
 retries restore the section frames, plastic state and interface history
 before applying the next impulse estimate.
@@ -222,7 +248,7 @@ for _ in range(60):
     system.step()
 system.download()
 print(system.fit_error)
-left, right = system.cut(4, .5, gap=.0015)
+parts = system.fracture(0.1)
 system.step()
 system.download()
 ```
@@ -235,9 +261,8 @@ The underlying simulation alone cannot predict or commit the rod sections.
 When using `STFLIP(..., rod=system)`, call `flow.step()` and `flow.reset()`
 on the fluid binding. Each step replays the complete rod contact graph once.
 If the rod advances independently, reset or rebind the fluid before continuing.
-With editable walls, use `flow.cut` or `flow.fracture` for automatic rebinding.
-After an independent solid edit, rebind the flow. Each MPM skin sample returns its impulse to
-at most 16 particles in its own velocity field.
+With editable walls, use `flow.fracture` for automatic rebinding.
+After an independent solid edit, rebind the flow.
 
 Use `mesh=sheet` with a deformable SI model or `obstacles=bodies` with
 triangulated static bodies. For articulated bodies add `joints=joints` and
@@ -247,15 +272,14 @@ mesh defaults to the MPM gravity if present, otherwise zero. Set
 acceleration follows its load command. The tube prediction removes the
 mesh gravity increment before the shared solver adds it back.
 `contact=True` enables self-contact without a ground plane. Each strand has its own
-radius, stiffness, density and plastic limits. Use `system.cut` or `system.fracture(critical_strain)`
+radius, stiffness, density and plastic limits. Use `system.fracture(critical_strain)`
 between accepted steps. The new graph remaps point loads, recomputes body
 loads from mass and preserves unambiguous plane history. For mesh
 contacts, the other strands, unaffected obstacles and independent
 materials retain matching contacts. The split strand is fitted to new
-section frames and its mesh contacts are detected again. A blade can also
-use `Topology(system).cut(point, normal, index=strand)`. The default
-opening depends on contact clearance. Self-contacting tube cuts require
-a positive opening. The clearance test runs before graph replacement.
+section frames and its mesh contacts are detected again. With self-contact enabled the default
+opening separates the tips by the tube contact clearance plus a rounding
+margin. The clearance test runs before graph replacement.
 For a positive gap, each free half translates. On a supported half,
 the translation falls linearly in reference arc length from the new tip
 to the nearest clamp, then vanishes. Tip displacements are balanced by
@@ -265,8 +289,7 @@ obtained by interpolating its section velocities and weighting by its new
 masses. The kinetic energy can change. Opening
 directly at a pinned section or reversing a clamped segment raises an
 error. See the [section momentum balance](math/cosserat.md#cut-momentum).
-The CPU-only `rod.cut` returns detached pieces and leaves any existing
-GPU system unchanged. In a scene or contact system, `sweeps` and `inner` control the
+In a scene or contact system, `sweeps` and `inner` control the
 shared FEM outer iterations and PCG budget. A coupled `CudaRod` accepts
 `iterations` as an alias for `sweeps`. Conflicting budgets raise an error.
 Standalone free rods use `iterations` nonlinear updates with a direct PCR
@@ -289,7 +312,7 @@ Reacquire `system.simulation.world` after a committed event.
 from enjade import Topology
 
 editor = Topology(system)
-change = editor.cut(point, normal, radius=radius, gap=gap, material="fem")
+change = editor.fracture(critical_strain=0.1, material="fem")
 if change is not None:
     print(editor.events[-1].material)
 system.step()
@@ -298,19 +321,19 @@ system.download()
 
 | Target | Selector | Supported operations |
 |---|---|---|
-| Cosserat strand | `material="rod"`, `index` selects the strand | Blade and tensile fracture |
-| Independent shell or tet mesh | `material="fem"`, `index=0` | Blade and fracture, plus directional tearing on shells |
-| MPM solid | `material="mpm"`, `index=0` | Blade and fracture, including ligament failure on particle contacts |
+| Cosserat strand | `material="rod"`, `index` selects the strand | Tensile fracture |
+| Independent shell or tet mesh | `material="fem"`, `index=0` | Fracture, plus directional tearing on shells |
+| MPM solid | `material="mpm"`, `index=0` | Fracture, including ligament failure with exposed particles and closed skins |
 
-A blade call addresses one material. The default target in a rod bundle
+A fracture call addresses one material. The default target in a rod bundle
 is the strand. The standalone simulation default selects FEM when present.
 The event counts describe strands, independent FEM vertices or connected
 MPM fragments. `tear` defaults to the independent shell. The common
 editor records accepted changes only. A miss returns `None`.
 
-For mixed closed skins, use a through cut and a positive opening with
-self-contact. A swept disk requires particle contacts on the MPM side.
-The [mixed topology tests](../tests/test_solid_events.py) exercise all
+[MPM contact damage](mpm-lite-usage.md) supports exposed particles and closed
+skins in a shared grid. Both accumulate work in material coordinates.
+The [mixed topology tests](../tests/test_mixed_topology.py) exercise all
 three selectors in `test_mixed_bundle_material_sequence`. See
 [the contact contract](contracts/mpm-fem-contact.md#contact-state-across-a-topology-event)
 for history and field assignment.
@@ -339,13 +362,12 @@ Repeated mesh cuts and saved models keep material coordinates separately
 from the opened geometry. A rod or MPM rebuild carries plastic history
 of an unchanged FEM mesh into the reset state.
 A stress-initiated mesh fracture or tear is confined to the connected
-component of the failed element. An explicit blade can cut several
-components. A disconnected piece outside the cut keeps its position and
+component of the failed element. A disconnected piece outside the cut keeps its position and
 velocity.
 
 For FEM, fiber shells and CUDA rods, external nodal forces stay on their
 original material points. A cut between two nodes gives the new tips zero
-point load. Copies of a node on the blade share its force in proportion to
+point load. Copies of a node on the fracture surface share its force in proportion to
 their new masses. The same rule applies to rod couples. For a nodal
 interpolation matrix A, the new load satisfies Aᵀ f_new = f_old. This
 preserves virtual work for every interpolated displacement. A nonzero
@@ -367,21 +389,132 @@ The event checks support planes and sweeps the opening against other
 pre-cut mesh components, rigid triangles and MPM contact samples or skin.
 With self-contact enabled, it also checks the opening against the same
 mesh. Only disjoint vertex-triangle and edge-edge features can collide.
-Duplicated crack lips start coincident. Their clearance requirement grows
-from zero to the full contact thickness during the opening.
+A small initial offset separates coincident faces before the ordinary
+continuous contact search runs. The offset includes the collision skin
+on each side. With
+default settings a zero-thickness mesh opens by 0.504 mm. A finite
+automatic cut leaves prescribed edges welded. An explicit positive gap
+still requires any split prescribed section to admit that motion.
 
-A direct blade edit raises `ValueError` before replacing the world if it
-would split a pinned section, reverse a child or violate clearance.
 Automatic mesh fracture and tearing consider supercritical candidates in
 descending order of normalized load. A blocked candidate leaves the state
 unchanged. The search advances to the next candidate with the requested
 gap intact. A return value of `None` can mean all candidates were blocked.
 Invalid input and solver failures propagate to the caller.
 
-The conservative test can reject safe motion. It assumes fixed obstacles
-and a linear opening between the interpolated pose and the stored endpoint.
-It does not support analytic rigid primitives or simultaneous motion of the
-blade and obstacles. After a successful edit the normal contact solver resumes.
+The public DAT search limits the remaining displacement at fixed obstacle
+poses. A changing closest feature can require several advances. If the
+whole opening cannot be certified, the edit fails. The initialization
+offset itself is outside this check. See [relative motion during an
+edit](contracts/mpm-fem-contact.md#relative-motion-during-an-edit).
+
+**Accepted-step fracture (experimental)**
+
+Register each deformable domain before stepping. The setting is local to a
+world and persists through edits. The example uses SI units.
+
+```python
+damage = sim.topology.enable_fracture("fem", env_id=0, fracture_energy=1.0)
+sim.step()
+print(damage.work, damage.spent, sim.topology.events)
+```
+
+Volume FEM, shells with positive contact thickness, Cosserat rods and
+MPM with separate fragment fields use the same registration. Closed MPM
+surfaces and exposed particles use one material damage law. Rigid contacts contribute through their signed
+loads on material samples. Tool tags, rigid face normals, blade positions
+and prescribed fracture times do not enter the damage law. Use a dynamic
+body to let contact change the tool trajectory. A kinematic target
+prescribes motion even when material resists.
+
+FEM and rod damage use a host pass after each accepted synchronous step to
+remove best-fit rigid motion per component and compute deformation work.
+MPM uses radial differences between material neighbours on the GPU.
+For patches with positive net work, the material determines the opening normal.
+
+- Tetrahedra rank internal face normals and shells rank interior edge co-normals by positive normal traction weighted by positive nodal work.
+  Stress uses the current elastic reference and includes shell fibre stresses.
+  With no interior facet, the dominant tensile direction is used.
+  Under confined compression in a solid, the span of the loaded patch
+  and its resultant force can define the opening plane. An isolated
+  point or an isotropic stress alone cannot select this plane.
+- MPM fits a local profile from the accepted contact patch and relative
+  motion. It uses elastic stretch for a degenerate contact. See the
+  [particle fracture contract](contracts/mpm-fem-contact.md#partial-particle-cuts).
+- Rods require tension on part of a loaded section from stretch or bending.
+  The section orientation follows the Cosserat directors.
+
+For FEM, disconnected loaded patches are evaluated separately. Eligible work
+accumulates in a rotating directional tensor. A linear weight that falls
+to zero one sample spacing away from the proposed opening plane limits
+the work available to that crack. Volume FEM splits existing facets in
+the incident material elements. Surviving tetrahedra retain their J2 history.
+Compression and friction can contribute work in a patch under tension. A blunt tool
+can also cause fracture. Contact discretization affects the loads, and FEM
+mesh orientation affects which planes are available. A crack can propagate
+across the tool path.
+
+In volume FEM, contact initiates a crack. Once a pair of open faces
+shares a welded edge or vertex, internal loading can extend the crack
+even after the tool leaves. The matching corners come from the material
+reference, so a deformed opening does not need a proximity tolerance.
+Damage on the two banks of a live crack is evaluated at its front.
+Both banks still participate in ordinary contact.
+
+The front uses a local energy estimate. Each incident tetrahedron contributes
+a quarter of its reference volume. The tensile and shear traction terms
+are weighted by the corresponding elastic compliances. For J2 solids the
+estimate also includes accumulated plastic work weighted by the squared
+ratio of current tensile traction to flow stress, clamped to [0, 1].
+Plastic history alone cannot advance an unloaded crack. Dividing the
+volume contribution by the element width across the crack estimates
+the new area. This is a mesh-dependent damage criterion. It does not
+compute a global energy release rate or add forces to the solver.
+
+A patch can advance when its directional work reaches the specified
+fracture energy (J/m²) times the estimated new area. The area uses local
+element spacing, shell contact thickness, MPM neighbour support, or rod
+cross section. Rods also contribute initial tensile energy and soften all
+six stiffnesses as work accumulates. The calculation does not resolve
+individual fibres or the shape of a partially severed cross section.
+
+Each domain can publish one fracture event per step. MPM can release
+multiple links while initiating another section. An overloaded tetrahedral
+front takes priority over initiation. Independent contact patches still
+accumulate work on that step. The existing
+fracture transaction preserves material state and checks the opening.
+A blocked edit retains work. A successful edit consumes the failed samples’ shares,
+records the estimated cost in `spent`, and publishes a `fracture` event.
+`work` includes only contact work. `peak` reports the largest
+driving ratio capped at one, including blocked proposals. FEM and rod damage
+require synchronous stepping and reset history on the current topology.
+MPM damage supports `capture_run()` and GPU reset restores the registered
+topology and contact proxies. See [MPM field capacity](mpm-lite-usage.md).
+
+Run `python examples/contact_cut.py --output results --stroke drop` for
+free fall or use `--stroke half` with and without `--radius-mm 3` for matched
+travel. The example requires trimesh. Its material parameters are
+illustrative and resolution dependent. Severe prescribed compression can
+overload the contact solver. Check solver status before using a trajectory.
+
+Run `python examples/contact_cut.py --compare --output results/comparison`
+to check a 60 mm thick J2 block under a freely falling blade and a
+prescribed downstroke with retraction. Both cases check for two equal
+connected pieces, positive signed volumes and preserved plastic history.
+
+The same command sweeps the radius of a 200 g blade dropped 35 mm onto a clamped J2 strip.
+The strip is 6 mm thick with one layer of tetrahedral cells. The comparison
+uses two fracture energies (180 and 200 J/m²), identical plasticity and
+the same 50 ms grip ramp to 3% extension. Only the tool mesh and corresponding
+inertia vary with radius. The examples check connected pieces and monotone
+plastic history. Radius values below the element spacing are sensitive to
+the discrete contact witnesses. Intermediate outcomes can change with time step.
+
+The hanging paper comparison fixes only the top edge. It commands a
+65 mm horizontal stroke at 0.25 and 3 m/s with the same sharp mesh.
+The paper test checks displacement and connectivity. The blade follows
+kinematic targets here. The free-fall strip test uses two-way dynamics.
+These tests do not certify through-cutting of thick blocks.
 
 For J2 tetrahedra, `Topology(sim).fracture(plastic_limit=...)` tests
 accumulated equivalent plastic strain. Through fractures can specify
@@ -403,7 +536,7 @@ The following flat example uses a normal in the positive z direction.
 ```python
 import numpy as np
 from enjade import (BondedSheets, CohesiveLaw, ShellMaterial,
-                    Simulation, SimulationCfg, Topology)
+                    Simulation, SimulationCfg)
 
 q = np.array([[.2, .2, .22], [.28, .2, .22],
               [.2, .28, .22], [.28, .28, .22]])
@@ -415,9 +548,6 @@ layer = BondedSheets.from_layers(plies, law=law)
 sim = Simulation(layer.model, cfg=SimulationCfg(dt=.000125, gravity=(0, 0, 0)))
 sim.enable_graph()
 layer.step(sim)
-editor = Topology(sim)
-editor.cut([.237, .24, .22], [1, 0, .4], gap=.0015)
-layer.rebind(sim)
 print(layer.area @ law.damage(layer.peak).mean(axis=1))
 layer.step(sim)
 ```
@@ -525,7 +655,7 @@ Between accepted, synchronous steps call `Topology(sim).tear((.018, .05))` for
 one local increment. The most overloaded material axis breaks, with the
 crack tangent along the remaining deformed axis. The thresholds here are
 elastic log strains. Under slow loading a threshold above the yield limit
-may never be reached. For a prescribed blade use `Topology(sim).cut(point, normal)`.
+may never be reached.
 For tetrahedra use `Plasticity(yield_stress=1000, hardening=3000)` in Pa
 and `Topology(sim).fracture(critical_strain)`. These operations rebuild the mesh on the host.
 

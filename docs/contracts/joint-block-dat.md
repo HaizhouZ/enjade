@@ -13,6 +13,19 @@ elimination and checks the original rows before publishing the accepted motion.
 The soft vertices also undergo point DAT. Rigid proxy vertices follow the
 accepted body displacement.
 
+Each moving body contributes one motion column. Static endpoints and
+world parents contribute no motion. A joint connects two endpoints and
+shares their existing columns with contact rows. A ball constrains the
+attachment, a revolute joint also aligns its axis, and a fixed joint aligns
+the entire frame. A prismatic joint leaves axial translation free.
+
+| Joint | Scalar row capacity | Spatial row capacity |
+| --- | ---: | ---: |
+| Ball | 6 | 6 |
+| Revolute | 12 | 12 |
+| Fixed | 24 | 24 |
+| Prismatic | 22 | 42 |
+
 ## Pairwise Elimination (`maximal_jacobi`)
 
 Pairwise elimination refines only the UBT seed for intermediate
@@ -45,9 +58,9 @@ intermediate joint update with local primal simplex. The final LP and soft
 acceptance retain their configured methods. See [affine body dynamics](affine-body-dynamics.md)
 and [joint constraints](robot-articulation.md) for geometry and error bounds.
 
-## Analytic bodies and independent mesh points
+## Pair constraints
 
-The mixed path reads the same candidate records as local DAT. For an affine
+The scalar pair builder reads the same candidate records as local DAT. For an affine
 shape, the directional coefficient bounds displacement over its entire
 support. A proxy identifies the body and never acts as a moving mesh point.
 Each shape–triangle pair yields three endpoint constraints. Edge pairs have
@@ -70,7 +83,7 @@ worlds. Soft points precede the rigid surface slots. The swept bounds
 read the single motion column owned by each body. With no limiting rows
 and no active point pairs, the resident update publishes plane caps and
 unit body fractions directly. Both phases index bodies first and soft vertices after the body columns.
-Mixed Jacobi stores two raw and two normalized coefficients per row in
+Jacobi stores two raw and two normalized coefficients per row in
 warp tiles. Body columns are sorted before propagation and repeated body
 owners are combined. Point slots have zero body coefficients. The resident
 and split schedules use the same mapping for classification, reverse
@@ -93,11 +106,26 @@ An affine capsule close to a triangle may have nearly coincident surface
 witnesses. If the projected distance iteration is inconclusive, the mixed
 geometry kernel refines a separating direction from the shifted capsule
 axis and the mesh simplex. It applies the same support gap and witness
-tolerance as the original iteration. Rigid-only pairs keep their existing
-compiled path.
+tolerance as the original iteration. Round rigid pairs use the dedicated distance kernel first.
+The second affine round-pair certificate uses the mesh cross-product
+formula for the axis parameters to retain precision for nearly parallel capsules.
 
 For box–mesh contacts, the projection of the witness difference over
 both objects must agree with its squared length. An inconsistent result
 triggers the same face and edge projections used in mesh DAT, with the
 cross-product parameterization for nearly parallel edges. The downstream
 directed-rounding clearance checks still apply.
+
+Sphere, capsule, box, cylinder, convex hull and mesh endpoints may be
+paired in either order. Round pairs and box–mesh queries retain their
+specialized routines. Other convex pairs use support mapping with paired
+witnesses. A positive separation requires a separating support plane.
+A body owns one motion fraction even when it has no joint.
+
+Rod markers share one fraction per cross section. The scalar solve
+combines repeated coefficients before packing and restores the common
+fraction to every marker. The spatial solve uses the same grouping.
+MPM samples remain dependent on the grid. Mesh contacts use grid rows
+and connected rigid groups. Analytic contacts use local grid projection
+with scalar DAT verification on the 6D rigid path. ST-FLIP uses its
+partitioned boundary and pressure coupling outside the solid DAT LP.

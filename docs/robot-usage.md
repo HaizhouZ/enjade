@@ -20,10 +20,11 @@ attached to the world. Query `sim.dat_report()` to check the final motion
 and column count. The round rigid-only solver keeps its specialized path.
 
 These options reuse the contact geometry queries supported by the model.
-Box–capsule distance queries remain unsupported. Mixed Hybrid DAT
-requires independent vertices and scalar point fractions. Grouped MPM
-surfaces, component-wise point objectives and millimetre objectives are
-outside this path.
+Mixed Hybrid DAT uses scalar point fractions. Dependent MPM samples use
+grid coordinates with either six-coordinate or affine bodies. Mesh contacts
+use a common motion fraction per connected rigid group. Analytic contacts
+use local grid projection followed by scalar DAT verification. The grid
+path requires metre units.
 
 ## Franka Panda cloth example
 
