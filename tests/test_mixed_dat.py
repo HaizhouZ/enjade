@@ -24,6 +24,42 @@ def mixed_model(shape=None, *, shell=False):
     return model
 
 
+def test_tet_on_finite_box_with_prismatic_gripper():
+    """Issue #2. Both fingers enter the floor's swept candidates during impact."""
+    from enjade.model.body_model import BodyModel
+    from enjade.model.scene import Model
+
+    lift = (0., 0., .06)
+    bodies = [BodyModel((), (), .15, .0002 * np.eye(3), translation=lift)]
+    joints = [JointModel(-1, 0, "prismatic", parent_position=lift, kp=80., kd=4.)]
+    size = np.array([.015, .04, .04])
+    inertia = .08 / 3 * np.diag(size @ size - size**2)
+    for side in (-1, 1):
+        x = side * .075
+        frame = np.array([1., 0., -side, 0.]) / np.sqrt(2)
+        joints.append(JointModel(0, len(bodies), "prismatic", parent_position=(x, 0., 0.),
+                                 parent_quaternion=frame, child_quaternion=frame, kp=40., kd=2.))
+        bodies.append(BodyModel((), (), .08, inertia, translation=(x, 0., .06),
+                                primitives=(Primitive.box(size),)))
+    bodies.append(BodyModel((), (), 1., np.eye(3), mode="static", translation=(0., 0., -.025),
+                            primitives=(Primitive.box([1., 1., .025]),)))
+    q = [[-.03, -.03, .01], [.03, -.03, .01], [0., .03, .01], [0., 0., .07]]
+    model = Model.mesh(q, tets=[[0, 1, 2, 3]], mass=.0045, solid=(1e4, .3, 0.),
+                       bodies=bodies, joints=joints)
+    model.data.excluded_body_pairs = np.array([[0, 1], [0, 2], [1, 2]], np.int32)
+    sim = Simulation(model, num_envs=2, cfg=SimulationCfg(dt=.005))
+    run = sim.capture_run(joint_io="position", record=256)
+    for _ in range(64):
+        status = run.launch(4).result()
+        assert status["error"] == 0, status
+    assert status["completed"] == 256
+    for record in run.records:
+        xyz = record.positions.numpy()[:, :4]
+        assert np.isfinite(xyz).all() and np.isfinite(record.poses.numpy()).all()
+        assert xyz[:, :, 2].min() >= -8e-7
+        assert xyz[-1, :3, 2].max() < .001
+
+
 def test_affine_palm_history_uses_previous_material_point():
     """Slip must compare the same palm and mesh witnesses in both frames."""
     model = mixed_model()
