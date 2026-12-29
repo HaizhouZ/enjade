@@ -434,6 +434,8 @@ class DualStateSolve(BindingOwner):
     finalizers: tuple[Callable[[], object], ...]
     section_accept: Callable[[bool], object] | None = None
     plastic_step: Callable[[], object] | None = None
+    dat_counters: tuple[gpu.Tensor, ...] = ()
+    ccd_counters: tuple[gpu.Tensor, ...] = ()
     plastic_reset: tuple[tuple[gpu.Tensor, gpu.Tensor], ...] = ()
 
     def validate_bindings(self) -> None:
@@ -535,8 +537,6 @@ class DualStateSolve(BindingOwner):
         )
 
     def _bind_transitions(self, w, project_points, joint_dat):
-        self.integration.trial = self.integration.positions.clone()
-        self.integration.anchor = self.integration.positions.clone()
         native = programs().solver.dual_state_local_pcg
         state_args = self._state_args()
         self.states = {
@@ -764,6 +764,9 @@ class DualStateSolve(BindingOwner):
     def bind_acceptance(self, dat_report, *, use_ccd, record_stats):
         """Keep callbacks and diagnostics on the solver that owns their buffers."""
         self.record_dat_stats = record_stats
+        # Episode tables retain these addresses across live CCD switches.
+        if record_stats:
+            self.ccd_counters = (gpu.zeros((self.integration.positions.shape[0], 8), dtype="int64"),)
         self._dat_binding = self.final_accept, dat_report
         self.report = dat_report
         if use_ccd:
@@ -836,7 +839,7 @@ class DualStateSolve(BindingOwner):
         w = self.contact.search_pages.world
         if w.bonds is not None:
             layer = w.bonds
-            span = w._command_span("fem")
+            span = w.model.material_slice("fem")
             layer._previous.copy_(w.force[span])
             layer._device.evaluate(layer.law, w.position_data[span], w.force[span], status=w.count)
         if w.rod is not None:
@@ -884,7 +887,7 @@ class DualStateSolve(BindingOwner):
             w.rod._run(1)
         if w.bonds is not None:
             layer = w.bonds
-            span = w._command_span("fem")
+            span = w.model.material_slice("fem")
             w.force[span].copy_(layer._previous)
             layer._device.evaluate(layer.law, w.position_data[span], status=w.count)
 

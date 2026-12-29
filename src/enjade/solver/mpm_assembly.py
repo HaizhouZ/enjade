@@ -37,7 +37,7 @@ def _mark(a, row, col):
                     diff -= x * a.n * a.n
                     y = cutlass.Int32(diff > 1) - cutlass.Int32(diff < -1)
                     z = diff - y * a.n
-                    col = 13 + 9 * x + 3 * y + z if abs(z) <= 1 else -1
+                    col = 13 + 9*x + 3*y + z if abs(z) <= 1 else -1
                 else:
                     col = 27 + col - a.layout[0]
             if col < 0:
@@ -66,7 +66,7 @@ def _mark_support(a, tid, step):
     for row in range(grid + tid // 32, end, step // 32):
         if row < soft:
             v = first + row - grid
-            for k in range(a.fem_rows[v] + lane, a.fem_rows[v + 1], 32):
+            for k in range(a.fem_rows[v, 0] + lane, a.fem_rows[v, 1], 32):
                 _mark(a, row, grid + a.fem_cols[k] - first)
         else:
             for c in range(soft + lane, end, 32):
@@ -116,7 +116,7 @@ def _compact(a, tid, step):
                         k = 32 * j + lane
                         col = grid + k - 27
                         if k < 27:
-                            offset = ((k // 9 - 1) * a.n + k // 3 % 3 - 1) * a.n + k % 3 - 1
+                            offset = ((k//9-1)*a.n+k//3%3-1)*a.n+k%3-1
                             col = a.mapping[a.ids[row] + offset]
                         idx = at + cutlass.Int32(cute.arch.popc(mask & (bit - cutlass.Uint32(1))))
                         if col < 0 or col >= n:
@@ -149,13 +149,12 @@ def _compact(a, tid, step):
 @cute.jit
 def _topology(a, i):
     idx, n, m = a.ids[i], a.n, a.n - 1
-    x, y, z = idx // (n * n) % n, idx // n % n, idx % n
-    field = idx // (n * n * n)
+    x, y, z = idx // (n * n), idx // n % n, idx % n
     c = cutlass.Int32(-1)
     for k in cutlass.range_constexpr(8):
         a.cells[9 * i + 1 + k] = 0
     if x < m and y < m and z < m:
-        cell = ((field * m + x) * m + y) * m + z
+        cell = (x * m + y) * m + z
         if a.centers[cell * 23 + 1] > 0.0:
             c = cell
             for k in cutlass.range_constexpr(8):
@@ -170,7 +169,7 @@ def _topology(a, i):
         for k in range(13, 27):
             u, v, w = x + k // 9 - 1, y + k // 3 % 3 - 1, z + k % 3 - 1
             if u < n and v >= 0 and v < n and w >= 0 and w < n:
-                col = a.mapping[((field * n + u) * n + v) * n + w]
+                col = a.mapping[(u * n + v) * n + w]
                 if col >= 0:
                     a.meta[2 * end] = col
                     a.meta[2 * end + 1] = 36 * end
@@ -264,38 +263,6 @@ def _surface(a, tid, step):
                         cute.arch.atomic_add(a.inv.iterator + a.width * (3 * row + j) + 3 + k, value)
 
 
-@cute.jit
-def _ligament(a, tid, step):
-    e = tid
-    while e < a.live_bonds[0] and a.status[0] == 0 and a.diagnostic[0] == 0:
-        x, y = a.ends[2 * e], a.ends[2 * e + 1]
-        d, n = local_arrays(2)
-        for b in cutlass.range_constexpr(3):
-            d[b] = a.pos[3 * (a.cap + x) + b] - a.pos[3 * (a.cap + y) + b]
-        length = cute.math.sqrt(dot(d, d))
-        if not (length > 0.0) or not cute.math.isfinite(length):
-            cute.arch.atomic_or(a.status.iterator, cutlass.Int32(1024))
-        else:
-            stiffness = a.law[2 * e + 1]
-            t = stiffness * max(0.0, 1.0 - a.law[2 * e] / length)
-            force = stiffness * (a.law[2 * e] - length)
-            for b in cutlass.range_constexpr(3):
-                n[b] = d[b] * (1.0 / length)
-                a.axis[4 * e + b] = n[b]
-            a.axis[4 * e + 3] = t
-            for j in cutlass.range_constexpr(8):
-                at = 4 * (x if cutlass.const_expr(j < 4) else y) + j % 4
-                row = a.mapped[at]
-                if row >= 0:
-                    w = (1.0 if cutlass.const_expr(j < 4) else -1.0) * a.weights[at]
-                    for b in cutlass.range_constexpr(3):
-                        cute.arch.atomic_add(a.rhs.iterator + 3 * row + b, n[b] * force * w)
-                        for c in cutlass.range_constexpr(3):
-                            h = (stiffness - t) * n[b] * n[c] + (t if cutlass.const_expr(b == c) else 0.0)
-                            cute.arch.atomic_add(a.inv.iterator + a.width * (3 * row + b) + 3 + c, w * w * h)
-        e += step
-
-
 @cute.kernel
 def _assemble(stage: cutlass.Constexpr, workers: cutlass.Int32,
               n: cutlass.Int32, cap: cutlass.Int32, total: cutlass.Int32, width: cutlass.Int32, grid_only: cutlass.Int32,
@@ -313,14 +280,13 @@ def _assemble(stage: cutlass.Constexpr, workers: cutlass.Int32,
               plane_pitch: cutlass.Int32, words: cutlass.Int32, bits: cute.Tensor,
               active: cute.Tensor, fem_rows: cute.Tensor, fem_cols: cute.Tensor,
               degrees: cute.Tensor, packed: cutlass.Int32, entries: cutlass.Int32,
-              scan: cute.Tensor, ends: cute.Tensor, law: cute.Tensor,
-              axis: cute.Tensor, live_bonds: cute.Tensor):
+              scan: cute.Tensor):
     a = assemble.arguments(
         stage, workers, n, cap, total, width, grid_only, sparse, h, dt, ids, mapping, layout, ints, status, diagnostic,
         rows, meta, coeff, scalars, param, centers, pos, grid_v, loaded, inv, rhs, bulk,
         cells, tangent, control, slots, mapped, inputs, weights, surface, contact_cap,
         stride, embedded, planes, plane_pitch, words, bits, active, fem_rows, fem_cols,
-        degrees, packed, entries, scan, ends, law, axis, live_bonds, None,
+        degrees, packed, entries, scan, None,
     )
     tid = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
     step = workers * 128
@@ -340,8 +306,6 @@ def _assemble(stage: cutlass.Constexpr, workers: cutlass.Int32,
             cell = cells[9 * i]
             if cell >= 0:
                 _stable_tangent(a, i, cell)
-    elif cutlass.const_expr(stage == 3):
-        _ligament(a, tid, step)
     elif cutlass.const_expr(stage == 4):
         for i in range(tid, layout[0], step):
             free = (ints[ints[Field.particle_flags] + i] & 1) != 0
@@ -390,7 +354,9 @@ def _assemble(stage: cutlass.Constexpr, workers: cutlass.Int32,
     elif cutlass.const_expr(stage == 10):
         for row in range(tid // 32, layout[2], step // 32):
             base, count = _support(a, row)
-            diag = 13 if packed != 0 and row < layout[0] else row
+            diag = row
+            if packed != 0 and row < layout[0]:
+                diag = cutlass.Int32(13)
             degree = cutlass.Int32(0)
             for j in range(lane, count, 32):
                 mask = bits[base + j]
@@ -406,7 +372,7 @@ def _assemble(stage: cutlass.Constexpr, workers: cutlass.Int32,
         _compact(a, tid, step)
 
 
-assemble = worker_kernel(_assemble, 128, *((i,) for i in range(12)))
+assemble = worker_kernel(_assemble, 128, *((i,) for i in range(12) if i != 3))
 
 
 def aot_exports():
@@ -415,9 +381,8 @@ def aot_exports():
 
 def aot_arguments(function, choices):
     i = {"ids", "mapping", "layout", "ints", "status", "diagnostic", "rows", "meta", "cells",
-         "control", "slots", "mapped", "active", "fem_rows", "fem_cols", "degrees", "scan",
-         "ends", "live_bonds"}
+         "control", "slots", "mapped", "active", "fem_rows", "fem_cols", "degrees", "scan"}
     u = {"bits"}
     return tensor_arguments(function, choices, lambda name: (
-        1, "i" if name in i else "u" if name in u else "f",
+        2 if name == "fem_rows" else 1, "i" if name in i else "u" if name in u else "f",
     ))

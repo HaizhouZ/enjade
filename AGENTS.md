@@ -30,6 +30,13 @@ coverage and bidirectional reactions when changing schedules or operators.
 
 ## Test and AOT Selection
 
+- Keep iteration fast. Reproduce each failure with a focused check, rebuild
+  only affected AOT modules and run the relevant cases while editing. Batch
+  related changes before testing. Reserve broad regression runs for the
+  integrated result. After a failure, rerun the failed cases and affected
+  dependencies instead of repeatedly running the whole suite. Keep heavy
+  benchmarks opt-in.
+
 - Current contact-investigation executable allowlist is in `experiments/contact/README.md`.
   Only its listed entry points may be used for that investigation. Do not execute
   archived scripts or recreate old result-folder launchers.

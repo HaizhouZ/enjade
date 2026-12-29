@@ -14,8 +14,8 @@ def install(patch):
             (i, w, sim._solvers[i], sim.runtime_batches[i])
             for i, w in enumerate(sim.worlds) if i != index and w.has_solid
         ]
-        with update(sim, index, **kwargs):
-            yield
+        with update(sim, index, **kwargs) as undo:
+            yield undo
         for i, w, solver, batch in peers:
             assert sim.worlds[i] is w and sim._solvers[i] is solver and sim.runtime_batches[i] is batch
         schedule = sim._execution

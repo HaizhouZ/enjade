@@ -136,11 +136,9 @@ def test_embedding_contact_operator(mpm_scenes):
     np.testing.assert_allclose(d.solution.numpy()[:n, :, 0], x, atol=2e-8, rtol=2e-4)
 
 
-@pytest.mark.parametrize("pitch,fields,expected", [(1, 1, False), (.25, 1, True), (.25, 4, False)])
-def test_default_transfer(pitch, fields, expected):
-    # Same grid, particle count and capacity. Only spatial occupancy and
-    # the storage required for reserved velocity fields differ.
-    cfg = MPMSettings(nodes=12, spacing=.04, boundary=1, field_capacity=fields, active_node_capacity=1728, sweeps=3)
+@pytest.mark.parametrize("pitch,expected", [(1, False), (.25, True)])
+def test_default_transfer(pitch, expected):
+    cfg = MPMSettings(nodes=12, spacing=.04, boundary=1, active_node_capacity=1728, sweeps=3)
     x = (np.indices((8,) * 3).reshape(3, -1).T - 3.5) * pitch * cfg.spacing + .241
     m = MPMAlgo(x, .01**3, settings=cfg, material=MPMSand())
     sim = grid_sim(m)
@@ -151,12 +149,12 @@ def test_default_transfer(pitch, fields, expected):
     m.check()
 
 
-def test_bin_occupancy_distinguishes_fields_and_merges_materials():
+def test_bin_occupancy_merges_materials():
     cfg = MPMSettings(nodes=12, spacing=.04)
     x = np.tile([.24, .24, .24], (4, 1))
-    m = MPMAlgo(x, .01**3, settings=cfg, fragments=[0, 1, 0, 1],
+    m = MPMAlgo(x, .01**3, settings=cfg,
                 regions=[(2, MPMMaterial()), (2, MPMMaterial(young=10000))])
-    assert m.occupied_bins == 2
+    assert m.occupied_bins == 1
 
 
 def grid_options(cfg):

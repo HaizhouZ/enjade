@@ -936,6 +936,9 @@ def _graph_library():
     lib.vertex_graph_begin.argtypes = [ctypes.c_void_p, ctypes.c_int64]
     lib.vertex_graph_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.vertex_graph_launch.argtypes = [ctypes.c_void_p, ctypes.c_int64]
+    lib.vertex_graph_launch_batch.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ctypes.c_int, ctypes.c_int64,
+    ]
     lib.vertex_capture_tail.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_void_p)]
     lib.vertex_capture_depend.argtypes = [ctypes.c_int64, ctypes.c_void_p, ctypes.c_int]
     lib.vertex_conditional_handle.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_uint64)]
@@ -1047,9 +1050,36 @@ class Graph:
             _capture_streams.reset(token)
             caller.wait_stream(self.stream)
 
+    _parts: tuple["Graph", ...] = ()
+
+    def capture_frames(self, frames, concurrent, previous=None, edited=None):
+        """Each independent executable retains its own stream and captured storage."""
+        parts = []
+        token = _concurrent.set(concurrent)
+        try:
+            for i, frame in enumerate(frames):
+                if previous is not None and i != edited:
+                    parts.append(previous._parts[i])
+                else:
+                    part = Graph()
+                    with part.capture():
+                        frame()
+                    parts.append(part)
+        finally:
+            _concurrent.reset(token)
+        self._parts = tuple(parts)
+        self._handles = (ctypes.c_void_p * len(parts))(*(p._graph for p in parts))
+        self._concurrent = concurrent
+
     def replay(self):
-        _graph_check(self._library.vertex_graph_launch(self._graph, current_stream().cuda_stream),
-                     "cudaGraphLaunch")
+        caller = current_stream().cuda_stream
+        if self._parts:
+            error = self._library.vertex_graph_launch_batch(
+                self._handles, len(self._parts), self._concurrent, caller,
+            )
+        else:
+            error = self._library.vertex_graph_launch(self._graph, caller)
+        _graph_check(error, "cudaGraphLaunch")
 
 
 class ConditionalMode(Enum):

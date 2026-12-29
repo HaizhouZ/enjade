@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 from contracts.scenes import moving_box, pinned_strand
-from solver_helpers import box, seed_crack, seed_section
+from solver_helpers import box
 
 from enjade import Simulation, SimulationCfg, SolverSettings
 from enjade.common import runtime as gpu
@@ -106,7 +106,12 @@ def test_saved_graph_requires_same_generation_and_controls():
         sim.step()
     sim.enable_graph()
     saved = sim.graph
-    sim.replace_world(0, cloth(6), None, None)
+    sim.reset()
+    assert sim.graph is saved
+    sim.step()
+    sim.reset()
+    sim.graph = None
+    sim.solver_options.pdas = not sim.solver_options.pdas
     sim.graph = saved
     with pytest.raises(RuntimeError, match="enable_graph"):
         sim.step()
@@ -150,8 +155,7 @@ def test_static_contact_bindings_validate_before_mutation():
 
 
 @pytest.mark.parametrize("contact", [False, True])
-def test_rod_stream_order_across_cut(contact, monkeypatch):
-    from enjade import Topology
+def test_rod_stream_order_across_reset(contact, monkeypatch):
     from enjade.solver.rod import CudaRod
 
     strand = pinned_strand()
@@ -169,11 +173,13 @@ def test_rod_stream_order_across_cut(contact, monkeypatch):
     with gpu.stream(writer):
         rod.set_load(gravity=(0, 0, -1))
     with gpu.stream(reader):
+        assert not rod.forces.any()
+        assert (reader, writer) in joins
         rod.step()
     assert (reader, writer) in joins
     joins.clear()
     with gpu.stream(writer):
-        assert seed_section(Topology(rod), 10, gap=.002)
+        rod.reset()
     assert (writer, reader) in joins
     with gpu.stream(reader):
         rod.step()
@@ -183,12 +189,7 @@ def test_rod_stream_order_across_cut(contact, monkeypatch):
     assert (writer, reader) in joins
     rod.step()
     rod.download()
-    submitted = []
-    monkeypatch.setattr(gpu.Graph, "replay", lambda graph: submitted.append(graph))
-    with pytest.raises(RuntimeError, match="invalidated"):
-        old.replay()
-    assert not submitted
-
+    assert rod.graph is old
 
 
 def test_rod_refuses_stale_contact_graph_after_configuration_change():
@@ -208,8 +209,8 @@ def test_rod_refuses_stale_contact_graph_after_configuration_change():
     assert rod.frames == 1
 
 
-def test_rod_alternating_streams_match_serial_after_cut():
-    from enjade import CosseratMaterial, Topology
+def test_rod_alternating_streams_match_serial():
+    from enjade import CosseratMaterial
     from enjade.solver.rod import CudaRod
 
     def run(a, b):
@@ -218,8 +219,6 @@ def test_rod_alternating_streams_match_serial_after_cut():
             rod = CudaRod(CosseratMaterial().create_rod(x, pinned=[0]), 0.002)
         for i in range(8):
             with gpu.stream(b):
-                if i == 4:
-                    assert seed_section(Topology(rod), 10, gap=.002)
                 rod.set_load(gravity=(0, i / 8, -9.81))
             with gpu.stream(a):
                 rod.step()
@@ -234,16 +233,18 @@ def test_rod_alternating_streams_match_serial_after_cut():
         np.testing.assert_array_equal(expected, actual)
 
 
-def test_retired_mesh_bindings_release_without_cyclic_gc():
+@pytest.mark.parametrize("rigid", [False, True])
+def test_retired_mesh_bindings_release_without_cyclic_gc(rigid):
     """Both graph generations should retire once their last owner goes away."""
     import gc
     import weakref
 
-    from enjade import Model, Topology
+    from enjade import Model
 
     def trial():
         x = np.vstack((np.zeros(3), 0.1 * np.eye(3)))
-        sim = Simulation(Model.mesh(x, tets=[[0, 1, 2, 3]]))
+        bodies = [box("static", center=(.3, 0, 0))] if rigid else []
+        sim = Simulation(Model.mesh(x, tets=[[0, 1, 2, 3]], bodies=bodies))
         sim.enable_graph()
         sim.step()
         tracked = {}
@@ -252,13 +253,14 @@ def test_retired_mesh_bindings_release_without_cyclic_gc():
             solver = sim._solvers[0]
             for name, obj in (
                 ("solver", solver), ("world", sim.world), ("graph", sim.graph),
-                ("active", solver.assembly.data.active._allocation),
+                ("assembly", solver.assembly), ("active", solver.assembly.data.active._allocation),
                 ("status", sim._status._allocation),
             ):
                 tracked[f"{stage}.{name}"] = weakref.ref(obj)
 
         record("initial")
-        assert seed_crack(Topology(sim), [0.035, 0, 0], [1, 0, 0])
+        sim.reset()
+        sim.enable_graph()
         sim.step()
         record("rebound")
         return tracked
@@ -467,7 +469,7 @@ def test_fatal_cuda_api_codes(code):
 
 
 def test_rod_graph_misalignment_invalidates_shared_owner(monkeypatch):
-    from enjade import CosseratMaterial, Topology
+    from enjade import CosseratMaterial
     from enjade.solver.rod import CudaRod
 
     q = np.linspace([0, 0, 0.04], [0.2, 0, 0.04], 21)
@@ -486,7 +488,6 @@ def test_rod_graph_misalignment_invalidates_shared_owner(monkeypatch):
         rod.reset,
         rod.simulation.step,
         rod.simulation.world.positions,
-        lambda: seed_section(Topology(rod), 9, 1),
     )
     for action in actions:
         with pytest.raises(RuntimeError, match="716.*cudaGraphLaunch.*replay"):

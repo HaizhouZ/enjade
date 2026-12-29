@@ -6,7 +6,7 @@ from itertools import combinations
 import numpy as np
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from solver_helpers import box, seed_section
+from solver_helpers import box
 
 from enjade import Simulation, SimulationCfg, SolverSettings
 from enjade.common.fields import Field
@@ -89,19 +89,20 @@ def observed(dat, faces, edges):
 @given(
     angle=st.floats(-np.pi, np.pi),
     travel=st.floats(0.002, 0.006),
-    cut=st.booleans(),
+    reserve=st.booleans(),
     hit=st.sampled_from((0.5, 1.0)),
 )
-@example(angle=0.0, travel=0.0, cut=False, hit=1.0)
-@example(angle=0.4, travel=0.004, cut=True, hit=0.5)
-def test_pair_coverage(angle, travel, cut, hit):
+@example(angle=0.0, travel=0.0, reserve=False, hit=1.0)
+@example(angle=0.4, travel=0.004, reserve=True, hit=0.5)
+def test_pair_coverage(angle, travel, reserve, hit):
     scene = mixed()
     scene.fluids = {}
     scene.obstacles = (box(mode="static"),)
     names = {name for group in groups(scene).values() if isinstance(group, Mapping) for name in group}
     sim = Simulation(scene, cfg=SimulationCfg(dt=0.002, solver=SolverSettings(hybrid_dat_coordinates="unit")))
-    if cut:
-        assert seed_section(sim.topology, 4, gap=.004) is not None
+    if reserve:
+        from enjade.model.fem_topology import reserve_fem
+        reserve_fem(sim, 0)
     model = sim.world.model
     (solver,) = sim._solvers
     solver._prepare_frame()
@@ -110,13 +111,17 @@ def test_pair_coverage(angle, travel, cut, hit):
     q = state.positions.numpy()[0]
     faces = model.surface_triangles.numpy()
     edges = model.surface_edges.numpy()[:, 2:]
+    # Keep the packed IDs for queue lookup. Only active edges enter the reference.
+    live = edges[edges[:, 0] != edges[:, 1]]
     # Derive the edge set from triangle connectivity so missing GPU edges cannot hide.
     sides = np.vstack([faces[:, [i, (i + 1) % 3]] for i in range(3)])
     np.testing.assert_array_equal(
-        np.unique(np.sort(sides, axis=1), axis=0), np.unique(np.sort(edges, axis=1), axis=0)
+        np.unique(np.sort(sides, axis=1), axis=0), np.unique(np.sort(live, axis=1), axis=0)
     )
     assert set(model.assets) == names
     domains = {k: np.arange(len(q))[model.material_slice(k)] for k in sorted(set(model.assets.values()))}
+    if model.fem_spares:
+        domains["fem"] = domains["fem"][:-model.fem_spares]
     domains["body"] = np.arange(model.soft_vertex_count, len(q))
     margin = model.contact.packed(2 * model.max_collision_thickness, model.units_per_meter)[1]
     c, s = np.cos(angle), np.sin(angle)
@@ -128,7 +133,7 @@ def test_pair_coverage(angle, travel, cut, hit):
         x[left] += x[bottom] - x[top] - [0, 0, travel + margin / 2]
         step = np.zeros_like(x)
         step[left, 2] = travel / hit
-        expected = required(x.astype(float), step.astype(float), margin, faces, edges, left, right)
+        expected = required(x.astype(float), step.astype(float), margin, faces, live, left, right)
         assert {k[0] for k in expected} == {"VT", "EE"}, (a, b)
         state.positions[0].copy_(x)
         state.displacement[0].copy_(step)

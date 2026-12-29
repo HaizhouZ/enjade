@@ -906,13 +906,16 @@ def _dat_guard_tiles(tile: cutlass.Constexpr, curved: cutlass.Constexpr, analyti
         vertex_changed = cutlass.Int32(0)
         enabled = cutlass.Boolean(False)
         if v < _n:
+            # A negative entry invalidates a changed carrier even when the
+            # accepted motion is inside the cached bounding box.
+            vertex_changed = cutlass.Int32(arg_data_vertex_dirty[world, v] < 0)
             arg_data_vertex_dirty[world, v] = 0
             mask = cutlass.Int32(arg_integration_integers[world, Field.collision_vertex_mask])
             enabled = True
             if mask != 0:
                 enabled = cutlass.Int32(arg_integration_integers[world, mask + v]) != 0
         if enabled:
-            vertex_changed = forced
+            vertex_changed |= forced
             anchor = leading_slice(arg_data_anchor, world)
             cached = leading_slice(arg_data_search_delta, world)
             shape_bounds = cute.make_rmem_tensor(cute.make_layout((2, 3)), cutlass.Float32)

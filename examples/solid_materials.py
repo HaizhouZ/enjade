@@ -10,14 +10,12 @@ from pathlib import Path
 import numpy as np
 
 from enjade import (
-    CosseratMaterial,
     CudaRod,
     FibericFEM,
     Model,
     Plasticity,
     Simulation,
     SimulationCfg,
-    Topology,
 )
 from enjade.model.particles import MPMAlgo, MPMClay, MPMSettings, MPMSnow
 
@@ -40,42 +38,7 @@ def save(path, dt, frames, **fields):
     )
 
 
-def rope(path):
-    dt = 0.002
-    x = np.linspace([-0.18, 0, 0.20], [0.18, 0, 0.20], 37)
-    mat = CosseratMaterial(radius=0.0045, young=1.2e6, shear=4.5e5)
-    rod = mat.create_rod(x, pinned=[])
-    system = CudaRod(rod, dt, sweeps=8, contact=True, ground=True)
-    frames = {"q": [], "R": [], "split": [], "peak": [], "force": []}
-    fail = -1
-    limit = 0.085
-    for t in range(241):
-        force = 0
-        if fail < 0:
-            strain = rod.strain()
-            pk = strain[:, 2] + mat.radius * np.linalg.norm(strain[:, 3:5], axis=1)
-            parts = Topology(system).fracture(limit, gap=0.0018)
-            if parts:
-                fail = t
-                print("break", fail, pk.argmax(), pk.max(), flush=True)
-                system.set_load()
-            else:
-                f = np.zeros_like(x)
-                force = 0.17 * t
-                f[[0, -1], 0] = [-force, force]
-                system.set_load(forces=f)
-        frames["q"].append(np.vstack([r.x for r in system.rods]))
-        frames["R"].append(np.vstack([r.R for r in system.rods]))
-        frames["peak"].append(pk.max())
-        frames["split"].append(0 if fail < 0 else len(parts[0].x))
-        frames["force"].append(force)
-        system.step()
-        system.download()
-    assert fail > 0
-    save(path, dt, frames, event=fail, radius=mat.radius)
-
-
-def carton(path, rip):
+def carton(path):
     dt = 0.002
     n = 12
     paper = FibericFEM(
@@ -98,13 +61,7 @@ def carton(path, rip):
         if d >= 0 and mid[a] and mid[b]
     ]
     top = q[:, 2] > 0.149
-    lips = (
-        top
-        & (q[:, 1] < 0.001)
-        & (np.abs(q[:, 0] - 0.075) < 0.029)
-        & (abs(q[:, 0] - 0.075) > 0.01)
-    )
-    pinned = np.flatnonzero((q[:, 2] < 1e-6) | (lips if rip else top))
+    pinned = np.flatnonzero((q[:, 2] < 1e-6) | top)
     m = paper.box(
         size,
         divisions=n,
@@ -117,12 +74,8 @@ def carton(path, rip):
     sim = Simulation(m, cfg=SimulationCfg(dt=dt, gravity=(0, 0, 0), sweeps=8))
     sim.enable_graph()
     load = np.zeros_like(q)
-    if rip:
-        load[lips, 0] = np.sign(q[lips, 0] - 0.075) * 0.036
-        load[lips, 1] = -0.035
-    else:
-        load[top, 2] = -0.085
-        load[top, 0] = 0.004
+    load[top, 2] = -0.085
+    load[top, 0] = 0.004
     frames = {"q": [], "face": [], "height": [], "force": []}
     events = []
     for t in range(241):
@@ -139,14 +92,6 @@ def carton(path, rip):
         except RuntimeError:
             save(path, dt, frames, events=events, rejected=t + 1)
             raise
-        if rip:
-            hit = Topology(sim).tear((0.23, 0.035), gap=0.002)
-            if hit:
-                events.append(t + 1)
-                print("tear", t + 1, len(hit.ends), flush=True)
-                q = sim.worlds[0].target.numpy() - hit.interpolate(load) * power
-                load = hit.interpolate(load)
-                top = hit.interpolate(top.astype(float)) > 0.999
     print("heights", np.round(frames["height"][::20], 3), events)
     save(path, dt, frames, events=events)
 
@@ -314,13 +259,11 @@ def rods(path, name):
 
 def main():
     cases = {
-        "rope": rope,
         "clay": partial(impact, snow=False),
         "snow": partial(impact, snow=True),
         "elastic": partial(beam, plastic=False),
         "j2": partial(beam, plastic=True),
-        "tear": partial(carton, rip=True),
-        "crush": partial(carton, rip=False),
+        "crush": carton,
         "tet": partial(tet, plastic=False),
         "tetj2": partial(tet, plastic=True),
         **{k: partial(rods, name=k) for k in ("twist", "drop", "plate", "cross")},

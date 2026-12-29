@@ -3,7 +3,7 @@ import cutlass
 from cutlass import cute
 from cutlass.utils import SmemAllocator
 import cuda.bindings.driver as cuda
-from enjade.aot.declarations import descriptor_arguments, kernel_exports, linear_kernel, variants
+from enjade.aot.declarations import worker_kernel, descriptor_arguments, kernel_exports, linear_kernel, variants
 from enjade.common.fields import Field
 from enjade.common.math import ilogbf, ldexp, signed_floor
 from enjade.common.preparation import unique_start
@@ -322,6 +322,114 @@ def _tetrahedron_elements(integers: cute.Tensor, elements: cute.Tensor, tri_coun
             elements[row, 5] = cutlass.Uint32( element)
 
 
+@cute.jit
+def _material_key(elements, tri_count, job):
+    code = material_pair(tri_count, job)
+    e, a, b = code // 16, (code // 4) % 4, code % 4
+    v, u = elements[e, a], elements[e, b]
+    return min(v, u), max(v, u)
+
+
+@cute.jit
+def _enqueue(v, dirty, queue):
+    if cute.arch.atomic_exch(dirty.iterator + v, cutlass.Int32(1)) == 0:
+        at = cute.arch.atomic_add(queue.iterator, cutlass.Int32(1))
+        queue[at+1] = v
+
+
+@cute.kernel
+def _partition(elements: cute.Tensor, offsets: cute.Tensor, incidence: cute.Tensor,
+               scratch: cute.Tensor, dirty: cute.Tensor, queue: cute.Tensor,
+               events: cute.Tensor, count: cute.Tensor, first: cutlass.Int32,
+               triangles: cutlass.Int32, workers: cutlass.Int32):
+    """A split only partitions the old star. Retain the original summation order."""
+    tid = cute.arch.block_idx()[0]*128 + cute.arch.thread_idx()[0]
+    for slot in range(events[0]-count[0]+tid, events[0], 128*workers):
+        a, b = first+events[slot+2], first+events[1]+slot
+        lo, hi = offsets[a,0], offsets[a,1]
+        left, right = lo, hi
+        _enqueue(a, dirty, queue)
+        _enqueue(b, dirty, queue)
+        for i in range(lo, hi):
+            code = incidence[i]
+            e = code//4
+            if elements[e,code%4] == b:
+                right -= 1
+                scratch[right] = code
+            else:
+                scratch[left] = code
+                left += 1
+            for k in range(3 if e < triangles else 4):
+                _enqueue(elements[e,k], dirty, queue)
+        for i in range(lo, hi):
+            incidence[i] = scratch[i if i < left else hi-1-(i-left)]
+        offsets[a,1], offsets[b,0], offsets[b,1] = left, left, hi
+
+
+@cute.kernel
+def _publish_rows(elements: cute.Tensor, offsets: cute.Tensor, incidence: cute.Tensor,
+                  dirty: cute.Tensor, queue: cute.Tensor, rows: cute.Tensor, columns: cute.Tensor,
+                  pair_rows: cute.Tensor, pairs: cute.Tensor, contributions: cute.Tensor,
+                  sources: cute.Tensor, tiles: cute.Tensor, degrees: cute.Tensor,
+                  triangles: cutlass.Int32, workers: cutlass.Int32):
+    """Four slots per incident corner cover every local block, including the diagonal."""
+    I = cutlass.Int32
+    tid = cute.arch.block_idx()[0]*128 + cute.arch.thread_idx()[0]
+    for idx in range(tid, queue[0], 128*workers):
+        v = queue[idx+1]
+        dirty[v] = I(0)
+        if cute.size(degrees) > 0:
+            degrees[v] = I(-1)
+        lo, hi = offsets[v,0], offsets[v,1]
+        # An isolated vertex still owns a diagonal for inertia or contact.
+        spare = 4*cute.size(incidence)+v
+        base = 4*lo if lo < hi else spare
+        if cute.size(tiles) > 0:
+            tiles[0,spare] = I(-1)
+            for t in range(4*lo, 4*hi):
+                tiles[0,t] = I(-1)
+        # Gather sorted neighbours. Only the upper triangle owns coefficients.
+        stop = base
+        for i in range(lo, hi):
+            e = incidence[i]//4
+            for k in range(3 if e < triangles else 4):
+                peer = elements[e,k]
+                pos = base
+                while pos < stop and columns[pos] < peer:
+                    pos += 1
+                fresh = pos == stop
+                if not fresh:
+                    fresh = columns[pos] != peer
+                if fresh:
+                    j = stop
+                    while j > pos:
+                        columns[j] = columns[j-1]
+                        j -= 1
+                    columns[pos] = peer
+                    stop += 1
+        rows[v,0], rows[v,1] = base, stop
+        task, cursor = base, 4*lo
+        # Diagonal first, followed by higher-numbered columns in canonical order.
+        for j in range(base, max(base+1, stop)):
+            peer = columns[j] if j < stop else v
+            if peer >= v:
+                pairs[task,0], pairs[task,1] = v, peer
+                contributions[task,0] = cursor
+                for i in range(lo, hi):
+                    corner = incidence[i]
+                    e = corner//4
+                    for k in range(3 if e < triangles else 4):
+                        if elements[e,k] == peer:
+                            sources[cursor] = 4*corner+k
+                            cursor += 1
+                contributions[task,1] = cursor
+                if cute.size(tiles) > 0:
+                    tiles[0,task] = task
+                    tiles[1,task] = v if peer == v else I(-1)
+                task += 1
+        pair_rows[v,0], pair_rows[v,1] = base, task
+
+
 @cute.kernel
 def _topology_keys(keys: cute.Tensor, rows: cute.Tensor, elements: cute.Tensor, metadata: cute.Tensor, tri_count: cutlass.Int32):
     material_pairs = cute.size(keys, mode=[0]) - (cute.size(rows, mode=[0]) - 2)
@@ -334,21 +442,14 @@ def _topology_keys(keys: cute.Tensor, rows: cute.Tensor, elements: cute.Tensor, 
             if (elements[job, 6] & cutlass.Uint32(8)) != 0:
                 cute.arch.atomic_or(metadata.iterator + 3, cutlass.Int32(1))
         if job < material_pairs:
-            code = material_pair(tri_count, job)
-            e, a, b = code // 16, (code // 4) % 4, code % 4
-            v = cutlass.Int32( elements[e, a])
-            u = cutlass.Int32( elements[e, b])
-            keys[job, 0], keys[job, 1] = (
-                cutlass.Uint32( min(v, u)),
-                cutlass.Uint32( max(v, u)),
-            )
+            keys[job, 0], keys[job, 1] = _material_key(elements, tri_count, job)
         if job < (cute.size(rows, mode=[0]) - 2):
             keys[material_pairs + job, 0] = cutlass.Uint32( job)
             keys[material_pairs + job, 1] = cutlass.Uint32( job)
 
 
 @cute.kernel
-def _pair_source_flags(keys: cute.Tensor, order: cute.Tensor, flags: cute.Tensor, rows: cute.Tensor):
+def _pair_source_flags(keys: cute.Tensor, order: cute.Tensor, flags: cute.Tensor, rows: cute.Tensor, diagonals: cute.Tensor):
     block = cute.arch.block_idx()[0]
     for lane in range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
         i = block * 128 + lane
@@ -359,6 +460,9 @@ def _pair_source_flags(keys: cute.Tensor, order: cute.Tensor, flags: cute.Tensor
             flags[0, i] = cutlass.Int32( first)
             flags[1, i] = cutlass.Int32( material and keys[raw, 0] == keys[raw, 1]
             )
+            if first and keys[raw, 0] == keys[raw, 1]:
+                # Every row has a synthetic diagonal, including isolated nodes.
+                diagonals[cutlass.Int32(keys[raw, 0])] = i
             if first and material:
                 a = cutlass.Int32( keys[raw, 0])
                 b = cutlass.Int32( keys[raw, 1])
@@ -412,7 +516,7 @@ def _pair_source_publish(keys: cute.Tensor, order: cute.Tensor, flags: cute.Tens
                             second_at = cute.arch.atomic_add(rows.iterator + (b + 1), cutlass.Int32(1))
                             columns[cutlass.Int32(second_at)] = a
             if i == cute.size(keys, mode=[0]) - 1:
-                contributions[cute.size(pairs, mode=[0])] = source_capacity
+                contributions[group+1] = source_capacity
                 offsets[(cute.size(rows, mode=[0]) - 2)] = flags[1, i]
 
 
@@ -483,6 +587,8 @@ def topology_keys(
         _topology_keys(keys, rows, elements, metadata, tri_count).launch(grid=(cute.ceil_div(max(cute.size(keys, mode=[0]), cute.size(rows, mode=[0])), 128), 1, 1), block=(128, 1, 1), stream=stream)
 
 
+partition = worker_kernel(_partition, 128)
+publish_rows = worker_kernel(_publish_rows, 128)
 pair_source_flags = linear_kernel(_pair_source_flags, "keys")
 pair_source_publish = linear_kernel(_pair_source_publish, "keys")
 
@@ -497,34 +603,30 @@ def capacity(
     _capacity(rows, flags, metadata).launch(grid=(1, 1, 1), block=(128, 1, 1), stream=stream)
 
 
-@cute.jit
-def _row_start(pairs: cute.Tensor, row):
-    lo, hi = cutlass.Int32(0), cutlass.Int32(cute.size(pairs, mode=[0]))
-    while lo < hi:
-        mid = lo + (hi - lo) // 2
-        if cutlass.Int32(pairs[mid, 0]) < row:
-            lo = mid + 1
-        else:
-            hi = mid
-    return lo
-
-
 @cute.kernel
-def _tile_counts(pairs: cute.Tensor, rows: cute.Tensor, counts: cute.Tensor):
+def _tile_counts(diagonals: cute.Tensor, prefix: cute.Tensor, rows: cute.Tensor, counts: cute.Tensor):
+    """The first diagonal is also the first pair of an upper-triangular row."""
     row = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
-    if row < cute.size(rows, mode=[0]):
-        first = _row_start(pairs, row)
+    n = cute.size(rows) - 1
+    if row <= n:
+        first, stop = row, row + 1
+        if cute.size(prefix) > 0:
+            first = prefix[cute.size(prefix) - 1]
+            stop = first
+            if row < n:
+                first = prefix[diagonals[row]] - 1
+            if row + 1 < n:
+                stop = prefix[diagonals[row+1]] - 1
         rows[row] = first
-        if row < cute.size(counts, mode=[0]):
-            stop = _row_start(pairs, row + 1)
+        if row < cute.size(counts):
             counts[row] = (stop - first + 7) // 8
 
 
 @variants(())
 @cute.jit
-def tile_counts(pairs: cute.Tensor, rows: cute.Tensor, counts: cute.Tensor, stream: cuda.CUstream):
-    _tile_counts(pairs, rows, counts).launch(
-        grid=(cute.ceil_div(cute.size(rows, mode=[0]), 128), 1, 1),
+def tile_counts(diagonals: cute.Tensor, prefix: cute.Tensor, rows: cute.Tensor, counts: cute.Tensor, stream: cuda.CUstream):
+    _tile_counts(diagonals, prefix, rows, counts).launch(
+        grid=(cute.ceil_div(cute.size(rows), 128), 1, 1),
         block=(128, 1, 1), stream=stream,
     )
 
@@ -562,10 +664,12 @@ _LAYOUTS = {
     edge_elements: ((cutlass.Int32, 2), (cutlass.Float32, 2), (cutlass.Float32, 1), (cutlass.Uint32, 2), (cutlass.Int32, 1), cutlass.Int32,),
     tetrahedron_elements: ((cutlass.Int32, 2), (cutlass.Uint32, 2), cutlass.Int32, cutlass.Int32, cutlass.Int32,),
     topology_keys: ((cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Uint32, 2), (cutlass.Int32, 1), cutlass.Int32,),
-    pair_source_flags: ((cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1),),
+    partition: ((cutlass.Int32, 2),)*2 + ((cutlass.Int32, 1),)*6 + (cutlass.Int32,)*3,
+    publish_rows: tuple((cutlass.Int32, r) for r in (2, 2, 1, 1, 1, 2, 1, 2, 2, 2, 1, 2, 1)) + (cutlass.Int32,)*2,
+    pair_source_flags: ((cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1), (cutlass.Int32, 1)),
     pair_source_publish: ((cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1), (cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Int32, 1), (cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1), cutlass.Int32,),
     capacity: ((cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1),),
-    tile_counts: ((cutlass.Int32, 2), (cutlass.Int32, 1), (cutlass.Int32, 1)),
+    tile_counts: ((cutlass.Int32, 1), (cutlass.Int32, 1), (cutlass.Int32, 1), (cutlass.Int32, 1)),
     row_tiles: ((cutlass.Int32, 2), (cutlass.Int32, 1), (cutlass.Int32, 1), (cutlass.Int32, 2)),
 }
 

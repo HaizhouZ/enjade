@@ -19,7 +19,7 @@ from enjade.common.state import (
 
 from .episode import EpisodeReset, selection
 from .lifecycle import CaptureKey, OwnedGraph, ordered
-from .settings import iteration_count, world_settings
+from .settings import iteration_count
 
 if TYPE_CHECKING:
     from enjade.assembly.data import PlaneStateData
@@ -163,6 +163,7 @@ class DeviceRunAlgo(BindingOwner):
                 raise ValueError("joint_io controllers require independent position trajectories")
         self.joint_io = JointBuffers(simulation.worlds, joint_io) if joint_io is not None else None
         self.simulation = simulation
+        self.step_graph = simulation.graph
         # None means the last window has not yet been read back.
         self._clocks_aligned: bool | None = True
         self.batches = tuple(simulation.runtime_batches)
@@ -252,14 +253,12 @@ class DeviceRunAlgo(BindingOwner):
         if not self.key.current(self.simulation):
             raise RuntimeError("Device graph invalidated; reset and capture again")
 
-    def _settle(self, *, require_aligned=False):
+    def _settle(self):
         """Publish outstanding results only at a host reconfiguration boundary."""
         if self._clocks_aligned is None:
             self.result()
         else:
             self.simulation._access.wait()
-        if require_aligned and not self.simulation.failed and not self._clocks_aligned:
-            raise RuntimeError("Align all device clocks before replacing a world")
 
     def set_global_ccd(self, enabled: bool):
         """Switch anchor acceptance between frames without rebuilding world state."""
@@ -293,15 +292,7 @@ class DeviceRunAlgo(BindingOwner):
         if any(owner.refinement is not None for owner in sim._solvers):
             raise ValueError("Live budget edits require a non-refinement solver")
         options = replace(sim._bound_options, inner=inner)
-        settings = {w: world_settings(w, options) for w in sim.worlds}
-        pcgs = [owner.pcg for owner in sim._solvers]
-        grids = [o._mpm.solid_grid for o in sim._solvers if o._mpm is not None]
-        with sim._edit_bindings(sim._execution, *pcgs, *grids):
-            sim.sweeps = outer
-            sim.pcg_options = options
-            sim._execution.settings = settings
-            for owner in sim._solvers:
-                owner.pcg.set_inner(inner)
+        sim._set_iteration_budget(outer, options)
         object.__setattr__(sim.solver_options, "inner", inner)
 
     def bind_contact_wrench(self, assignment):
@@ -339,17 +330,26 @@ class DeviceRunAlgo(BindingOwner):
         Omitting both selectors resets all environments in place. CUDA masks
         use one entry per independent world. Read clocks with result().
         """
-        self._check_current()
+        self._check_owner()
         sim = self.simulation
+        if self.key != CaptureKey.record(sim):
+            raise RuntimeError("Device graph invalidated; reset and capture again")
         selected = selection(sim, env_ids, mask)
         if not isinstance(selected, gpu.Tensor) and not selected.any():
             return self
         if not self.independent and sim.num_envs > 1:
             if isinstance(selected, gpu.Tensor) or not selected.all():
                 raise ValueError("A shared clock requires resetting all worlds together")
-        applied = self._reset_plan().launch(selected)
-        if self._articulation_reset is not None:
-            self._articulation_reset.restore_defaults(applied)
+        if sim._materials_changed():
+            self._settle()
+            if sim._refresh_materials(sim._material_edits(selected)):
+                self._capture_frames()
+            else:
+                if self.step_graph is not None and self.step_graph.key == self.key:
+                    self.step_graph.key = CaptureKey.record(sim)
+                self.key = CaptureKey.record(sim)
+        self._reset_plan().launch(selected, self)
+        sim._last_warning_check = 0
         self._clocks_aligned = None
         return self
 
@@ -437,11 +437,25 @@ class RunRecordingAlgo(StateRecord, lifetime=Lifetime.CAPTURE):
     reactions: gpu.Tensor
     plane_load: gpu.Tensor
 
-    samples: dict
+    _samples: dict
+    _fem: dict
+
     sources: dict
     origins: dict
     record_sample: Callable[..., object]
     rod: CudaRod | None
+
+    @property
+    def samples(self):
+        if not self._fem:
+            return self._samples
+        from enjade.model.fem_topology import fem_samples
+
+        result = self._samples.copy()
+        for name, (access, span, first, events, budget) in self._fem.items():
+            access.acquire()
+            result[name] = fem_samples(self.positions, span, first, events, budget)
+        return result
 
     def __init__(self, world, batch, run):
         self.integration = batch.integration if batch else None
@@ -453,14 +467,18 @@ class RunRecordingAlgo(StateRecord, lifetime=Lifetime.CAPTURE):
         bodies = len(world.model.bodies)
         joints = len(world.model.joints)
         frames = run.capacity + 1
-        self.samples, self.sources, self.origins = {}, {}, {}
+        self._samples, self._fem, self.sources, self.origins = {}, {}, {}, {}
         self.rod = world.rod
         if batch is not None:
             self.positions = gpu.empty((frames, world.n, 3))
         for name in world.model.assets or world.model.shell_names:
             kind, span = world.model.sample_layout(name)
             if kind == "fem":
-                self.samples[name] = self.positions[:, span]
+                topology = world.fem_topology
+                if topology is None:
+                    self._samples[name] = self.positions[:, span]
+                else:
+                    self._fem[name] = (world._access, span, topology.span.start, topology.events, world.mesh_budget)
                 continue
             if kind not in self.sources:
                 if kind == "rod":
@@ -472,13 +490,13 @@ class RunRecordingAlgo(StateRecord, lifetime=Lifetime.CAPTURE):
                 else:
                     flow = world.flow
                     source = flow.x
-                    origin = flow.initial[0] if flow.initial_flow is None else flow.initial_flow[0]
+                    origin = flow.initial[0]
                 target = gpu.empty((frames, len(source), 3))
                 self.sources[kind] = source, target
                 self.origins[kind] = target[0], origin
                 if batch is None:
                     self.positions = target
-            self.samples[name] = self.sources[kind][1][:, span]
+            self._samples[name] = self.sources[kind][1][:, span]
         self.poses = gpu.empty(
             (frames, bodies, world.body_pose.shape[-1] if bodies else 7)
         )

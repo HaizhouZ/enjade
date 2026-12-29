@@ -12,6 +12,26 @@ from enjade.common.views import local_arrays
 from enjade.model.body_math import quaternion_matrix
 
 
+@cute.jit
+def join_components(Parent, a, b):
+    """Union active roots monotonically, retrying a concurrently changed root."""
+    done = cutlass.Boolean(False)
+    while not done:
+        while cutlass.Int32(Parent[a]) != a:
+            a = cutlass.Int32(Parent[a])
+        while cutlass.Int32(Parent[b]) != b:
+            b = cutlass.Int32(Parent[b])
+        if a == b:
+            done = True
+        else:
+            high, low = max(a, b), min(a, b)
+            old = cutlass.Int32(cute.arch.atomic_min(Parent.iterator + high * cute.get(Parent.stride, mode=[0]), low))
+            if old == high:
+                done = True
+            else:
+                a, b = old, cutlass.Int32(low)
+
+
 @cute.kernel
 def _components(TriIndices: cute.Tensor, Parent: cute.Tensor):
     _block = cute.arch.block_idx()[0]
@@ -19,24 +39,8 @@ def _components(TriIndices: cute.Tensor, Parent: cute.Tensor):
         triangle = _block * 128 + _lane
         if triangle < cute.size(TriIndices, mode=[0]):
             for corner in cutlass.range(1, cute.size(TriIndices, mode=[1])):
-                a = cutlass.Int32(TriIndices[triangle, 0])
-                b = cutlass.Int32(TriIndices[triangle, corner]
-                )
-                done = cutlass.Boolean(False)
-                while not done:
-                    while cutlass.Int32(Parent[a]) != a:
-                        a = cutlass.Int32(Parent[a])
-                    while cutlass.Int32(Parent[b]) != b:
-                        b = cutlass.Int32(Parent[b])
-                    if a == b:
-                        done = True
-                    else:
-                        high, low = max(a, b), min(a, b)
-                        old = cutlass.Int32(cute.arch.atomic_min(Parent.iterator + high * cute.get(Parent.stride, mode=[0]), low))
-                        if old == high:
-                            done = True
-                        else:
-                            a, b = old, cutlass.Int32(low)
+                join_components(Parent, cutlass.Int32(TriIndices[triangle, 0]),
+                                cutlass.Int32(TriIndices[triangle, corner]))
 
 
 @cute.kernel
@@ -107,16 +111,6 @@ def _scale(
 
 
 @cute.kernel
-def _incidence_keys(
-    Rows: cute.Tensor,
-    Keys: cute.Tensor,
-):
-    index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
-    if index < cute.size(Rows, mode=[0]):
-        Keys[index, 0] = cutlass.Uint32(Rows[index])
-
-
-@cute.kernel
 def _incidence_offsets(
     Rows: cute.Tensor,
     Offsets: cute.Tensor,
@@ -129,14 +123,13 @@ def _incidence_offsets(
 
 
 @cute.kernel
-def _tag_components(parent: cute.Tensor, flags: cute.Tensor):
+def _tag_components(parent: cute.Tensor, flags: cute.Tensor, first: cutlass.Int32):
     vertex = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
     if vertex < cute.size(parent, mode=[0]):
         root = cutlass.Int32(vertex)
         while parent[root] != root:
             root = parent[root]
-        # Runtime only. Leave the free and prescribed flags unchanged.
-        flags[vertex] = (flags[vertex] & 3) | ((root + 1) << 2)
+        flags[vertex] = (flags[vertex] & 3) | ((first + root + 1) << 2)
 
 
 tag_components = linear_kernel(_tag_components, "parent")
@@ -163,6 +156,9 @@ def _topology_keys(
     index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
     if index < cute.size(Edges, mode=[0]):
         u, v = cutlass.Int32(Edges[index, 2]), cutlass.Int32(Edges[index, 3])
+        if u == v:
+            # Retired edge slots have no physical feature key.
+            v = -1-index
         Keys[index, 0], Keys[index, 1] = (
             cutlass.Uint32(min(u, v)),
             cutlass.Uint32(max(u, v)),
@@ -170,7 +166,6 @@ def _topology_keys(
 
 
 scale = linear_kernel(_scale, "A", ("float32",))
-incidence_keys = linear_kernel(_incidence_keys, "Rows")
 incidence_offsets = linear_kernel(_incidence_offsets, "Rows")
 component_keys = linear_kernel(_component_keys, "Parent")
 topology_keys = linear_kernel(_topology_keys, "Edges")
@@ -1218,11 +1213,10 @@ def grid(
 # One entry per operation; choices remain on the function's variants declaration.
 _AOT_ENTRIES = (
     (components, (("int32", 2), ("int32", 1))),
-    (tag_components, (("int32", 1), ("int32", 1))),
+    (tag_components, (("int32", 1), ("int32", 1), cutlass.Int32)),
     (contact_area_initial, (("float32", 1), ("int32", 1), ("int32", 1), ("int32", 1), ("int32", 1), ("float32", 1), ("int32", 1), ("int32", 1), cutlass.Int32, cutlass.Float32)),
     (plate_bending_kernel, (("int32", 2), ("float32", 1), ("int32", 2), ("float32", 1), ("float32", 2), ("int32", 1), ("int32", 1), cutlass.Float32, cutlass.Float32)),
     (scale, (("float32", 1), cutlass.Float32)),
-    (incidence_keys, (("int32", 1), ("uint32", 2))),
     (incidence_offsets, (("int32", 1), ("int32", 1))),
     (component_keys, (("int32", 1), ("uint32", 2))),
     (topology_keys, (("int32", 2), ("uint32", 2))),

@@ -60,22 +60,21 @@ def _resident(mpm: cutlass.Constexpr, lanes: cutlass.Constexpr, width: cutlass.C
               work: Optional[cute.Tensor], lever: Optional[cute.Tensor], rod_status: Optional[cute.Tensor],
               cells: Optional[cute.Tensor], tangent: Optional[cute.Tensor], ints: Optional[cute.Tensor], status: Optional[cute.Tensor],
               scalars: Optional[cute.Tensor], control: Optional[cute.Tensor], slots: Optional[cute.Tensor], mapped: Optional[cute.Tensor],
-              inputs: Optional[cute.Tensor], weights: Optional[cute.Tensor], ends: Optional[cute.Tensor], law: Optional[cute.Tensor],
-              axis: Optional[cute.Tensor], live_bonds: Optional[cute.Tensor],
+              inputs: Optional[cute.Tensor], weights: Optional[cute.Tensor],
               sections: cutlass.Int32, k: cutlass.Int32, cached: cutlass.Int32,
               longest: cutlass.Int32, split: cutlass.Int32,
               cap: cutlass.Int32, embedded: cutlass.Int32, grid_only: cutlass.Int32,
               surface: cutlass.Int32, sparse: cutlass.Int32, contact_cap: cutlass.Int32,
-              stride: cutlass.Int32, bonds: cutlass.Int32, dt: cutlass.Float32,
+              stride: cutlass.Int32, dt: cutlass.Float32,
               inner: cutlass.Int32, forward: cutlass.Int32, record: cutlass.Int32,
               tolerance2: cutlass.Float32, workers: cutlass.Int32):
     a = resident.arguments(
         mpm, lanes, width, precision, layout, diagnostic, rows, meta, coeff, inv, rhs,
         solution, r, p, ap, z, sum, stats, history, image, counters, soft_result, basis,
         body_direction, matrix, work, lever, rod_status, cells, tangent, ints, status,
-        scalars, control, slots, mapped, inputs, weights, ends, law, axis, live_bonds,
+        scalars, control, slots, mapped, inputs, weights,
         sections, k, cached, longest, split, cap, embedded, grid_only, surface,
-        sparse, contact_cap, stride, bonds, dt, inner, forward, record, tolerance2, workers, None,
+        sparse, contact_cap, stride, dt, inner, forward, record, tolerance2, workers, None,
     )
     tid = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
     threads = workers * 128
@@ -100,10 +99,8 @@ def _resident(mpm: cutlass.Constexpr, lanes: cutlass.Constexpr, width: cutlass.C
                 rod.lift(a, False)
                 _grid_sync()
             if cutlass.const_expr(mpm):
-                energy, bond_energy = grid_product.product(a, lanes == 0, tid, threads, width)
+                energy = grid_product.product(a, lanes == 0, tid, threads, width)
                 vectors.reduce(energy, sum, 2 * it + 1)
-                if bonds != 0:
-                    vectors.reduce(bond_energy, sum, 2 * it + 1)
             else:
                 vectors.mesh_action(a, it, width, lanes)
             _grid_sync()
@@ -153,7 +150,7 @@ def aot_arguments(function, choices):
     enabled = set()
     if mpm:
         enabled.update(("cells", "tangent", "ints", "status", "scalars", "control", "slots",
-                        "mapped", "inputs", "weights", "ends", "law", "axis", "live_bonds"))
+                        "mapped", "inputs", "weights"))
     else:
         enabled.add("soft_result")
     if width == 12:
@@ -161,7 +158,7 @@ def aot_arguments(function, choices):
     if precision:
         enabled.update(("matrix", "work", "lever", "rod_status"))
     integers = {"layout", "diagnostic", "rows", "meta", "counters", "rod_status", "cells",
-                "ints", "status", "control", "slots", "mapped", "ends", "live_bonds"}
+                "ints", "status", "control", "slots", "mapped"}
     doubles = {"matrix", "lever"}
     if precision == 64:
         doubles.add("work")

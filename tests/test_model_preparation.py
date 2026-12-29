@@ -356,8 +356,6 @@ def multiworld_reuse():
 
     model = cloth(5)
     model.contact.capacity = 256
-    changed = model.clone()
-    changed.data.tri_materials[0, 0] = 21.0
     with sealed_preparation():
         sim = Simulation(model, num_envs=3, cfg=SimulationCfg(sweeps=2))
         assert sim.preparation.statistics == {
@@ -368,23 +366,10 @@ def multiworld_reuse():
             "query-plan": 2,
             "wide-children": 2,
         }
-        # The two untouched worlds keep their plans and their live BSR matrices.
-        original = tuple(sim._solvers)
-        sim.replace_world(2, changed, None, None)
-        assert tuple(sim._solvers[:2]) == original[:2]
-        assert sim._solvers[2] is not original[2]
-    assert sim.preparation.statistics == {
-        "inputs": 2,
-        "bvh": 4,
-        "compact-plan": 2,
-        "material-plan": 2,
-        "query-plan": 4,
-        "wide-children": 4,
-    }, sim.preparation.statistics
     assert not sim.preparation.inputs and not sim.preparation.material_plans
     a, b, c = [batch.local_data for batch in sim.runtime_batches]
     assert a.plan.scales.data_ptr() == b.plan.scales.data_ptr()
-    assert a.plan.scales.data_ptr() != c.plan.scales.data_ptr()
+    assert a.plan.scales.data_ptr() == c.plan.scales.data_ptr()
     assembly_a, assembly_b, assembly_c = [solver.assembly for solver in sim._solvers]
     for first, second in (
         (a.plan.elements, b.plan.elements),
@@ -413,14 +398,14 @@ def multiworld_reuse():
         world.update_material(tri_materials=values)
     assert sim.worlds[0].material_revision == sim.worlds[1].material_revision
     assert sim.worlds[0].input_key != sim.worlds[1].input_key
-    sim._rebuild_solver()
+    sim.reset()
     assert (
         sim.runtime_batches[0].local_data.plan.scales.data_ptr()
         != sim.runtime_batches[1].local_data.plan.scales.data_ptr()
     )
     sim.reset()
     assert sim.preparation.statistics["bvh"] == 2
-    assert sim.preparation.statistics["material-plan"] == 3
+    assert sim.preparation.statistics["material-plan"] == 1
 
 
 def test_model_preparation():

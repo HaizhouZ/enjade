@@ -36,7 +36,7 @@ The 32-byte history record for a slot uniquely owns `lambda3`, `k1`, `normal3`, 
 
 Ordinary current geometry is an aligned 12-float record, and analytic geometry is 24 floats: 4 weights, 3 normal components, 1 distance, full 64-bit birth-support reference, and analytic witness point / padding. The index holds the unique current identity; the geometry record does not mirror it. The occupied-position list is traversed only by unique publication and is not a second identity map.
 
-Reset or topology replacement cold-starts history for that input and rebuilds bindings; graph capture saves and restores all persistent and necessary scratch state, including the index, occupied positions, allocator, and adjacency. The external `World.contact_snapshot()` exports by unified identity without writing back to the simulation.
+Reset and explicit model reload cold-start history for that input. Topology edits retain rows with unique surviving carriers, rebuild the index and clear ambiguous rows. Graph capture saves and restores all persistent and necessary scratch state, including the index, occupied positions, allocator, and adjacency. The external `World.contact_snapshot()` exports by unified identity without writing back to the simulation.
 
 ## Episode and Response
 

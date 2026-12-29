@@ -394,6 +394,9 @@ def bind_spatial(solver, model, record_stats, *, motion_bounds=False):
     jj.solve = coupled
     jj.call_publish = lambda: None
     solver.final_accept = final.accept
+    if record_stats:
+        solver.dat_counters = device.counters + (cold.counters if motion_bounds else ())
+
     def report():
         result = dict(final_columns=nb * 7, intermediate_block_jacobi_sweeps=j.rounds,
                       lp_coordinates="unit")

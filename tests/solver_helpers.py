@@ -4,9 +4,27 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-import pytest
 
 from enjade.model.body_model import BodyModel
+
+
+@contextmanager
+def resident_arrays(monkeypatch, *arrays):
+    """Forbid host snapshots of live solver arrays, including their sliced views."""
+    from enjade.common import runtime as gpu
+
+    spans = [(a.data_ptr(), a.data_ptr() + a.numel()*a.element_size()) for a in arrays if a.numel()]
+    read = gpu.Tensor.numpy
+
+    def resident(t):
+        if t.numel():
+            first = t.data_ptr()
+            assert all(first >= end or first + t.numel()*t.element_size() <= start for start, end in spans), t.shape
+        return read(t)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gpu.Tensor, "numpy", resident)
+        yield
 
 
 def grid_sim(m, model=None, **mesh):
@@ -14,15 +32,6 @@ def grid_sim(m, model=None, **mesh):
 
     cfg = SimulationCfg(dt=m.settings.dt, gravity=m.settings.gravity, sweeps=m.settings.sweeps)
     return Simulation(Model.mesh([], mpm=m, **mesh) if model is None else model, cfg=cfg)
-
-
-def rod_integrals(r):
-    momentum = r.mass[:, None] * r.v
-    # Independent evaluation in the material principal axes.
-    spin = np.einsum("nji,nj->ni", r.R, r.omega)
-    internal = np.einsum("nij,nj->ni", r.R, r.inertia * spin)
-    angular = np.cross(r.x, momentum) + internal
-    return np.r_[r.mass.sum(), r.mass @ r.x, momentum.sum(0), angular.sum(0)]
 
 
 def apic_spin(x, G, mass, spacing):
@@ -288,92 +297,3 @@ def joint_scene(worlds=1, mode=True, passes=8):
     cache_capacity=8192,
         )
     return sim, joint
-
-
-def assert_affine_transfer(before, after):
-    """Check material history, symmetric rate and all three spin components."""
-    for name in ("mass", "v", "F", "plastic_volume", "accumulated"):
-        prior = getattr(before, name, None)
-        if prior is not None:
-            np.testing.assert_array_equal(getattr(after, name).numpy(), prior.numpy())
-
-    def moments(m):
-        x = m.x.numpy().astype(float)
-        g = m.G.numpy().reshape(-1, 3, 3).astype(float)
-        phase = (x / m.settings.spacing - 0.5) % 1.0
-        # Direct sum over the two possible centers and their two corners per axis.
-        D = np.zeros_like(x)
-        for center, weight in ((0, 1 - phase), (1, phase)):
-            for corner in (-0.5, 0.5):
-                D += 0.5 * weight * (center + corner - phase) ** 2
-        B = g * D[:, None, :]
-        return x, g, g + g.swapaxes(1, 2), B - B.swapaxes(1, 2)
-
-    x, g, rate, spin = moments(before)
-    y, h, new_rate, new_spin = moments(after)
-    same = np.all(x == y, axis=1)
-    np.testing.assert_array_equal(g[same], h[same])
-    np.testing.assert_array_equal(
-        np.diagonal(g, axis1=1, axis2=2), np.diagonal(h, axis1=1, axis2=2)
-    )
-    # Allow rounding of the two independently stored float32 entries.
-    bound = np.finfo(np.float32).eps * (abs(h) + abs(h.swapaxes(1, 2)))
-    assert np.all(abs(new_rate - rate) <= bound)
-    assert np.all(abs(new_spin - spin) <= bound)
-    np.testing.assert_array_equal(after.initial_G.numpy(), after.G.numpy())
-
-
-def opening_chord(start, end, thickness, *, body=None, gap=None):
-    """Exercise the production chord on real packed faces and isolated points."""
-    from enjade import Model, Simulation, SimulationCfg, SolverSettings
-
-    x = np.asarray(start).reshape(-1, 3)
-    y = np.asarray(end).reshape(-1, 3)
-    triangles = np.arange(len(x) // 3 * 3).reshape(-1, 3)
-    bodies = () if body is None else body.model.bodies
-    affine = body is not None and body.body_pose.shape[1] == 12
-    sim = Simulation(Model.mesh(y, triangles, collision_thickness=thickness, bodies=bodies),
-                     cfg=SimulationCfg(solver=SolverSettings(affine_bodies=affine)))
-    if body is not None:
-        sim.world.body_pose.copy_(body.body_pose)
-        local = bodies[0].solver_coordinates
-        sim.world.position_data[len(x):].copy_(body._witness_points(
-            body.body_pose.numpy(), np.zeros(len(local), int), local))
-    sim._open_vertices(0, 0, y - x, gap)
-
-
-@contextmanager
-def rejected_edit(sim, match, error=ValueError, env=0):
-    """A rejected edit must leave both the solver binding and the live state intact."""
-    w, graph, events = sim.worlds[env], sim.graph, tuple(sim.topology.events)
-    m = w.mpm
-
-    def state():
-        fields = [w.position_data, w.velocity, w.target, w.force]
-        if m is not None:
-            fields.extend((m.x, m.v, m.labels))
-        return [t.numpy() if t is not None else None for t in fields]
-
-    before = state()
-    counts = w.topology
-    with pytest.raises(error, match=match):
-        yield
-    assert sim.worlds[env] is w and sim.graph is graph and w.mpm is m
-    assert tuple(sim.topology.events) == events and w.topology == counts
-    np.testing.assert_equal(state(), before)
-
-
-def seed_crack(editor, point, normal, *, material=None, index=0, radius=np.inf, end=None, **options):
-    """Inject a known material crack to isolate state migration from nucleation."""
-    from enjade.model.damage import Crack
-
-    return editor._apply("fracture", index, material, Crack(point, normal, end, radius), **options)
-
-
-def seed_section(owner, edge, fraction=0.5, *, strand=0, **options):
-    from enjade import Topology
-    from enjade.model.damage import Crack
-
-    editor = owner if isinstance(owner, Topology) else Topology(owner)
-    section = Crack(np.zeros(3), np.zeros(3), None, 0, edge=edge, fraction=fraction)
-    return editor._apply("fracture", strand, "rod", section, **options)

@@ -4,46 +4,13 @@ import cutlass
 from cutlass import cute
 
 from enjade.aot.declarations import kernel_exports, tensor_arguments, worker_kernel
-from enjade.common.math import cross, determinant, dot
+from enjade.common.math import cross, determinant, dot, jacobi_columns
 from enjade.common.views import local_arrays
 
 
 @cute.jit
 def norm2(f):
     return dot(f[0, None], f[0, None]) + dot(f[1, None], f[1, None]) + dot(f[2, None], f[2, None])
-
-
-@cute.jit
-def _jacobi(f, v, stretch):
-    # One-sided Jacobi. Columns of f retain the left singular vectors
-    # multiplied by their respective stretches, including the signed frame.
-    v.fill(0.0)
-    for k in cutlass.range_constexpr(3):
-        v[k, k] = 1.0
-    sweep, changed = cutlass.Int32(0), cutlass.Boolean(True)
-    while sweep < 8 and changed:
-        changed = cutlass.Boolean(False)
-        for p in cutlass.range_constexpr(2):
-            for q in cutlass.range_constexpr(p + 1, 3):
-                a, b, g = cutlass.Float32(0), cutlass.Float32(0), cutlass.Float32(0)
-                for k in cutlass.range_constexpr(3):
-                    a += f[k, p] * f[k, p]
-                    b += f[k, q] * f[k, q]
-                    g += f[k, p] * f[k, q]
-                if abs(g) > 1e-7 * cute.math.sqrt(abs(a * b)):
-                    u = (b - a) / (2.0 * g)
-                    t = cute.math.copysign(1.0 / (abs(u) + cute.math.sqrt(1.0 + u * u)), u)
-                    c = cute.math.rsqrt(1.0 + t * t)
-                    s = t * c
-                    for k in cutlass.range_constexpr(3):
-                        x, y = f[k, p], f[k, q]
-                        f[k, p], f[k, q] = x * c - y * s, x * s + y * c
-                        x, y = v[k, p], v[k, q]
-                        v[k, p], v[k, q] = x * c - y * s, x * s + y * c
-                    changed = cutlass.Boolean(True)
-        sweep += 1
-    for j in cutlass.range_constexpr(3):
-        stretch[j] = cute.math.sqrt(dot(f[None, j], f[None, j]))
 
 
 @cute.jit
@@ -59,7 +26,7 @@ def _recover(f, out, mu, bulk):
     # a proper frame. A rank-one state has no unique missing frame.
     v, = local_arrays(1, (3, 3))
     s, normal, axis = local_arrays(3)
-    _jacobi(f, v, s)
+    jacobi_columns(f, v, s)
     i = cutlass.Int32(1) if s[1] > s[0] else cutlass.Int32(0)
     if s[2] > s[i]:
         i = 2
@@ -128,7 +95,7 @@ def _project(f, out, jac, param, jp, accumulated, limit, tension, slope, hardeni
     if not elastic:
         v, = local_arrays(1, (3, 3))
         s, d, squared = local_arrays(3)
-        _jacobi(f, v, s)
+        jacobi_columns(f, v, s)
         mean = cute.math.log(jac) / 3.0
         for i in cutlass.range_constexpr(3):
             d[i] = cute.math.log(s[i]) - mean

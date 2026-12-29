@@ -196,9 +196,9 @@ def test_dat_empty_refinement_replay():
     state.integration.status[:, 0] = 1
     state.integration.scalars = gpu.ones((worlds, 1))
     state.integration.factors = gpu.ones((worlds, n))
-    integers = gpu.zeros((worlds, 512), dtype=gpu.int32)
+    integers = gpu.zeros((worlds, 512 + 5), dtype=gpu.int32)
     integers[:, Field.vertex_count] = n
-    state.candidates = ContactCandidatesData.allocate(worlds, integers, 1)
+    state.candidates = ContactCandidatesData.allocate(integers, 1)
     state.candidates.I[:, 512:].copy_(np.tile(np.array([0, 0, 1, 2, 3], np.int32), (worlds, 1)))
     state.candidates.Active.zero_()
     pair = np.array([0.25, 0.25, 0.25, 0, -1, 0, 0, 0], np.float32)

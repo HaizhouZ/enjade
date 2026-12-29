@@ -125,6 +125,12 @@ class JointAlgo:
             self._call_state(JointPhase.INITIALIZE, diagnostic)
             if diagnostic.numpy().any():
                 raise ValueError("Singular affine joint frame")
+        if W == 1 and model_worlds[0].joints_attached:
+            world = model_worlds[0]
+            self.data.values = world.joint_state.view(1, count, 3)
+            self.data.multiplier = world.joint_multiplier.view(1, count, 12)
+            self.data.error = world.joint_error.view(1, count, 12)
+            return
         self._restore_initial_turns(model_worlds)
         for wi, w in enumerate(model_worlds):
             w.joint_control = self.data.control[wi]

@@ -8,7 +8,6 @@ from math import isfinite
 from typing import TYPE_CHECKING, Callable
 
 import cuda.bindings.driver as cuda
-import numpy as np
 from cutlass import cute
 from typing_extensions import disjoint_base
 
@@ -17,7 +16,6 @@ from enjade.common import runtime as gpu
 from enjade.common.state import Lifetime, StateRecord
 
 if TYPE_CHECKING:
-    from enjade.model.mpm_ligament import ContactFracture, Ligament
     from enjade.solver._schedule.policy import MeshBudget
     from enjade.solver.mpm_grid import StableReturn
 
@@ -111,29 +109,15 @@ class MPMSettings:
     local_dat: bool = True
     #: None reproduces affine motion for particle contacts and keeps face mapping for skins.
     continuous_embedding: bool | None = None
-    separate_fragments: bool = True
-    #: Reserve independent grids for zero-opening particle cuts without recapture.
-    field_capacity: int = 1
-    #: Relax compressed contacts between separate particle fields.
-    recover_overlap: bool = True
     _validate: InitVar[bool] = True
 
     def __post_init__(self, _validate):
         if not _validate:
             return
-        if any(
-            type(x) is not bool
-            for x in (
-                self.separate_fragments,
-                self.recover_overlap,
-                self.local_dat,
-            )
-        ):
+        if type(self.local_dat) is not bool:
             raise ValueError("Expected boolean MPM transfer options")
         if self.continuous_embedding is not None and type(self.continuous_embedding) is not bool:
             raise ValueError("Expected a boolean or automatic embedding mode")
-        if type(self.field_capacity) is not int or self.field_capacity < 1:
-            raise ValueError("Expected positive field_capacity")
         if self.active_node_capacity is not None and (
             type(self.active_node_capacity) is not int or self.active_node_capacity < 1
         ):
@@ -157,16 +141,7 @@ class MPMSettings:
             raise ValueError("Invalid grid scale, time step or gravity")
 
 
-def particle_shells(radius):
-    """Closed octahedra at the particle contact radius, in particle order."""
-    directions = np.vstack((np.eye(3), -np.eye(3)))
-    faces = np.array([[0, 1, 2], [1, 3, 2], [3, 4, 2], [4, 0, 2],
-                      [1, 0, 5], [3, 1, 5], [4, 3, 5], [0, 4, 5]], np.int32)
-    indices = faces + 6 * np.arange(len(radius), dtype=np.int32)[:, None, None]
-    return (directions * radius[:, None, None]).reshape(-1, 3), indices.reshape(-1, 3)
-
-
-def refine_surface(vertices, triangles, spacing, nodes, labels):
+def refine_surface(vertices, triangles, spacing, nodes):
     """Subdivide on the GPU and validate the resulting edge lengths."""
     from enjade.common import prepare as device
     from enjade.model.mesh import SurfaceTopologyAlgo
@@ -205,7 +180,7 @@ def refine_surface(vertices, triangles, spacing, nodes, labels):
         if invalid:
             raise ValueError("Require a closed manifold elastic collision surface")
         if not split:
-            return vertices, triangles, labels
+            return vertices, triangles
         # Each triangle has three half-edges; each closed-manifold edge has two.
         edges = 3 * len(triangles) // 2
         fields.output_positions = gpu.empty((len(vertices) + edges, 3))
@@ -220,11 +195,6 @@ def refine_surface(vertices, triangles, spacing, nodes, labels):
             fields.inverse.as_cute(0),
             cuda.CUstream(gpu.current_stream().cuda_stream),
         )
-        if labels is not None:
-            from enjade.model.mesh import concatenate, gather
-
-            endpoints = gather(fields.keys.view("int32"), fields.representatives[:edges])
-            labels = concatenate([labels, gather(labels, endpoints[:, 0])])
         vertices, triangles = fields.output_positions, fields.output_triangles
 
 
@@ -264,13 +234,6 @@ class MPMAlgo(
     regions: tuple
     coefficients: gpu.Tensor | None
     settings: MPMSettings
-    fields: int
-    _fragment_count: int
-    material_reference: gpu.Tensor
-    _ligament: Ligament | None
-    fracture: ContactFracture | None = None
-    labels: gpu.Tensor | None
-    skin_labels: gpu.Tensor | None
     parameters: gpu.Tensor
     x: gpu.Tensor
     v: gpu.Tensor
@@ -279,6 +242,8 @@ class MPMAlgo(
     volume: gpu.Tensor
     mass: gpu.Tensor
     centers: gpu.Tensor
+    grid_ids: gpu.Tensor
+    grid_map: gpu.Tensor
     grid_mass: gpu.Tensor
     target: gpu.Tensor
     grid_v: gpu.Tensor
@@ -292,13 +257,15 @@ class MPMAlgo(
     occupied_bins: int
     report: Callable
     embedding_state: MPMEmbeddingAlgo
-    point_ids: np.ndarray | None = None
+    _point_ids: gpu.Tensor | None = None
+    _sample_map: gpu.Tensor | None = None
     # Particle interval and original vertex count of each named proxy.
     # Refinement appends vertices without changing these ranges.
-    skin_ranges: tuple = ()
+    _skin_ranges: gpu.Tensor | None = None
     particle_contacts: bool
     nodes: int
     surface: int
+    skin_faces: int
     fem_count: int | cute.SymInt
     fem_offset: int
     surface_initial: gpu.Tensor
@@ -320,7 +287,6 @@ class MPMAlgo(
         *,
         material=None,
         settings=None,
-        fragments=None,
         regions=None,
     ):
         if positions is None:
@@ -369,38 +335,20 @@ class MPMAlgo(
                 row[3] = getattr(law, "hardening", 0)
                 rows.append(np.broadcast_to(row, (size, 4)))
             self.coefficients = gpu.tensor(np.vstack(rows), dtype="float32")
-        self.fragment_count = 1
-        self.fields, self.labels, self.skin_labels = 1, None, None
-        if fragments is not None or cfg.field_capacity > 1:
-            import numpy as np
+        from enjade.solver._schedule.policy import MeshBudget
 
-            ids = (
-                np.asarray(fragments)
-                if fragments is not None
-                else np.zeros(n, np.int32)
-            )
-            if ids.shape != (n,) or ids.dtype.kind not in "iu" or ids.min() < 0:
-                raise ValueError("Expected one nonnegative integer field per particle")
-            labels, inverse = np.unique(ids, return_inverse=True)
-            self.fragment_count = len(labels)
-            self.fields = max(cfg.field_capacity, len(labels))
-            if self.fields > 1:
-                if self.fields * nn**3 * 23 >= 1 << 31:
-                    raise ValueError("Fracture fields exceed the grid addressing range")
-                self.labels = tensor(inverse.astype(np.int32), gpu.int32)
+        self.budget = MeshBudget.device(gpu.device_properties(), 1)
+        self.nodes = self.budget.grid_nodes(n, nn**3, cfg.active_node_capacity)
         self.allocate_particles(
-            n, self.fields * nc**3, self.fields * nn**3, plastic=self.is_plastic
+            n, nc**3, nn**3
         )
         self.x = x.clone() if x is positions else x
         self.v = v.clone() if v is velocities else v
         self.volume = vol.clone() if vol is rest_volumes else vol
         self.determinant = gpu.empty(n)
-        from enjade.solver._schedule.policy import MeshBudget
-
-        self.budget = MeshBudget.device(gpu.device_properties(), 1)
         kernels = programs().model.mpm_solver
 
-        def update_particles(report, plastic, span, law, params, status, labels):
+        def update_particles(report, plastic, span, law, params, status):
             return kernels.update_particles(plastic)(
                 self.x[span].as_cute(1),
                 self.v[span].as_cute(1),
@@ -413,7 +361,7 @@ class MPMAlgo(
                 law.poisson,
                 law.density,
                 law.friction_angle if isinstance(law, MPMSand) else 0.0,
-                status.as_cute(0), labels.as_cute(0),
+                status.as_cute(0),
                 self.plastic_volume[span].as_cute(0) if plastic else None,
                 self.determinant[span].as_cute(0),
                 report,
@@ -425,15 +373,13 @@ class MPMAlgo(
         from enjade.solver.mpm_grid import StableReturn
 
         # Share one bitmap between regions and reuse the validation readback.
-        validation = gpu.zeros(2 + (self.fields * nc**3 + 31) // 32, dtype=gpu.int32)
-        zero_field = gpu.zeros(1, dtype=gpu.int32) if self.labels is None else None
+        validation = gpu.zeros(2 + (nc**3 + 31) // 32, dtype=gpu.int32)
         blocks = []
         start = 0
         for size, law in self.regions:
             span = slice(start, start + size)
             params = self.parameters if not start else gpu.empty(4, dtype="float32")
-            field_ids = self.labels[span] if self.labels is not None else zero_field
-            update_particles(False, False, span, law, params, validation, field_ids)
+            update_particles(False, False, span, law, params, validation)
             blocks.append((span, law, params))
             start += size
         self.relax = StableReturn(self, blocks)
@@ -442,62 +388,36 @@ class MPMAlgo(
         if error:
             raise ValueError("Invalid MPM particle position, velocity or rest volume")
         self.report = partial(update_particles, True, self.is_plastic, slice(None), self.material,
-                              self.parameters, self.status, self.labels if self.labels is not None else zero_field)
+                              self.parameters, self.status)
         for key in self._reset_fields():
             setattr(self, "initial_" + key, getattr(self, key).clone())
-        self.material_reference = self.initial_x
-        self.ligament = None
         self.attached = False
         self.steps = 0
 
     @property
-    def fragment_count(self):
-        if self.fracture is not None:
-            return self.fracture.fragments()
-        return self._fragment_count
-
-    @fragment_count.setter
-    def fragment_count(self, value):
-        self._fragment_count = value
+    def point_ids(self):
+        """Explicit snapshot of visible particle IDs in contact order."""
+        return None if self._point_ids is None else self._point_ids.numpy()
 
     @property
-    def ligament(self):
-        if self.fracture is not None:
-            return self.fracture.links(self)
-        return self._ligament
-
-    @ligament.setter
-    def ligament(self, value):
-        self._ligament = value
+    def skin_ranges(self):
+        if self._skin_ranges is None:
+            return ()
+        return tuple(map(tuple, self._skin_ranges.numpy().tolist()))
 
     @property
     def point_count(self):
         """Exposed particles occupy the prefix of the contact samples."""
         if self.particle_contacts:
             return len(self.x)
-        return 0 if self.point_ids is None else len(self.point_ids)
+        return 0 if self._point_ids is None else len(self._point_ids)
 
     @property
     def skin_count(self):
         return self.surface - self.point_count
 
-    @property
-    def sample_labels(self):
-        return self.skin_labels if self.skin_count else self.labels
-
-    @property
-    def point_fields(self):
-        """Inter-field contact uses labels in contact order, not particle order."""
-        if self.point_count and self.fields > 1:
-            return self.sample_labels[:self.point_count]
-        return None
-
     def particle_sample_map(self):
-        if self.point_ids is None:
-            return self.status[:0]
-        lookup = np.full(len(self.x), -1, np.int32)
-        lookup[self.point_ids] = np.arange(len(self.point_ids))
-        return gpu.tensor(lookup)
+        return self.status[:0] if self._sample_map is None else self._sample_map
 
     @property
     def continuous_embedding(self):
@@ -506,46 +426,48 @@ class MPMAlgo(
 
     def validate_samples(self, particle_contacts, surface):
         """Validate exposed samples independently of domain-wide plastic history."""
-        ids = self.point_ids
-        if ids is not None:
-            if (particle_contacts or ids.ndim != 1 or ids.dtype.kind not in "iu"
-                    or not 0 < len(ids) < surface or ids[0] < 0 or ids[-1] >= len(self.x)
-                    or np.any(ids[1:] <= ids[:-1])):
-                raise ValueError("Invalid MPM particle sample IDs")
-        if self.skin_ranges:
-            last = total = vertices = 0
-            for first, stop, count in self.skin_ranges:
-                if not last <= first < stop <= len(self.x) or count <= 0:
-                    raise ValueError("Invalid MPM proxy range")
-                if self.fracture is None and ids is not None and ids.searchsorted(first) != ids.searchsorted(stop):
-                    raise ValueError("Overlapping MPM proxy and particle ownership")
-                total += stop - first
-                vertices += count
-                last = stop
-            exposed = 0 if ids is None else len(ids)
-            if self.fracture is not None:
-                exposed -= total
-            if particle_contacts or total + exposed != len(self.x) or vertices + exposed > surface:
+        ids, ranges = self._point_ids, self._skin_ranges
+        if ids is not None and (particle_contacts or ids.ndim != 1 or not 0 < len(ids) < surface or ranges is None):
+            raise ValueError("Invalid MPM particle sample IDs")
+        if ranges is not None:
+            if particle_contacts or ranges.shape != (len(ranges), 3) or not len(ranges):
+                raise ValueError("Invalid MPM proxy range")
+            n = len(self.x)
+            points = self.status[:0] if ids is None else ids
+            rows = gpu.full(n, -1, dtype=gpu.int32) if len(points) else points
+            status = gpu.zeros(3, dtype=gpu.int32)
+            programs().model.topology.proxy_index(
+                ranges.cute_flat, points.cute_flat, rows.cute_flat, status.cute_flat,
+                n, self.budget.workers(max(len(ranges), len(points))),
+                gpu.current_stream().native_handle,
+            )
+            error, covered, vertices = map(int, status.numpy())
+            if error or vertices + len(points) > surface:
+                raise ValueError("Invalid MPM proxy or particle sample ownership")
+            if len(points) != n-covered:
                 raise ValueError("Incomplete MPM proxy ownership")
+            self._sample_map = rows
         if particle_contacts or ids is not None:
             if self.settings.continuous_embedding is False:
                 raise ValueError("MPM particle contacts require continuous_embedding=True or None "
                                  "to preserve the point force moment arm")
 
-    def allocate_particles(self, n, cells, nodes, *, plastic=False):
+    def allocate_particles(self, n, cells, nodes):
+        self.parameters = gpu.empty(4)
+        self.mass = gpu.empty(n)
+        self.status = gpu.zeros(1, dtype="int32")
         self.accumulated = gpu.zeros(n)
-        self.parameters = gpu.empty((4,), dtype="float32")
-        self.F = gpu.empty((n, 9), dtype="float32")
-        self.G = gpu.empty((n, 9), dtype="float32")
-        self.mass = gpu.empty((n,), dtype="float32")
-        if plastic:
-            self.plastic_volume = gpu.ones((n,), dtype="float32")
+        self.F = gpu.empty((n, 9))
+        self.G = gpu.empty((n, 9))
+        if self.is_plastic:
+            self.plastic_volume = gpu.ones(n)
         self.centers = gpu.zeros((cells, 23), dtype="float32")
-        self.loaded = gpu.empty((cells, 14), dtype="float32")
+        self.loaded = gpu.zeros((cells, 14), dtype="float32")
+        self.grid_ids = gpu.full(self.nodes, -1, dtype=gpu.int32)
+        self.grid_map = gpu.full(nodes, -1, dtype=gpu.int32)
         self.grid_mass = gpu.zeros((nodes,), dtype="float32")
         self.target = gpu.empty((nodes, 3), dtype="float32")
         self.grid_v = gpu.empty((nodes, 3), dtype="float32")
-        self.status = gpu.zeros((1,), dtype="int32")
 
     def _reset_fields(self):
         keys = ("x", "v", "F", "G", "accumulated")
@@ -556,35 +478,21 @@ class MPMAlgo(
         for key in self._reset_fields():
             yield getattr(self, key), getattr(self, "initial_" + key)
 
-    def _copy_material(self, x, v, fragments=None, *, affine=None, initial=False, settings=None):
-        """Copy constitutive history to both live and reset buffers of a new layout."""
-        preserve = fragments is None
-        if preserve and self.labels is not None:
-            fragments = self.labels.numpy()
-        other = MPMAlgo(x, self.volume, v, material=self.material,
-                        settings=settings or self.settings, fragments=fragments, regions=self.regions)
-        other.skin_labels = self.skin_labels
-        other.point_ids = self.point_ids
-        other.skin_ranges = self.skin_ranges
-        other.material_reference = self.material_reference
-        if preserve:
-            other.ligament = self.ligament
-            other.fragment_count = self.fragment_count
-        prefix = "initial_" if initial else ""
-        for key in self._reset_fields()[2:]:
-            value = affine if key == "G" and affine is not None else getattr(self, prefix + key)
-            current = getattr(other, key)
-            current.copy_(value)
-            getattr(other, "initial_" + key).copy_(current)
-        if not initial:
-            other.steps = self.steps
-        return other
-
     def _replica(self):
         """Rebind particle kernels to private arrays for a replicated world."""
-        other = self._copy_material(self.initial_x, self.initial_v, initial=True)
+        other = MPMAlgo(self.initial_x, self.volume, self.initial_v, material=self.material,
+                        settings=self.settings, regions=self.regions)
+        other._point_ids = self._point_ids
+        other._skin_ranges = self._skin_ranges
+        for key in self._reset_fields()[2:]:
+            value = getattr(self, "initial_" + key)
+            getattr(other, key).copy_(value)
+            getattr(other, "initial_" + key).copy_(value)
+        # These indices are immutable until a new contact layout is bound.
+        other._sample_map = self._sample_map
         other.particle_contacts = self.particle_contacts
-        other.surface, other.nodes = self.surface, self.nodes
+        other.surface = self.surface
+        other.skin_faces = self.skin_faces
         other.fem_offset, other.fem_count = self.fem_offset, self.fem_count
         other.embedding_state = MPMEmbeddingAlgo(
             self.surface, other.settings, other.status

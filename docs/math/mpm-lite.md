@@ -36,28 +36,8 @@ $$
 (B_{32}-B_{23},B_{13}-B_{31},B_{21}-B_{12})].
 $$
 
-This diagnostic describes unload before external impulses. Moving points
-apart at a cut changes the grid phase even if $G_p$ stays fixed. The formula
-does not imply conservation during contact, cutting or the return transfer.
-
-### Opening a cut
-
-An instantaneous displacement from $x$ to $y$ changes the second moment
-from $D$ to $E$ in the transfer above. To keep the affine angular momentum
-of each particle, require $G'E - E(G')^T=GD-DG^T$. Preserve the symmetric
-part of $G$ by setting $G'=G+W$ for a skew matrix $W$. For $i\ne j$,
-
-$$
-W_{ij}=\frac{G_{ij}(D_{jj}-E_{jj})-G_{ji}(D_{ii}-E_{ii})}{E_{ii}+E_{jj}}.
-$$
-
-The diagonal entries of $E$ are at least $\Delta^2/4$. Each pair therefore
-has a unique solution. The common factor $\Delta^2$ cancels. Compute the
-new phase at the position rounded to storage precision. The operation
-requires no exchange of spin between particles. It runs at the edit only
-and does not update $F$ or perform a plastic return. A zero opening keeps
-the stored gradient unchanged. The separate orbital correction and
-limitations are given in the [transfer contract](../contracts/mpm-fem-contact.md#particle-opening-and-momentum).
+This diagnostic describes unload before external impulses. It does not
+establish conservation during contact or the return transfer.
 
 The kinetic energy of the individual stencil contributions before nodal
 averaging is $\tfrac12\sum_p m_p(\lVert v_p\rVert^2+

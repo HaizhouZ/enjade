@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from solver_helpers import apic_spin, rejected_edit, seed_crack
+from solver_helpers import apic_spin
 
 import enjade
 from enjade import (
@@ -118,18 +118,12 @@ def test_grid_contact_snapshot_ownership(tmp_path):
     path = tmp_path / "mixed.npz"
     scene.to_model().save(path)
     restored = enjade.Model.load(path)
-    sim = Simulation(restored)
-    sim.topology.enable_fracture("mpm", fracture_energy=1.)
-    # Reserved particle slots are masked only in this world's live buffers.
-    with pytest.raises(ValueError, match="MPM fracture"):
-        sim.world.model.save(path)
-    with pytest.raises(ValueError, match="MPM fracture"):
-        Simulation(sim.world.model)
     with np.load(path) as f:
         arrays = dict(f)
     ids = arrays["mpm_point_ids"]
     np.testing.assert_array_equal(restored.mpm.point_ids, ids)
-    for invalid in (ids[::-1], ids - len(shell.positions), ids + len(points.positions)):
+    for invalid in (ids[::-1], ids - len(shell.positions), ids + len(points.positions),
+                    ids.astype(np.int64) + 2**32, ids.astype(float)):
         np.savez(path, **{**arrays, "mpm_point_ids": invalid})
         with pytest.raises(ValueError, match="MPM"):
             enjade.Model.load(path)
@@ -235,54 +229,17 @@ def test_skin_local_support(continuous):
     np.testing.assert_array_equal(sim.mpm.v.numpy(), before)
 
 
-@pytest.mark.parametrize("separate", [False, True])
-def test_skin_support_transaction(separate):
-    from enjade.model.opening import OpeningConflict
-
-    s = fluid_scene("mixed").mpm["clay"]
-    s = replace(s, settings=replace(s.settings, separate_fragments=separate))
-    scene = SceneCfg(
-        planes={"floor": enjade.PlaneCfg(normal=(0, 0, 1), offset=0.126),
-                "lid": enjade.PlaneCfg(normal=(0, 0, -1), offset=-0.154)},
-        mpm={"skin": s},
-    )
-    sim = Simulation(scene)
-    with rejected_edit(sim, None, OpeningConflict):
-        seed_crack(enjade.Topology(sim), [0, 0, 0.14], [0, 0, 1], gap=0.008, material="mpm")
-
-
-@pytest.mark.parametrize("gap", [None, 0.0, 0.002])
-@pytest.mark.parametrize(
-    "blade", [{}, {"radius": 0.03}, {"radius": 0.03, "end": [0.1, 0.11, 0.1]}]
-)
-def test_local_particle_opening(gap, blade):
+@pytest.mark.parametrize("order", [("points",), ("skin", "points"), ("points", "skin")])
+def test_particle_contact_layout(order):
     skin = fluid_scene("mixed").mpm["clay"]
-    points = replace(
-        skin,
-        surface=None,
-        positions=np.array([[0.08, 0.1, 0.1], [0.12, 0.1, 0.1]]),
-        fragments=np.ones(2, np.int32),
-    )
-    for objects in (
-        {"points": points},
-        {"skin": skin, "points": points},
-        {"points": points, "skin": skin},
-    ):
-        sim = Simulation(SceneCfg(mpm=objects))
-        before = sim.positions("points").copy()
-        if "skin" in objects:
-            remote = sim.positions("skin").copy()
-        event = seed_crack(enjade.Topology(sim),
-            [0.1, 0.1, 0.1], [1, 0, 0], gap=gap, material="mpm", **blade
-        )
-        assert event.opening == (gap or 0)
-        before[..., 0] += np.array([-1, 1]) * (gap or 0) / 2
-        np.testing.assert_allclose(
-            before, sim.positions("points"), atol=1.0e-8 if gap else 0, rtol=0
-        )
-        if "skin" in objects:
-            np.testing.assert_array_equal(remote, sim.positions("skin"))
-        sim.step()
+    points = replace(skin, surface=None, positions=skin.positions - .055)
+    objects = {"skin": skin, "points": points}
+    sim = Simulation(SceneCfg(mpm={key: objects[key] for key in order}))
+    sim.enable_graph()
+    sim.step()
+    sim.reset([0])
+    for key in order:
+        np.testing.assert_allclose(sim.positions(key)[0], objects[key].positions, atol=1e-7)
 
 
 @pytest.mark.parametrize("kind", ["rod", "rigid", "affine"])
@@ -334,12 +291,13 @@ def test_interface_wrench(kind):
 
 
 def test_water_impact_on_detached_fragment():
-    q = np.array(
-        [[0.11, 0.11, 0.12], [0.17, 0.11, 0.12], [0.11, 0.17, 0.12], [0.17, 0.17, 0.12]]
-    )
-    mesh = enjade.Model.mesh(
-        q, triangles=[[0, 1, 2], [2, 1, 3]], mass=0.004, collision_thickness=0.0001
-    )
+    # Start with two independent plates so the impulse test does not require
+    # a prescribed topology edit. The incident jet only overlaps the first.
+    q = np.array([[x, y, .12] for left, right in ((.11, .151), (.152, .17))
+                  for y in (.11, .17) for x in (left, right)])
+    faces = np.array([[0, 1, 2], [2, 1, 3]])
+    mesh = enjade.Model.mesh(q, triangles=np.vstack((faces, faces + 4)),
+                             mass=.002, collision_thickness=.0001)
     sim = solid(mesh, 0.008)
     x = water(4)
     v = x * 0 + [0.35, 0, -4]
@@ -349,8 +307,6 @@ def test_water_impact_on_detached_fragment():
         fluid_settings(0.008, conservative=True, dynamic_topology=True),
         simulation=sim,
     )
-    event = seed_crack(flow._editor(), [0.151, 0, 0], [1, 0, 0])
-    assert event
     w = sim.world
     flow.step()
     flow.check()
@@ -361,47 +317,18 @@ def test_water_impact_on_detached_fragment():
     np.testing.assert_allclose(dp + j.sum(0), 0, atol=1e-6)
     np.testing.assert_allclose(dl + np.cross(r, j).sum(0), 0, atol=1e-6)
     pieces = w.model.data.tri_indices.numpy()
-    a, b = [np.unique(pieces[event.side == sign]) for sign in (-1, 1)]
+    a, b = map(np.unique, np.split(pieces, 2))
     assert not np.intersect1d(a, b).size
     assert j[a, 2].sum() < -0.001
     np.testing.assert_allclose(dp + mv.sum(0), 0, atol=1e-6)
     np.testing.assert_allclose(dl + np.cross(w.positions(), mv).sum(0), 0, atol=1e-6)
 
 
-def test_component_fracture_keeps_other_proxy():
-    """One strain event may cross multiple assets on the same field."""
-    right = fluid_scene("mixed").mpm["clay"]
-    shift = np.array([0., .07, 0.])
-    left = replace(right, positions=right.positions - shift, surface=replace(
-        right.surface, vertices=right.surface.vertices - shift))
-    sim = Simulation(SceneCfg(mpm={"left": left, "right": right}))
-    n = len(left.positions)
-    before = sim.world.mpm.x.numpy()
-    for index in (0, 1):
-        m = sim.world.mpm
-        f = np.tile(np.eye(3, dtype="f"), (2*n, 1, 1))
-        f[index*n+n//2, 0, 0] = 1.35
-        m.F.copy_(f.reshape(-1, 9))
-        event = sim.topology.fracture(.1, material="mpm")
-        assert event is not None
-        m = sim.world.mpm
-        np.testing.assert_array_equal(m.x.numpy(), before)
-        assert m.point_count == (index+1)*n
-        assert bool(m.skin_count) == (index == 0)
-        if not index:
-            np.testing.assert_array_equal(m.point_ids, np.arange(n))
-            assert np.unique(m.labels.numpy()[n:]).size == 1
-    sim.step()
-    m.check()
-
-
 def test_mpm_resident_wall():
     scene = fluid_scene("mixed")
     sim = Simulation(scene)
-    state = sim.topology.enable_fracture("mpm", fracture_energy=1.)
     sim.enable_graph()
     for _ in range(3):
         sim.step()
-    assert state.work == state.spent == 0
     assert len(sim.world.flow.skin_ids) == sim.world.mpm.skin_count > 0
     sim.world.flow.check()

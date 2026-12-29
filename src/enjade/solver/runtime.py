@@ -4,8 +4,9 @@ from __future__ import annotations
 import logging
 import time
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -17,7 +18,7 @@ from enjade.common.state import BindingOwner, Bindings, ManagedState, binding_ch
 from .device_run import DeviceRunAlgo
 from .device_run import RunRecordingAlgo as RunRecordingAlgo
 from .episode import EpisodeReset, selection
-from .lifecycle import StepGraph, StreamOrder, ordered
+from .lifecycle import CaptureKey, StepGraph, StreamOrder, device_edit, ordered
 from .settings import (
     SimulationCfg,
     SolverSettings,
@@ -40,8 +41,6 @@ if TYPE_CHECKING:
     from enjade.model.modeling import SceneCfg
     from enjade.model.particles import MPMAlgo
     from enjade.model.scene import Model
-    from enjade.model.damage import Damage
-    from enjade.model.topology import TopologyEvent
 
     from ._schedule.execution import Execution
     from .dual_state_step import DualStateSolve
@@ -62,7 +61,7 @@ class Simulation(BindingOwner):
     cache_capacity: int
     preparation: InitializationAlgo
     rigid_geometry_cache: dict
-    #: World handles in environment order. Reacquire after a full rebuild or replacement.
+    #: World handles in environment order. Reacquire only after a full rebuild.
     worlds: list[World]
     #: Time after step() or the minimum episode time at the last run.result().
     time: float
@@ -127,8 +126,6 @@ class Simulation(BindingOwner):
         from enjade.model.modeling import SceneCfg
         from enjade.model.scene import Model
 
-        self._damage: dict[tuple[int, str], Damage] = {}
-        self._topology_events: list[TopologyEvent] = []
         if (isinstance(num_envs, bool) or not isinstance(num_envs, (int, np.integer))
                 or num_envs < 1):
             raise ValueError("num_envs must be a positive integer")
@@ -139,7 +136,6 @@ class Simulation(BindingOwner):
             model = model.to_model(cfg)
         if not isinstance(model, Model):
             raise TypeError("Simulation requires one SceneCfg or Model. Use num_envs to create copies.")
-        model._require_model_inputs()
         defaults = model.mpm.settings if model.mpm is not None else (
             model.fluid.settings if model.fluid is not None else None
         )
@@ -154,6 +150,8 @@ class Simulation(BindingOwner):
             raise TypeError("cfg.solver must be a SolverSettings")
         if dt is None or sweeps is None:
             raise ValueError("Expected dt and sweeps in cfg")
+        self.sweeps = sweeps
+        model._require_model_inputs()
         solver_options = cfg.solver
         self._log_startup = cfg.log_startup
         interval = cfg.contact_warning_interval
@@ -192,16 +190,17 @@ class Simulation(BindingOwner):
             float(cache_slack),
             int(cache_capacity),
         )
-        self._dt, self.sweeps = float(dt), sweeps
+        self._dt = float(dt)
         self._gravity = gravity
         gpu.acquire_gpu_process_lock()
         from enjade.common.prepare import InitializationAlgo
 
         self._access = StreamOrder()
+        self._warning_reset = gpu.zeros(num_envs, dtype=gpu.int32) if interval else None
         self.preparation = InitializationAlgo()
         self.rigid_geometry_cache = {}
         self.worlds = [
-            World(model, dt=self.dt, gravity=gravity, preparation=self.preparation,
+            World(model, dt=self.dt, gravity=gravity, preparation=self.preparation, cache_capacity=self.cache_capacity,
                   replicate_materials=compiled or num_envs > 1)
             for _ in range(num_envs)
         ]
@@ -331,7 +330,7 @@ class Simulation(BindingOwner):
                     or (col >= 3 and (values < 0).any())):
                 raise ValueError("Control values must be finite float32 and gains nonnegative")
             fields[col] = values
-        # Resolve every name before touching any control, including after a world replacement.
+        # Resolve every name before touching any control.
         joints = [world._driven_joint_id(name) for world in self.worlds]
         for i, (world, joint) in enumerate(zip(self.worlds, joints, strict=True)):
             for col, values in fields.items():
@@ -355,10 +354,12 @@ class Simulation(BindingOwner):
         data = gpu.stack(arrays)
         return data.numpy() if device == "cpu" else data
 
+    @ordered
     def positions(self, name: str | None = None, *, packed=False, device: Literal["cpu", "cuda"] = "cpu"):
         """Copy a dense batch, or return (concatenated samples, environment offsets)."""
         return self._read_batch([w._samples(name, False) for w in self.worlds], device, packed)
 
+    @ordered
     def velocities(self, name: str | None = None, *, packed=False, device: Literal["cpu", "cuda"] = "cpu"):
         """Copy velocities in the same layout as positions."""
         return self._read_batch([w._samples(name, True) for w in self.worlds], device, packed)
@@ -416,7 +417,10 @@ class Simulation(BindingOwner):
         effective = self._effective_settings(requested)
         if self.graph is not None or self.device_run is not None or self.time != 0:
             raise ValueError("Change solver settings before stepping or capturing a graph")
-        if self.pcg_options != effective or self._materials_changed():
+        if self.pcg_options is not None and replace(self.pcg_options, inner=effective.inner) == effective:
+            if effective.inner != self.pcg_options.inner:
+                self._set_iteration_budget(self.sweeps, effective)
+        else:
             with self._solver_update():
                 if self.pcg_options is None or effective.coarse_modes != self.pcg_options.coarse_modes:
                     self._coarse_enabled = bool(effective.coarse_modes)
@@ -429,25 +433,58 @@ class Simulation(BindingOwner):
             for name in SolverSettings.__slots__:
                 object.__setattr__(self.requested_pcg_options, name, getattr(requested, name))
 
+    def _set_iteration_budget(self, outer, options):
+        settings = {w: world_settings(w, options) for w in self.worlds}
+        pcgs = [owner.pcg for owner in self._solvers]
+        grids = [o._mpm.solid_grid for o in self._solvers if o._mpm is not None]
+        with self._edit_bindings(self._execution, *pcgs, *grids):
+            self.sweeps = outer
+            self.pcg_options = options
+            self._execution.settings = settings
+            for pcg in pcgs:
+                pcg.set_inner(options.inner)
+
     @contextmanager
-    def _solver_update(self, index=None, *, reset=False, migrate=None, recapture=False):
+    def _binding_transaction(self):
+        self._access.acquire()
+        existing = self.worlds
+        embeddings = [w.mpm.embedding_state for w in existing if w.mpm is not None]
+        with device_edit() as undo, binding_change(self, *existing, *embeddings):
+            self.preparation = self.preparation.fork()
+            self.rigid_geometry_cache = {k: v.copy() for k, v in self.rigid_geometry_cache.items()}
+            for world in existing:
+                world.preparation = self.preparation
+            yield undo
+
+    @contextmanager
+    def _solver_update(self, index=None, *, migrate=None, recapture=False, undo=None):
         """Keep existing world handles and graph bindings usable on a failed build."""
         if self.pcg_options is None:
-            # Initial construction has no published generation to restore.
             yield
             self._rebuild_solver()
             return
-        self._access.acquire()
-        existing = () if reset else self.worlds
-        with binding_change(self, *existing):
-            if index is not None:
-                self.worlds = self.worlds.copy()
-            if not reset:
-                self.preparation = self.preparation.fork()
-                self.rigid_geometry_cache = {k: v.copy() for k, v in self.rigid_geometry_cache.items()}
-                for world in existing:
-                    world.preparation = self.preparation
-            yield
+        existing = self.worlds
+        previous = self.graph if recapture and len(existing) > 1 else None
+        if not isinstance(previous, StepGraph) or not previous.key.current(self):
+            previous = None
+        with self._binding_transaction() if undo is None else nullcontext(undo) as undo:
+            # Buffers written during assembly construction journal their
+            # overlapping live ranges at the point of reservation.
+            edited = range(len(existing)) if index is None else (index,)
+            for i in edited:
+                w = existing[i]
+                w.scratch_storage = w.scratch_storage.copy()
+                w._binding_undo = undo
+                if index is not None:
+                    for live in (w.count, self._execution.counters[i]):
+                        undo.append((live, live.clone()))
+                if w.has_solid:
+                    rigid = self.runtime_batches[i].rigid_data
+                    if rigid is not None:
+                        undo.append((rigid.curve, rigid.curve.clone()))
+                        if migrate is not None:
+                            undo.append((rigid.motion, rigid.motion.clone()))
+            yield undo
             if index is None:
                 self._rebuild_solver()
             else:
@@ -456,7 +493,13 @@ class Simulation(BindingOwner):
                 if migrate is not None:
                     migrate(self.worlds[index])
                 if recapture and self.graph is None:
-                    self.enable_graph()
+                    if previous is None:
+                        self.enable_graph()
+                    else:
+                        self._check_ready()
+                        self.graph = self._capture_step(previous=previous, edited=index)
+            for i in edited:
+                existing[i]._binding_undo = None
 
     @contextmanager
     def _edit_bindings(self, *owners: ManagedState[Bindings]):
@@ -555,12 +598,13 @@ class Simulation(BindingOwner):
             return
         with gpu.concurrent_worlds():
             caller = gpu.current_stream()
-            for job, stream in zip(jobs[:-1], self._batch_streams, strict=True):
+            streams = self._batch_streams[:len(jobs)-1]
+            for job, stream in zip(jobs[:-1], streams, strict=True):
                 stream.wait_stream(caller)
                 with gpu.stream(stream):
                     job()
             jobs[-1]()
-            for stream in self._batch_streams:
+            for stream in streams:
                 caller.wait_stream(stream)
 
     def view(self, *, port=None, graph=True):
@@ -587,6 +631,12 @@ class Simulation(BindingOwner):
         from enjade.contact.confinement import ConfinementMonitor
 
         self._last_warning_check = frame
+        # Consume device-mask resets only at an existing diagnostic readback.
+        assert self._warning_reset is not None
+        if self._confinement is not None:
+            for i in np.flatnonzero(self._warning_reset.numpy()):
+                self._confinement.previous.pop(int(i), None)
+        self._warning_reset.zero_()
         if self._confinement is None:
             self._confinement = ConfinementMonitor()
         for index, world in enumerate(self.worlds):
@@ -625,6 +675,7 @@ class Simulation(BindingOwner):
                 raise error(message)
         raise RuntimeError(f"Unknown solver status {status}")
 
+
     @ordered
     def step(self):
         """Advance the entire scene once, including coupled materials."""
@@ -642,18 +693,15 @@ class Simulation(BindingOwner):
             self._advance()
         else:
             graph.replay()
-        statuses = self._status.numpy()[:, 2]
-        elapsed = time.perf_counter() - begin
-        for status in statuses:
+        for status in self._status.numpy()[:, 2]:
             if status:
                 self._raise_status(status)
+        elapsed = time.perf_counter() - begin
         self.time += self.dt
         if self._warning_interval:
             self._check_confinement(round(self.time / self.dt))
         for world in self.worlds:
             world._publish_frame(world.frames + 1)
-        if self._damage:
-            self.topology._advance_damage()
         self._step_seconds = time.perf_counter() - begin
         if self.viewer is not None:
             self.viewer.publish_if_due()
@@ -674,8 +722,6 @@ class Simulation(BindingOwner):
         run.joint_io.qpos, qvel and writable action via DLPack. Configure gains
         before capture. Reset restores captured controls. Rebind after rebuilding.
         """
-        if self._damage:
-            raise RuntimeError("Dynamic fracture needs synchronous step()")
         return DeviceRunAlgo(self, controller=controller, record=record, joint_io=joint_io)
 
     @ordered
@@ -689,209 +735,120 @@ class Simulation(BindingOwner):
         if self.device_run is not None:
             raise RuntimeError("Device graph already owns this simulation")
         self._check_ready()
-        self._capture_step()
+        self.graph = self._capture_step()
 
-    def _capture_step(self, *, sections=False):
+    def _capture_step(self, *, sections=False, previous=None, edited=None):
         self._execution.prepare()
         graph = StepGraph(self, sections=sections)
-        with graph.capture():
-            if sections:
-                self._status[:, 2:].zero_()
-            self._advance()
-        self.graph = graph
+        if len(self.worlds) > 1:
+            frames = self._execution.frames
+            concurrent = self.batch_execution == "concurrent"
+            span = self._execution.capture_span if concurrent else 1
+            if span > 1:
+                frames = tuple(partial(self._dispatch, frames[i:i+span]) for i in range(0, len(frames), span))
+            if previous is not None and previous.span != span:
+                previous = None
+            graph.span = span
+            graph.capture_frames(frames, concurrent, previous, edited // span if edited is not None else None)
+        else:
+            with graph.capture():
+                if sections:
+                    self._status[:, 2:].zero_()
+                self._advance()
         return graph
-
-    def _open_vertices(self, index, first, offset, gap):
-        """Test one prescribed chord in the unpublished replacement world."""
-        from enjade.common.fields import Field
-        from enjade.model.opening import OpeningConflict
-
-        w = self.worlds[index]
-        solver = self._solvers[index]
-        dat = solver.dat
-        span = slice(first, first + len(offset))
-        target = w.position_data[span].clone()
-        end = target.numpy()
-        delta = offset.copy()
-        m = w.model.mpm
-        points = m.point_count if m is not None and first == m.nodes else 0
-        if gap and points < len(delta):
-            skin = w.model.data.collision_thickness[first + points:span.stop].numpy()
-            # Oblique openings need extra clearance between the two skins.
-            # With rigid obstacles, an unchecked advance can cross an existing
-            # contact. Start DAT at the distance tolerance even if it means
-            # rejecting a shallow opening.
-            eps = w.model.contact.dat_epsilon
-            rounding = np.spacing(np.abs(end[points:]).max())
-            seed = 2 * (skin.max() + max(rounding, eps if w.model.bodies else 16 * eps))
-            delta[points:] *= max(0., 1 - seed / gap)
-        w.displacement.zero_()
-        off = w.header[Field.reference]
-        reference = w.scalars[off:off + w.n * 3]
-        if solver.plane_count:
-            solver.plane.call_plane_table()
-        if w.model.bodies:
-            dat.body.motion.zero_()
-            dat.body.curve.zero_()
-            dat.body.anchor.copy_(w.body_pose.view(1, *w.body_pose.shape))
-        status = w.count.clone()
-        try:
-            # Follow the same chord when a changing closest feature limits
-            # a clear path. Never publish a partially opened transfer.
-            for _ in range(16):
-                origin = (end - delta).astype(np.float32)
-                w.position_data[span].copy_(origin)
-                w.displacement[span].copy_(end - origin)
-                reference.copy_(w.position_data.view(-1))
-                w.count.zero_()
-                dat.advance(True, prescribed=True)
-                # Read owners directly, including MPM groups and joint rows.
-                alpha = dat.iteration.Next.numpy().min()
-                if w.count.numpy()[2] or not 0 < alpha <= 1:
-                    break
-                if alpha == 1:
-                    return
-                delta = (1.0 - alpha) * (end - origin)
-            raise OpeningConflict(
-                "Cut opening intersects a body or lacks support or self-contact clearance"
-            )
-        finally:
-            w.count.copy_(status)
-            w.displacement.zero_()
-            w.position_data[span].copy_(target)
-            reference.copy_(w.position_data.view(-1))
-
-    def replace_world(self, index, model, positions, velocities, *, _migrate=None, _recapture=False):
-        """Replace one world and invalidate the capture on success.
-
-        Pass None for both arrays to use the model's initial state. Independent
-        clocks must agree. Other worlds keep their current state and history.
-        """
-        if _migrate is None and any(i == index for i, _ in self._damage):
-            raise RuntimeError("Replace damage-enabled geometry through sim.topology")
-        if _migrate is None and getattr(self.worlds[index].model, "assets", None) is not None:
-            raise RuntimeError("Edit a coupled world through sim.topology to preserve material bindings")
-        if _migrate is None:
-            model._require_model_inputs()
-        if model.length_unit != self.length_unit:
-            raise ValueError("Replacement model must preserve Simulation length unit")
-        models = [world.model for world in self.worlds]
-        models[index] = model
-        if index < 0:
-            index += len(models)
-        # A resolved auto mode belongs to the current topology. Validate
-        # the request first, then resolve and validate the new bindings.
-        requested = getattr(self, "requested_pcg_options", self._bound_options)
-        self._validate_solver_configuration(models, requested)
-        mpm = model.mpm
-        if mpm is not None:
-            if any(
-                i != index and w.model.mpm is mpm for i, w in enumerate(self.worlds)
-            ):
-                raise ValueError("Each world must own an independent MPM state")
-            if self.dt != mpm.settings.dt or not np.allclose(
-                self.gravity, mpm.settings.gravity, rtol=0, atol=1e-9
-            ):
-                raise ValueError("Simulation and MPM must use the same dt and gravity")
-        if self.device_run is not None:
-            self.device_run._settle(require_aligned=True)
-        if self.failed:
-            raise RuntimeError("Cannot replace a world after a failed step; reset required")
-        with self._solver_update(index, migrate=_migrate, recapture=_recapture and self.graph is not None):
-            self.worlds[index] = World(
-                model, positions, velocities, self.dt, self.gravity, preparation=self.preparation,
-            )
-            self.pcg_options = self._effective_settings(replace(self.requested_pcg_options))
-        if self._confinement is not None:
-            self._confinement.previous.pop(index, None)
 
     @ordered
     def reset(self, env_ids=None, *, mask=None):
-        """Rebuild all worlds, or reset selected episodes in place.
+        """Reset all worlds or selected episodes in place.
 
-        With no arguments, invalidate any capture and rebuild the simulation.
-        With environment IDs or a dense mask, preserve addresses and graphs.
+        With no arguments, reset every environment and release device-run control.
+        Material edits must be included in the selection. Unchanged bindings and
+        compatible step graphs survive both full and selected resets.
         Synchronous stepping keeps the global clock. Captured runs reset the
         selected device clocks and publish time and errors on run.result().
         """
-        if self.worlds[0].model.assets is not None or self.worlds[0].flow is not None:
-            if env_ids is None and mask is None:
-                if self.device_run is not None:
-                    self.device_run._settle()
-                    self._capture = None
-                    self.enable_graph()
-                self._reset_selected(np.ones(self.num_envs, dtype=bool))
-                self.time = self._step_seconds = 0.
+        full = env_ids is None and mask is None
+        run = self.device_run
+        if run is not None:
+            if not full:
+                run.reset(env_ids, mask=mask)
                 return
-        self._reset_worlds(env_ids, mask=mask)
-
-    @ordered
-    def _reset_worlds(self, env_ids=None, *, mask=None):
-        if env_ids is not None or mask is not None:
-            if self.device_run is not None:
-                self.device_run.reset(env_ids, mask=mask)
-            else:
-                self._reset_selected(selection(self, env_ids, mask))
-            return
-        from enjade.common.prepare import InitializationAlgo
-
-        with self._solver_update(reset=True):
-            fresh = InitializationAlgo()
-            fresh.cloth_bases = self.preparation.cloth_bases.copy()
-            self.preparation = fresh
-            self._coarse_enabled = bool(self._bound_options.coarse_modes)
-            self.rigid_geometry_cache = {}
-            self.worlds = [
-                World(w.model, *w.initial, self.dt, self.gravity, preparation=fresh)
-                for w in self.worlds
-            ]
-        # Particle arrays belong to the model and survive a world rebuild.
-        # Leave the previous run intact until every new binding has succeeded.
-        for world in self.worlds:
-            if world.model.mpm is not None:
-                world.model.mpm.reset()
-                if world.mpm.fracture is not None:
-                    for dst, value in world.mpm.fracture.reset_values(world):
-                        if isinstance(value, int):
-                            dst.fill_(value)
-                        else:
-                            dst.copy_(value)
-        self.failed = False
-        self.time = 0.0
-        self._last_warning_check = 0
-        self._confinement = None
-        self._step_seconds = 0.0
-
-        self._reset_damage()
-
-    def _reset_damage(self, index=None):
-        for (i, _), state in self._damage.items():
-            if index is None or index == i:
-                state.reset(self.worlds[i])
-
-    def _reset_selected(self, selected):
-        if self._materials_changed():
-            raise RuntimeError("Reset the simulation after material changes")
-        # Only synchronous simulation may need the selection for host bookkeeping.
-        if isinstance(selected, gpu.Tensor) and (
-            self._damage or self.failed or self._confinement is not None
-            or any(w.model.mpm is not None or w._body_goals or w.rod or w.flow or w.bonds for w in self.worlds)
-        ):
-            selected = selected.numpy() != 0
-        if not isinstance(selected, gpu.Tensor) and not selected.any():
-            return
-        if self.failed and np.any(self._status.numpy()[~selected, 2]):
-            raise RuntimeError("Include all failed worlds in the reset")
-        if self._episode_reset is None:
-            self._episode_reset = EpisodeReset(self, None)
-        self._episode_reset.launch(selected)
+            run._settle()
+        selected = selection(self, env_ids, mask)
+        # Preserve the original CUDA mask for the kernel. Only synchronous
+        # worlds publish their Python frame counters here.
+        mask = selected
         if isinstance(selected, gpu.Tensor):
+            selected = selected.numpy() != 0
+        if not selected.any():
             return
-        for i in np.flatnonzero(selected):
+        if not full and self.failed and np.any(self._status.numpy()[~selected, 2]):
+            raise RuntimeError("Include all failed worlds in the reset")
+        graph = self.graph if run is None else run.step_graph
+        stale = isinstance(graph, StepGraph) and graph.key != CaptureKey.record(self)
+        ids = np.flatnonzero(selected).tolist()
+        changes = self._material_edits(selected) if self._materials_changed() else []
+        if not isinstance(self.cache_capacity, (int, np.integer)) or self.cache_capacity < 0:
+            raise ValueError("Invalid search cache capacity")
+        resized = [i for i in ids if self._capacity_changed(self.worlds[i])]
+        # A reset publishes all changed worlds together. Keep their previous
+        # bindings and overlapping device rows until capture and reset succeed.
+        with self._binding_transaction() if resized else nullcontext() as undo:
+            if resized:
+                from enjade.model.topology import rebind_geometry
+
+                for i in resized:
+                    self.worlds[i].model.contact.validate()
+                for i in resized:
+                    rebind_geometry(self, i, undo=undo)
+            edited = self._refresh_materials(changes) if changes else []
+            edited.extend(resized)
+            if self._episode_reset is None:
+                self._episode_reset = EpisodeReset(self, None)
+            if isinstance(graph, StepGraph) and (stale or edited):
+                reuse = not stale and len(edited) == 1
+                graph = self._capture_step(sections=graph.sections, previous=graph if reuse else None,
+                                           edited=edited[0] if reuse else None)
+            self._episode_reset.launch(mask, run if not resized else None)
+        self._capture = graph
+        if full:
+            self.time = self._step_seconds = 0.
+            self._last_warning_check = 0
+            self._confinement = None
+        for i in ids:
             world = self.worlds[i]
+            world.cache_capacity = self.cache_capacity
             world._body_goals.clear()
             world._publish_frame(0)
-            self._reset_damage(i)
-            if self._confinement is not None:
-                self._confinement.previous.pop(int(i), None)
         self.failed = False
+        if isinstance(graph, StepGraph) and graph.key.revisions != self._assembled_revisions:
+            graph.key = CaptureKey.record(self)
+
+    def _capacity_changed(self, world):
+        if not world.has_solid:
+            return False
+        from enjade.model.scene import contact_capacity
+
+        limit = world.model.contact.capacity or contact_capacity(world.contact_dofs, 1024, 8)
+        if limit != world.cap:
+            return True
+        if self.cache_capacity == world.cache_capacity:
+            return False
+        return ((self.cache_capacity or world._default_candidates) != world.candidate_capacity
+                or world.search_capacity(self.cache_capacity) != world.search_capacity(world.cache_capacity))
+
+    def _material_edits(self, selected):
+        changed = [i for i, w in enumerate(self.worlds)
+                   if w.material_revision != self._assembled_revisions[i]]
+        if isinstance(selected, gpu.Tensor):
+            selected = selected.numpy() != 0
+        if not selected[changed].all():
+            raise RuntimeError("Include all worlds with material changes in the reset")
+        return changed
+
+    def _refresh_materials(self, changed):
+        from ._schedule.build import refresh_materials
+
+        # A resized world has already packed its new materials.
+        return refresh_materials(self, [i for i in changed
+                                        if self.worlds[i].material_revision != self._assembled_revisions[i]])

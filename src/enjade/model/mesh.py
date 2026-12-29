@@ -66,7 +66,10 @@ class MeshGeometryAlgo(Generic[MeshTensor]):
         self.data = MeshGeometryData() if data is None else data
 
 
-    def prepare(self: MeshGeometryAlgo[np.ndarray | gpu.Tensor], q, *, omit_nonmanifold_hinges=False):
+    def prepare(
+        self: MeshGeometryAlgo[np.ndarray | gpu.Tensor], q, *,
+        omit_nonmanifold_hinges=False, scratch=None, inherit_cells=False,
+    ):
         q = tensor(q, gpu.float32)
         triangles = tensor(self.data.tri_indices, gpu.int32)
         tets = tensor(self.data.tet_indices, gpu.int32)
@@ -74,13 +77,11 @@ class MeshGeometryAlgo(Generic[MeshTensor]):
         error = gpu.zeros(1, dtype=gpu.int32)
         if count:
             metadata = gpu.zeros(1, dtype=gpu.int32)
-            keys = mesh_edge_keys(triangles)
-            reps, inverse = device.unique(keys, metadata, 0)
+            keys = mesh_edge_keys(triangles, scratch=scratch)
+            reps, inverse = device.unique(keys, metadata, 0, scratch=scratch)
             edges = int(metadata.numpy()[0])
             reps = reps[:edges]
-            first_keys = gpu.empty((edges, 1), dtype=gpu.uint32)
-            programs().model.preparation.incidence_keys(reps.as_cute(0), first_keys.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream))
-            permutation = device.order(first_keys)
+            permutation = device.order(reps.view("uint32").view(edges, 1), scratch=scratch)
             second = gpu.zeros((edges, 2), dtype=gpu.int32)
             result = gpu.empty((edges, 4), dtype=gpu.int32)
             kernels = programs().model.preparation
@@ -101,9 +102,16 @@ class MeshGeometryAlgo(Generic[MeshTensor]):
         self.data.edge_rest_length = gpu.empty(edges)
         self.data.edge_rest_angle = gpu.empty(edges)
         self.data.tet_poses = gpu.empty((len(tets), 3, 3))
-        if max(count, edges, len(tets)):
+        # Vertex duplication preserves the accepted simplex chart. Shell
+        # hinges are transferred with the plate history. For volume meshes
+        # the exposed boundary still needs fresh triangle and edge metrics.
+        if not inherit_cells or len(tets):
+            volumes = tets[:0] if inherit_cells else tets
             programs().model.preparation.mesh_reference(
-                q.as_cute(1), error.as_cute(0), self.data.tri_indices.as_cute(1), self.data.tri_poses.as_cute(2), self.data.tri_areas.as_cute(0), self.data.edge_indices.as_cute(1), self.data.edge_rest_length.as_cute(0), self.data.edge_rest_angle.as_cute(0), self.data.tet_indices.as_cute(1), self.data.tet_poses.as_cute(2), cuda.CUstream(gpu.current_stream().cuda_stream),
+                q.as_cute(1), error.as_cute(0), triangles.as_cute(1), self.data.tri_poses.as_cute(2),
+                self.data.tri_areas.as_cute(0), result.as_cute(1), self.data.edge_rest_length.as_cute(0),
+                self.data.edge_rest_angle.as_cute(0), volumes.as_cute(1), self.data.tet_poses.as_cute(2),
+                cuda.CUstream(gpu.current_stream().cuda_stream),
             )
         status = int(error.numpy()[0])
         if omit_nonmanifold_hinges:
@@ -178,24 +186,38 @@ def arange(n, *, reverse=False):
     return result
 
 
-def incidence(rows, n):
-    rows = tensor(rows, gpu.int32)
-    if not rows.numel():
-        return gpu.zeros(n + 1, dtype=gpu.int32), gpu.empty(0, dtype=gpu.int32)
-    keys = gpu.empty((rows.numel(), 1), dtype=gpu.uint32)
-    flat = rows.view(-1)
-    programs().model.preparation.incidence_keys(flat.as_cute(0), keys.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream))
-    permutation = device.order(keys)
-    offsets = gpu.zeros(n + 1, dtype=gpu.int32)
-    programs().model.preparation.incidence_offsets(flat.as_cute(0), offsets.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream))
-    offsets = device.scan(offsets)
-    # Negative indices sort to the end and are unreachable through offsets.
+def component_ids(cells, n):
+    """GPU union-find uses the same material incidence as contact area assembly."""
+    parent = arange(n)
+    keys = gpu.empty((n, 1), dtype=gpu.uint32)
+    init = programs().model.preparation
+    stream = gpu.current_stream().native_handle
+    init.components(cells.as_cute(1), parent.as_cute(0), stream)
+    init.component_keys(parent.as_cute(0), keys.as_cute(1), stream)
+    return keys.view("int32").view(-1)
+
+
+def incidence(rows, n, *, scratch=None, slot=""):
+    """Sort signed vertex IDs as unsigned so missing corners follow the active rows."""
+    flat = tensor(rows, gpu.int32).view(-1)
+    offsets = (gpu.zeros(n + 1, dtype=gpu.int32) if scratch is None else
+               scratch(slot+"_offsets", (n+1,), gpu.int32).zero_())
+    if not flat.numel():
+        return offsets, flat
+    out = scratch(slot+"_entries", (len(flat),), gpu.int32) if scratch else None
+    permutation = device.order(flat.view("uint32").view(-1, 1), out=out, scratch=scratch)
+    programs().model.preparation.incidence_offsets(
+        flat.as_cute(0), offsets.as_cute(0), gpu.current_stream().native_handle,
+    )
+    device.scan(offsets, inplace=True, scratch=scratch)
     return offsets, permutation
 
 
-def mesh_edge_keys(triangles):
+def mesh_edge_keys(triangles, *, scratch=None):
     """Encode directed triangle edges for the shared GPU topology builders."""
-    keys = gpu.empty((3 * len(triangles), 2), dtype=gpu.uint32)
+    shape = (3 * len(triangles), 2)
+    keys = (gpu.empty(shape, dtype=gpu.uint32) if scratch is None else
+            scratch("mesh_keys", shape, gpu.int32).view("uint32"))
     if len(triangles):
         programs().model.preparation.surface_keys(
             triangles.as_cute(1), keys.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream),
@@ -303,10 +325,12 @@ def solid_mass(q, tets, density):
     return _lumped_mass(q, tets, density, preparation.solid_mass)
 
 
-def gather(value, order):
+def gather(value, order, *, out=None):
     value, order = tensor(value), tensor(order, gpu.int32)
     shape = (len(order), *value.shape[1:])
-    result = gpu.empty(shape, dtype=value.dtype)
+    result = gpu.empty(shape, dtype=value.dtype) if out is None else out
+    if result.shape != shape or result.dtype != value.dtype:
+        raise ValueError("Invalid gather destination")
     if not result.numel():
         return result
     if np.dtype(value.dtype) == np.float32:
@@ -349,16 +373,27 @@ def equal(first, second):
     return not int(error.numpy()[0])
 
 
-def select_rows(rows, mask):
-    rows, mask = tensor(rows), tensor(mask, gpu.int32)
-    if not len(rows):
-        return rows
-    prefix = device.scan(mask)
-    metadata = gpu.zeros(4, dtype=gpu.int32)
+def active_indices(mask):
+    mask = tensor(mask, gpu.int32)
+    if not len(mask):
+        return mask
+    metadata = gpu.empty(1, dtype=gpu.int32)
     order = gpu.empty(len(mask), dtype=gpu.int32)
-    programs().model.preparation.pack_vertices(mask.as_cute(0), prefix.as_cute(0), order.as_cute(0), metadata.as_cute(0), 0, cuda.CUstream(gpu.current_stream().cuda_stream))
-    count = int(metadata.numpy()[0])
-    return gather(rows, order[:count])
+    _pack_active(mask, order, metadata)
+    return order[:int(metadata.item())]
+
+
+def _pack_active(mask, order, metadata, scratch=None):
+    prefix = device.scan(mask, scratch=scratch)
+    programs().model.preparation.pack_vertices(
+        mask.as_cute(0), prefix.as_cute(0), order.as_cute(0), metadata.as_cute(0),
+        0, cuda.CUstream(gpu.current_stream().cuda_stream),
+    )
+
+
+def select_rows(rows, mask):
+    rows = tensor(rows)
+    return gather(rows, active_indices(mask)) if len(rows) else rows
 
 
 def sum_value(value):
@@ -384,32 +419,42 @@ def translate(q, position):
     return result
 
 
-def tet_boundary(tets):
+def tet_boundary(tets, *, scratch=None):
     tets = tensor(tets, gpu.int32)
-    faces = gpu.empty((4 * len(tets), 3), dtype=gpu.int32)
-    keys = gpu.empty(faces.shape, dtype=gpu.uint32)
-    metadata = gpu.zeros(1, dtype=gpu.int32)
-    flags = gpu.zeros(len(faces), dtype=gpu.int32)
-    error = gpu.zeros(1, dtype=gpu.int32)
-    programs().model.preparation.tet_boundary_faces(
-        tets.as_cute(1), faces.as_cute(1), keys.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream),
-    )
-    reps, inverse = device.unique(keys, metadata, 0)
-    count = int(metadata.numpy()[0])
-    counts = gpu.zeros(count, dtype=gpu.int32)
+    n = 4 * len(tets)
+    if not n:
+        return gpu.empty((0, 3), dtype=gpu.int32)
+
+    def rows(name, shape):
+        return gpu.empty(shape, dtype=gpu.int32) if scratch is None else scratch(name, shape, gpu.int32)
+
+    faces = rows("tet_faces", (n, 3))
+    keys = rows("mesh_keys", (n, 3)).view("uint32")
+    metadata = gpu.zeros(2, dtype=gpu.int32)
+    stream = cuda.CUstream(gpu.current_stream().cuda_stream)
     kernels = programs().model.preparation
-    kernels.tet_boundary_count(
-        inverse.as_cute(0), counts.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
-    )
+    kernels.tet_boundary_faces(tets.as_cute(1), faces.as_cute(1), keys.as_cute(1), stream)
+    reps, inverse = device.unique(keys, metadata, 0, scratch=scratch)
+    # Group IDs are bounded by the number of input faces. Reuse the
+    # histogram for compaction and read only the final length and error.
+    counts = rows("tet_counts", (n,)).zero_()
+    flags = rows("tet_boundary", (n,))
+    kernels.tet_boundary_count(inverse.as_cute(0), counts.as_cute(0), stream)
     kernels.tet_boundary_keep(
-        reps.as_cute(0), inverse.as_cute(0), counts.as_cute(0), flags.as_cute(0), error.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
+        reps.as_cute(0), inverse.as_cute(0), counts.as_cute(0), flags.as_cute(0), metadata[1:].as_cute(0), stream,
     )
-    if int(error.numpy()[0]):
+    _pack_active(flags, counts, metadata, scratch)
+    size, error = metadata.numpy()
+    if error:
         raise ValueError("Nonmanifold tetrahedral boundary")
-    return select_rows(faces, flags)
+    return gather(faces, counts[:int(size)])
 
 
 def broadcast(values, rows, dtype=gpu.float32):
+    if not isinstance(values, gpu.Tensor):
+        host = np.asarray(values, dtype=dtype).reshape(-1)
+        if not rows or not host.any():
+            return gpu.zeros((rows, len(host)), dtype=dtype)
     values = tensor(values, dtype).view(-1)
     result = gpu.empty((rows, len(values)), dtype=dtype)
     if rows:

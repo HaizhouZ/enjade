@@ -93,12 +93,14 @@ def _bvh_level(Primitives: cute.Tensor, Centers: cute.Tensor, Current: cute.Tens
     identities = smem.allocate_tensor(cutlass.Int32, cute.make_ordered_layout((128,), order=(0,)))
     job = cute.arch.block_idx()[0]
     q = (1 << level) - 1 + job
-    if cutlass.Int32(Queue[q, 0]) >= 0:
+    first, last, node = cutlass.Int32(0), cute.size(Primitives, mode=[0]), cutlass.Int32(0)
+    if level != 0:
         first, last, node = (
             cutlass.Int32(Queue[q, 0]),
             cutlass.Int32(Queue[q, 1]),
             cutlass.Int32(Queue[q, 2]),
         )
+    if first >= 0:
         size = last - first
         _bounds(Centers, Current, first, size, minimum, maximum)
         if cute.arch.thread_idx()[0] == 0:

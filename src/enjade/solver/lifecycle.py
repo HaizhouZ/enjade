@@ -1,6 +1,7 @@
 """Stream ordering and capture ownership for a simulation and its world handles."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
 from typing import TYPE_CHECKING
@@ -10,6 +11,40 @@ from enjade.common import runtime as gpu
 
 if TYPE_CHECKING:
     from .runtime import Simulation
+
+
+def topology_view(storage, name, shape, dtype=gpu.float32, *, sparse=False, undo=None):
+    """Reuse reserved device storage and journal overwritten live entries at binding."""
+    from math import prod
+    from ._schedule.policy import MeshBudget
+
+    size = prod(shape)
+    pair = storage.get(name)
+    if pair is None or pair[0].dtype != dtype or len(pair[0]) < size:
+        base = gpu.empty(MeshBudget.topology_capacity(size), dtype=dtype, sparse=sparse)
+    else:
+        base, active = pair
+        if undo is not None and min(size, active.numel()):
+            live = base[:min(size, active.numel())]
+            undo.append((live, live.clone()))
+        if active.shape == shape:
+            return active
+    # Reuse the current view and its AOT descriptors until the layout changes.
+    active = base[:size].view(shape)
+    storage[name] = base, active
+    return active
+
+
+@contextmanager
+def device_edit():
+    """Undo writes to shared CUDA storage if binding or capture fails."""
+    undo: list[tuple[gpu.Tensor, gpu.Tensor]] = []
+    try:
+        yield undo
+    except BaseException:
+        for live, saved in reversed(undo):
+            live.copy_(saved)
+        raise
 
 
 class StreamOrder:
@@ -115,6 +150,7 @@ class StepGraph(OwnedGraph):
     def __init__(self, sim: Simulation, *, sections=False):
         super().__init__(sim)
         self.sections = sections
+        self.span = 1
         self.key = CaptureKey.record(sim)
 
     def _acquire(self, sim):

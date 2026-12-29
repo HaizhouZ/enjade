@@ -44,14 +44,13 @@ def bind_resident(solver):
     if op.data.is_mpm:
         grid = op.solid_grid
         a = grid.args
-        i, f = op.grid.layout, op.data.solution
         operands = replace(
             operands,
             fields=(grid.cells, grid.tangent, w.integers, op.mpm.status, w.scalars,
                     op.contact_history.control, op.contact_history.rows, op.grid.mapped,
-                    op.contact_inputs, op.data.mpm_weights, *(grid.bonds or (i, f, f, i))),
+                    op.contact_inputs, op.data.mpm_weights),
             settings=(a.cap, a.embedded, a.grid_only, a.surface, a.sparse,
-                      a.contact_cap, a.stride, a.bonds),
+                      a.contact_cap, a.stride),
             dt=a.dt,
         )
     solver.pcg.bind_resident(operands)
@@ -99,6 +98,7 @@ def bind_world(sim, index):
     if model.bonded is not None:
         layer = model.bonded
         layer.rebind(w)
+        layer._peak = layer._device.peak
         w.bonds = layer
     if model.fluid is not None:
         from ..stflip import FlowState
@@ -111,7 +111,7 @@ def bind_world(sim, index):
         bind_checkpoint(sim, index, w.flow)
 
 
-def advance_frame(sim, world, solver: SolidFrame | None, fracture=None) -> None:
+def advance_frame(sim, world, solver: SolidFrame | None) -> None:
     """One world clock, shared by eager stepping and both graph recorders."""
     if solver is None:
         world.flow._record()
@@ -119,8 +119,6 @@ def advance_frame(sim, world, solver: SolidFrame | None, fracture=None) -> None:
         solver.advance(sim.sweeps)
     else:
         advance_coupled(sim, world.rod, world.flow, solve=lambda: solver.advance(sim.sweeps))
-    if fracture is not None:
-        fracture()
 
 
 def _solid(sim, rod, run=None, trial=False):
@@ -138,13 +136,19 @@ def _solid(sim, rod, run=None, trial=False):
 def reset(sim, *, rod=None, flow=None, bonds=None):
     if flow is not None:
         flow._acquire(resetting=True)
-    if rod is not None:
-        rod._check_bindings()
+    if rod is not None and sim is not None and sim.device_run is not None:
+        raise RuntimeError("Device graph owns the rod contact simulation")
     if flow is not None and flow.solid is not None:
         flow.solid.reset()
     elif sim is not None and sim.worlds:
-        sim._reset_worlds([0])
-    if rod is not None:
+        sim.reset()
+        if flow is not None and not flow._current():
+            flow._bind_solid(sim.world)
+            flow._allocate_grid(sim.world)
+            flow._bind_step(sim)
+    if rod is not None and sim is None:
+        rod._commands.zero_()
+        rod.load.copy_(rod._gravity_load)
         rod.nodes.copy_(rod.initial)
         rod.rest.copy_(rod.original)
         rod.status.zero_()
@@ -154,18 +158,20 @@ def reset(sim, *, rod=None, flow=None, bonds=None):
             flow._rod_frame = rod.frames
         flow._reset_fields()
     if bonds is not None:
-        bonds.peak.fill(0.0)
+        bonds._peak = bonds._device.peak.zero_().clone()
 
 
 def advance(sim, *, rod=None, flow=None, bonds=None, external=0.0):
     if bonds is not None:
         # Evaluate trial tractions without committing damage on a rejected step.
         world = bonds.bound
-        span = world._command_span("fem")
+        span = world.model.material_slice("fem")
         x, force = world.position_data[span], world.force[span]
         saved = bonds._previous
         device = bonds._device
-        device.peak.copy_(bonds.peak)
+        if not isinstance(bonds._peak, gpu.Tensor):
+            bonds._peak = gpu.tensor(bonds._peak, dtype="float64")
+        device.peak.copy_(bonds._peak)
         saved.copy_(force)
         try:
             device.evaluate(bonds.law, x, force, external)
@@ -179,7 +185,7 @@ def advance(sim, *, rod=None, flow=None, bonds=None, external=0.0):
             if not world._access.failure:
                 force.copy_(saved)
         device.evaluate(bonds.law, x)
-        bonds.peak = device.peak.numpy()
+        bonds._peak.copy_(device.peak)
         return
     return advance_coupled(sim, rod, flow)
 

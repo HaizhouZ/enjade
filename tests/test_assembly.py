@@ -36,7 +36,7 @@ def check_topology():
                     )
         topology = MaterialTopologyData(gpu.tensor(elements), triangles)
         plan = MaterialPlanAlgo(
-            SimpleNamespace(plan=topology), SimpleNamespace(model=SimpleNamespace(soft_vertex_count=vertices, mpm=None))
+            SimpleNamespace(plan=topology), SimpleNamespace(dynamic_topology=False, model=SimpleNamespace(soft_vertex_count=vertices, mpm=None))
         ).data
         pairs, offsets, sources = plan.pairs.numpy(), plan.contributions.numpy(), plan.sources.numpy()
         actual = {
@@ -214,7 +214,7 @@ def check_order_support():
             cursor,
             np.zeros((1, nodes + 1), np.int32),
             births,
-            material_rows,
+            np.column_stack((material_rows[:-1], material_rows[1:])),
             material_columns,
             np.zeros((nodes, words), np.uint32),
             np.zeros(nodes, np.int32),
@@ -644,14 +644,20 @@ def test_sparse_row_growth_and_partition():
     assert diag.numpy()[0, 0] != 0
 
 def test_material_tiles_irregular_rows():
-    from enjade.assembly.plan import material_row_tiles
-
-    for sizes in ([], [1], [8, 9, 33, 17, 1], [2, 64, 3, 128, 1, 35, 7]):
-        pairs = np.array([(i, i + j) for i, n in enumerate(sizes) for j in range(n)],
-                         dtype=np.int32).reshape(-1, 2)
-        rows, tiles = material_row_tiles(gpu.tensor(pairs), len(sizes), tiled=True)
-        np.testing.assert_array_equal(rows.numpy(), np.cumsum([0, *sizes]))
-        tasks, vertices = tiles.numpy()
+    # Use actual assembly inputs. A fan produces a long first row, shared
+    # diagonals and short boundary rows. Leave one vertex isolated.
+    for size in (0, 1, 8, 9, 17, 33, 64, 128, 129):
+        n = size + int(size > 1)
+        cells = np.zeros((max(0, size-2), 17), np.uint32)
+        cells[:, 1] = np.arange(len(cells))+1
+        cells[:, 2] = np.arange(len(cells))+2
+        topology = MaterialTopologyData(gpu.tensor(cells), len(cells))
+        world = SimpleNamespace(dynamic_topology=False, model=SimpleNamespace(soft_vertex_count=n, mpm=None))
+        plan = MaterialPlanAlgo(SimpleNamespace(plan=topology), world).data
+        pairs = plan.pairs.numpy()
+        sizes = np.bincount(pairs[:, 0], minlength=n)
+        np.testing.assert_array_equal(plan.pair_rows.numpy(), np.cumsum([0, *sizes]))
+        tasks, vertices = plan.tiles.numpy()
         assert len(tasks) % 32 == 0
         np.testing.assert_array_equal(np.sort(tasks[tasks >= 0]), np.arange(len(pairs)))
         np.testing.assert_array_equal(np.sort(vertices[vertices >= 0]), np.arange(len(sizes)))

@@ -20,6 +20,17 @@ class PlaneHistoryData(StateRecord, Generic[TensorT], lifetime=Lifetime.WORLD):
     depth: TensorT = field(init=False)
     previous_normals: TensorT = field(init=False)
 
+    @classmethod
+    def bind(cls, storage, n, normals):
+        """The channel starts stay fixed while the active per-plane stride changes."""
+        width, planes, _ = storage.shape
+        width -= 2
+        result = cls()
+        result.active = storage[0].view(-1)[:planes*n].view("int32").view(planes, n)
+        result.depth = storage[1].view(-1)[:planes*n].view(planes, n)
+        result.state = storage[2:].view(-1)[:planes*n*width].view(planes, n, width)
+        result.previous_normals = normals
+        return result
 
 
 @dataclass

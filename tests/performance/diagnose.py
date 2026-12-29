@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 from contracts.scenes import solids
 from cuda.bindings import runtime as cu
-from solver_helpers import seed_crack
 
 from enjade import Simulation, SimulationCfg, SolverSettings
 from enjade.common import runtime as gpu
@@ -55,10 +54,8 @@ def probe():
     mixed.step()
     gpu.synchronize()
     start = perf_counter()
-    seed_crack(mixed.topology, (.31, .31, .31), (1, 0, 0), material="mpm", gap=0)
+    mixed.step()
     gpu.synchronize()
     elapsed = (perf_counter() - start) * 1000
-    if not mixed.topology.events:
-        raise ValueError("No topology change")
     return dict(plane_ms=phases, fixed_inner_updates=len(events["solve"]) * solver.pcg.inner,
-                last_workspace_residual_l2=float(np.linalg.norm(residual)), mixed_cut_ms=elapsed)
+                last_workspace_residual_l2=float(np.linalg.norm(residual)), mixed_step_ms=elapsed)

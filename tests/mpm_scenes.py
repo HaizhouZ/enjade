@@ -96,7 +96,6 @@ def local_scene(
     cache_slack=None,
     obstacle=None,
     spatial=True,
-    fields=1,
     incline=False,
     primitive=None,
 ):
@@ -108,7 +107,6 @@ def local_scene(
         sweeps=sweeps,
         local_dat=local,
         active_node_capacity=cap,
-        field_capacity=fields,
     )
     surface = {}
     if elastic:

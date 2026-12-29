@@ -169,13 +169,6 @@ surface membership, force weights and separation of each original skin
 triangle at every accepted outer iterate.
 The separate VT/EE checks live in `tests/contracts/test_pair_coverage.py`.
 
-## Topology openings
-
-The staged world uses the regular swept BVH and DAT queries for both rigid
-and affine shapes. Rigid anchors hold the accepted pose throughout the edit.
-For the clearance convention and failure policy see
-[relative motion during an edit](mpm-fem-contact.md#relative-motion-during-an-edit).
-
 ## Affine Joint DAT with sphere and capsule self-contact
 
 Pure rigid sphere and capsule models can enable self-contact with

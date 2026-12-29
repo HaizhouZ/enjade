@@ -230,12 +230,14 @@ def test_failure():
     def zero_action():
         coarse.image.zero_()
 
+    action = coarse.action
     coarse.action = zero_action
     run = sim.capture_run()
     run.launch(1)
     status = run.result()
     assert status["error"] and status["completed"] == 0
     assert coarse.info.item() > 0
+    coarse.action = action
     sim.reset()
     sim.step()
 

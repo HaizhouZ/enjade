@@ -7,11 +7,12 @@ from enjade import Simulation
 from enjade.common import runtime as gpu
 from enjade.model.scene import cloth
 from enjade.solver._schedule.execution import Execution
+from enjade.solver.episode import EpisodeReset
 from .scenes import make, moving_box
 
 
 @pytest.mark.parametrize("factory", [make, moving_box])
-@pytest.mark.parametrize("fault", ["reset", "replace", "storage", "budget"])
+@pytest.mark.parametrize("fault", ["reset", "resize", "storage", "budget"])
 def test_failed_publication(factory, fault):
     def start():
         sim = factory()
@@ -33,10 +34,7 @@ def test_failed_publication(factory, fault):
 
     def late(schedule, solver, world):
         bind(schedule, solver, world)
-        if fault == "storage":
-            del solver.pcg.workspace.exchange
-        else:
-            reject()
+        del solver.pcg.workspace.exchange
 
     with pytest.MonkeyPatch.context() as patch:
         if fault == "budget":
@@ -44,15 +42,17 @@ def test_failed_publication(factory, fault):
             with gpu.stream(gpu.Stream()), pytest.raises(RuntimeError, match="injected"):
                 run.set_iteration_budget(outer=4 if sim.sweeps == 3 else 3, inner=8)
             assert run.previous_stream is previous
-        elif fault == "reset":
-            patch.setattr(Execution, "bind", reject)
+        elif fault in ("reset", "resize"):
+            if fault == "resize":
+                for world in worlds:
+                    world.model.contact.capacity = 2 * world.cap
+            patch.setattr(EpisodeReset, "launch", reject)
             with pytest.raises(RuntimeError, match="injected"):
                 sim.reset()
         else:
             patch.setattr(Execution, "bind", late)
-            error = (TypeError, "missing.*exchange") if fault == "storage" else (RuntimeError, "injected")
-            with pytest.raises(error[0], match=error[1]):
-                sim.replace_world(0, cloth(6), None, None)
+            with pytest.raises(TypeError, match="missing.*exchange"), sim._solver_update():
+                pass
 
     assert sim.device_run is run and run.graph is graph and not sim.failed
     assert tuple(sim.worlds) == worlds and tuple(sim._solvers) == solvers
@@ -68,41 +68,37 @@ def test_failed_publication(factory, fault):
     assert not reference.launch(4).result()["error"]
     for actual, expected in zip(run.records, reference.records, strict=True):
         np.testing.assert_array_equal(actual.positions.numpy(), expected.positions.numpy())
-    if fault == "replace" and len(worlds) > 1:
-        sim.replace_world(0, cloth(6), None, None)
-        assert sim.worlds[0].n == 36 and sim.worlds[1] is worlds[1]
-        sim.enable_graph()
-        sim.step()
 
 
 @settings(max_examples=5, deadline=None, derandomize=True)
-@given(st.lists(st.sampled_from(["replace", "recapture", "reset"]), min_size=1, max_size=4))
-@example(["replace", "recapture", "reset"])
+@given(st.lists(st.sampled_from(["recapture", "reset"]), min_size=1, max_size=4))
+@example(["recapture", "reset"])
 def test_capture_lifetime(actions):
     sim = Simulation(cloth(5))
+    owner = sim.world
     retired = []
     for action in actions:
-        if action == "replace":
-            sim.enable_graph()
-            retired.append(sim.graph)
-            sim.replace_world(0, cloth(6), None, None)
-        else:
-            sim.enable_graph()
-            retired.append(sim.graph)
-            run = sim.capture_run()
+        sim.enable_graph()
+        step = sim.graph
+        run = sim.capture_run()
+        retired.append(run.graph)
+        if action == "recapture":
+            run.set_iteration_budget(outer=4 if sim.sweeps == 3 else 3, inner=8)
+            assert run.graph is not retired[-1]
+            current = run.graph
+            run.set_iteration_budget(outer=sim.sweeps, inner=8)
+            assert run.graph is current
+            run.launch(1)
+            with pytest.raises(AttributeError):
+                sim.device_run = None
+            assert run.result()["completed"] == 1
             retired.append(run.graph)
-            if action == "recapture":
-                run.set_iteration_budget(outer=4 if sim.sweeps == 3 else 3, inner=8)
-                assert run.graph is not retired[-1]
-                current = run.graph
-                run.set_iteration_budget(outer=sim.sweeps, inner=8)
-                assert run.graph is current
-                run.launch(1)
-                with pytest.raises(AttributeError):
-                    sim.device_run = None
-                assert run.result()["completed"] == 1
-                retired.append(run.graph)
-            sim.reset()
+        sim.reset()
+        assert sim.world is owner
+        if action == "reset":
+            assert sim.graph is step
+        else:
+            retired.append(step)
         # Never submit a graph whose storage may already have been freed.
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(gpu.Graph, "replay", lambda self: pytest.fail("retired graph submitted"))

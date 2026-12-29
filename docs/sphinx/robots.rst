@@ -70,7 +70,7 @@ Import conventions
 Initial sphere and capsule overlaps
 -------------------------------------
 
-With self-contact enabled, constructing a Simulation or replacing a world
+With self-contact enabled, constructing a Simulation
 checks enabled sphere and capsule pairs on different rigid bodies. The
 check runs once per shared input template. Exact tangency is allowed.
 A negative gap raises ValueError before stepping, with the pair count,

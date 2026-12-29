@@ -7,7 +7,9 @@ from typing import TYPE_CHECKING
 import numpy as np
 from typing_extensions import disjoint_base
 
+from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
+from enjade.model.mesh import tensor
 from enjade.model.surface_pairs import SurfacePairs
 
 if TYPE_CHECKING:
@@ -42,18 +44,6 @@ class CohesiveLaw:
         softening = end / (end - start) * (1 - start / np.maximum(peak, start))
         return np.where(peak >= end, 1.0, np.clip(softening, 0.0, 1.0))
 
-    def transfer(self, peak, weights):
-        """Transfer damage in material coordinates, preserving fully detached faces."""
-        start, end = self.thresholds
-        trial = np.einsum("tij,tj->ti", weights, peak)
-        old = self.damage(peak)
-        damage = np.einsum("tij,tj->ti", weights, old)
-        detached = ((weights == 0) | (old[:, None, :] == 1)).all(-1)
-        damage[detached] = 1
-        result = start / (1 - np.clip(damage, 0, 1) * (1 - start / end))
-        result = np.where(damage >= 1, np.maximum(end, trial), result)
-        return np.where((damage <= 0) | (weights.max(-1) == 1), trial, result)
-
 
 @disjoint_base
 class BondedSheets:
@@ -66,6 +56,8 @@ class BondedSheets:
     """
 
     bound: World[gpu.Tensor] | None
+    _bound_model: object
+    _storage: dict
     _peak: gpu.Tensor | np.ndarray
 
     def __init__(
@@ -161,18 +153,16 @@ class BondedSheets:
         self.bound = None
         self._layout = model.surface_pairs
         cells = gpu.host_array(model.data.tri_indices)
-        self._pairs = cells[self._layout.faces]
         span = model.material_slice("fem")
         self._size = span.stop - span.start
         self.n, self.tri = self._size // count, cells[:len(cells) // count]
+        pairs = cells[self._layout.faces] - span.start
         reference = model.fem_reference
         if reference is None:
-            reference = gpu.host_array(model.rest[span], np.float64)
-        self._reference = reference[self._pairs - span.start].astype(float)
-        if self._layout.shape is not None:
-            self._reference = self._layout.shape @ self._reference
-        self._set_geometry(self._reference)
-        self.peak = np.zeros((len(self._pairs), 3))
+            reference = model.rest[span]
+        points = gpu.host_array(reference, np.float64)[pairs]
+        shape = self._layout.shape
+        self._set_geometry(pairs, points if shape is None else shape @ points)
         return self
 
     def _initialize(self, count, law):
@@ -186,13 +176,11 @@ class BondedSheets:
         self.tri = cells[: len(cells) // count]
         ids = np.arange(len(cells)).reshape(count, -1)
         faces = np.stack((ids[:-1], ids[1:]), axis=-1).reshape(-1, 2)
-        self._layout = self.model.surface_pairs = SurfacePairs(faces)
-        self._pairs = cells[faces]
+        self._layout = self.model.surface_pairs = SurfacePairs(tensor(faces, gpu.int32))
+        pairs = cells[faces]
         self._size = len(self.model.rest)
-        self.peak = np.zeros((len(self._pairs), 3))
-        self._reference = gpu.host_array(self.model.rest, np.float64)[self._pairs]
-        self._set_geometry(self._reference)
-        width = gpu.host_array(self.model.data.collision_thickness)[self._pairs].sum(1)
+        self._set_geometry(pairs, gpu.host_array(self.model.rest, np.float64)[pairs])
+        width = gpu.host_array(self.model.data.collision_thickness)[pairs].sum(1)
         if np.any(self._height <= width):
             raise ValueError(
                 "Order layers along the face normal with sufficient separation"
@@ -223,42 +211,62 @@ class BondedSheets:
         else:
             self._peak = values
 
-    def _set_geometry(self, reference):
-        a, b = reference.transpose(1, 0, 2, 3)
-        edges, n, L = self._geometry(0.5 * (a + b))
-        self.area = 0.5 * L
-        d = b - a
-        self._height = np.einsum("tij,tj->ti", d, n)
-        # Material coordinates of the tangential part of each rest connector.
-        # Corners of nested shells have nonzero tangential offsets.
-        et = edges.transpose(0, 2, 1)
-        self._tangent = (d @ et) @ np.linalg.inv(edges @ et)
+    @property
+    def _pairs(self):
+        return self._indices.numpy()
 
-    def _remap(self, layout, cells, ref):
-        old = self._layout
+    @property
+    def area(self):
+        return self._geometry_data[:, 0].numpy()
+
+    @property
+    def _height(self):
+        return self._geometry_data[:, 1:4].numpy()
+
+    @property
+    def _tangent(self):
+        return self._geometry_data[:, 4:].numpy().reshape(-1, 3, 2)
+
+    def _set_geometry(self, pairs, reference):
+        a, b = reference.transpose(1, 0, 2, 3)
+        edges, n, length = self._geometry(0.5 * (a + b))
+        d = b - a
+        height = np.einsum("tij,tj->ti", d, n)
+        et = edges.transpose(0, 2, 1)
+        tangent = (d @ et) @ np.linalg.inv(edges @ et)
+        self._geometry_data = gpu.tensor(np.column_stack((0.5*length, height, tangent.reshape(-1, 6))))
+        self._indices = tensor(pairs, gpu.int32)
+        self._reference = tensor(reference, "float64")
+        self.peak = np.zeros((len(pairs), 3))
+
+    def _remap(self, w, region, storage, undo):
+        from enjade.solver.lifecycle import topology_view
+
+        layout = region.model.surface_pairs
         if layout is None:
             raise ValueError("Expected paired material surfaces")
-        pairs = cells[layout.faces]
-        reference = ref[pairs].astype(float)
-        if layout.shape is not None:
-            reference = layout.shape @ reference
-        peak = self.peak
-        previous = self._reference
-        for ids, rows, bary in layout.refinements_from(old):
-            peak = peak[ids]
-            previous = previous[ids]
-            peak[rows] = self.law.transfer(peak[rows], bary)
-            previous[rows] = bary[:, None] @ previous[rows]
-        if previous.shape != reference.shape or not np.allclose(
-            previous, reference, rtol=0, atol=1e-10
-        ):
+        peak = tensor(self._peak, "float64")
+        ref = self._reference
+        kernels = programs().solver.cohesive
+        stream = gpu.current_stream().native_handle
+        if layout is not self._layout:
+            raise ValueError("Expected the original paired material surface")
+        n = len(layout._faces)
+        if len(ref) != n or peak.shape != (n, 3):
+            raise ValueError("Inconsistent interface history")
+        pairs = topology_view(storage, "pairs", (n, 2, 3), gpu.int32, undo=undo)
+        geometry = topology_view(storage, "geometry", (n, 10), "float64", undo=undo)
+        shape = layout._shape if layout._shape is not None else ref.view(-1)[:0]
+        error = w.scratch("ply_error", (1,), gpu.int32).zero_()
+        kernels.patches(
+            region.local.cute_flat, region.reference.cute_flat, layout._faces.cute_flat,
+            shape.cute_flat, ref.cute_flat, pairs.cute_flat, geometry.cute_flat, error.cute_flat,
+            w.mesh_budget.workers(n), stream,
+        )
+        if error.item():
             raise ValueError("Inconsistent interface material coordinates")
-        if layout is not old:
-            self._set_geometry(reference)
-            self._reference = reference
-            self._layout = layout
-            self._peak = peak
-        self._pairs = pairs
+        self._layout, self._peak, self._reference = layout, peak, ref
+        self._indices, self._geometry_data = pairs, geometry
 
     def response(self, positions):
         """Query trial forces and damage on CUDA without committing the step."""
@@ -270,8 +278,9 @@ class BondedSheets:
         device.evaluate(self.law, x, load)
         return load.numpy(), device.peak.numpy()
 
-    def _bind(self, system):
-        from enjade.model.fem_cut import mesh_region
+    def _bind(self, system, undo=None):
+        from enjade.solver.lifecycle import topology_view
+        from enjade.model.fem_topology import mesh_region
         from enjade.solver.runtime import Simulation
         from enjade.solver.world import World
 
@@ -284,35 +293,28 @@ class BondedSheets:
                 raise ValueError("Bind a host-stepped world with the bonded shell")
             w = rod.world if rod is not None else sim.world
         w._access.acquire()
-        if self.bound is not w:
+        if self.bound is not w or self._bound_model is not w.model:
             region = mesh_region(w)
-            span = w._command_span("fem")
-            cells = region.cells - region.first
-            ref = region.model.fem_reference
-            if ref is None:
-                ref = gpu.host_array(w.model.rest[span])
-            self._remap(region.model.surface_pairs, cells, ref)
+            span = w.model.material_slice("fem")
+            storage = self._storage.copy() if undo is not None else {}
+            self._remap(w, region, storage, undo)
+            self._storage = storage
             self._size = span.stop - span.start
-            self._previous = gpu.empty((self._size, 3))
+            self._previous = topology_view(storage, "previous", (self._size, 3))
             from enjade.solver.cohesion import Interface
 
             self.bound = w
-            self._device = Interface(self)
+            self._bound_model = w.model
+            self._device = Interface(self, storage, undo)
         return w, rod
 
-    def _stage_topology(self, owner):
-        from copy import copy
 
-        staged = copy(self)
-        staged.rebind(owner)
-        return staged
-
-    def rebind(self, sim):
+    def rebind(self, sim, *, undo=None):
         """Refresh interface quadrature after edits without taking a time step.
 
         Also done automatically by step and reset.
         """
-        self._bind(sim)
+        self._bind(sim, undo)
 
     def step(self, sim, external=0.0):
         """Advance a separately constructed solid with external interface loads."""

@@ -2,8 +2,8 @@
 
 ## 生产入口
 
-- `examples/solid_materials.py <新目录> <场景...>` 导出绳索、纸盒、FEM 和 MPM 固体的逐步状态。场景参数见[材料指南](../../docs/material-usage.md#paper-interfaces-and-fracture)。
-- `tests/test_solid_events.py` 验证混合材料切割、断裂、开口和重新接触。
+- `examples/solid_materials.py <新目录> <场景...>` 导出绳索、纸盒、FEM 和 MPM 固体的逐步状态。场景参数见[材料指南](../../docs/material-usage.md#rope-carton-and-plasticity)。
+- `tests/contracts/test_topology.py` 和 `tests/test_mpm_separation.py` 分别验证 多环境常驻存储与重置、MPM 粒子动量传递与分离。
 - `tests/test_cosserat.py` 检查独立截面旋转、单轴解析解、刚体不变性、塑性历史和 Hybrid DAT 落地。见[杆模型说明](../../docs/math/cosserat.md)。
 
 - `tests/test_mpm_grid.py` 和 `tests/test_mpm_stable.py` 检查固体网格装配、翻转恢复及局部截断。见[固体 MPM 指南](../../docs/mpm-lite-usage.md)。

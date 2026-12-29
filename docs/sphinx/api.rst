@@ -46,7 +46,7 @@ Simulation
    :members: inner, inner_rtol, outer_speed, pcg_radius, pcg_neighbors, linesearch, linesearch_method, dat_max_passes, joint_dat, point_dat, affine_bodies, hybrid_dat_coordinates, cloth_final_lp, residual_forwarding, record_dat_stats, coarse_modes, pdas, refinement, mesh_hybrid
 
 .. autoclass:: Simulation
-   :members: set_joint_control, joint_positions, body_poses, positions, velocities, solver_options, world, worlds, time, dt, sweeps, gravity, batch_execution, failed, num_envs, viewer, view, close_viewer, fps, step, enable_graph, capture_run, reset, replace_world, dat_report, execution_report, set_coarse_correction, effective_pcg_options
+   :members: set_joint_control, joint_positions, body_poses, positions, velocities, solver_options, world, worlds, time, dt, sweeps, gravity, batch_execution, failed, num_envs, viewer, view, close_viewer, fps, step, enable_graph, capture_run, reset, dat_report, execution_report, set_coarse_correction, effective_pcg_options
    :undoc-members:
 
 World state and control

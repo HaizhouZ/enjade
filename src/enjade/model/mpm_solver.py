@@ -88,7 +88,7 @@ def _embedding(continuous: cutlass.Constexpr, samples: cute.Tensor, ids: cute.Te
 
 
 @cute.kernel
-def _update_particles(plastic: cutlass.Constexpr, x: cute.Tensor, v: cute.Tensor, F: cute.Tensor, G: cute.Tensor, volume: cute.Tensor, mass: cute.Tensor, parameters: cute.Tensor, young: cutlass.Float64, poisson: cutlass.Float64, density: cutlass.Float64, angle: cutlass.Float64, status: cute.Tensor, labels: cute.Tensor, plastic_volume: Optional[cute.Tensor], determinant: cute.Tensor, report: cutlass.Boolean, mpm_nodes: cutlass.Int32, mpm_spacing: cutlass.Float64, workers: cutlass.Int32):
+def _update_particles(plastic: cutlass.Constexpr, x: cute.Tensor, v: cute.Tensor, F: cute.Tensor, G: cute.Tensor, volume: cute.Tensor, mass: cute.Tensor, parameters: cute.Tensor, young: cutlass.Float64, poisson: cutlass.Float64, density: cutlass.Float64, angle: cutlass.Float64, status: cute.Tensor, plastic_volume: Optional[cute.Tensor], determinant: cute.Tensor, report: cutlass.Boolean, mpm_nodes: cutlass.Int32, mpm_spacing: cutlass.Float64, workers: cutlass.Int32):
     n = cute.size(x, mode=[0])
     h = mpm_spacing
     nn = mpm_nodes
@@ -133,8 +133,6 @@ def _update_particles(plastic: cutlass.Constexpr, x: cute.Tensor, v: cute.Tensor
             # Count distinct transfer bins across all material spans in
             # the validation pass. The bitmap is discarded before stepping.
             if valid:
-                field = labels[min(index, cute.size(labels, mode=[0]) - 1)]
-                cell += field * (nn - 1) * (nn - 1) * (nn - 1)
                 bit = cutlass.Int32(1) << (cell % 32)
                 old = cute.arch.atomic_or(status.iterator + 2 + cell // 32, bit)
                 if (old & bit) == 0:
@@ -478,8 +476,8 @@ def _numeric_block(reinforced: cutlass.Constexpr, body_diagonal, mass_matrix, bo
                     h[a, b] = inverse[3 * row + a, 3 + b]
         elif column < cutlass.Int32(layout[1]):
             peer = geometry_row(layout, grid_ids, ids, column)
-            end = pair_rows[vertex + 1]
-            task = find_column(pairs, pair_rows[vertex], end, peer, 1)
+            end = pair_rows[vertex, 1]
+            task = find_column(pairs, pair_rows[vertex, 0], end, peer, 1)
             if task < end:
                 if pairs[task, 1] == peer:
                     material_pair_sum(factors, contributions, sources, task, h, tri_count, True, reinforced, 0, 1)
@@ -710,11 +708,11 @@ _LAYOUT = {
     name: (rank, kind)
     for rank, kind, fields in (
         (6, "f", "body_diagonal"),
-        (1, "i", "body_mode body_ranges grid_ids incidence contributions sources joint_entries joint_offsets layout material_offsets mpm_status rows status labels"),
+        (1, "i", "body_mode body_ranges grid_ids incidence sources joint_entries joint_offsets layout mpm_status rows status"),
         (2, "i", "contact_ends contact_offsets contact_sources control diagnostic history_rows ids integers joint_ids mapped metadata world_status"),
         (3, "i", "history_ids plane_active"),
         (2, "i", "pairs"),
-        (1, "i", "pair_rows"),
+        (2, "i", "pair_rows material_offsets contributions"),
         (1, "f", "coefficients rhs parameters volume mass plastic_volume determinant radius"),
         (2, "f", "diagonal factors forces inverse scalars weights world_displacement samples x v F G"),
         (3, "f", "body_points body_rhs body_partial contact_inputs displacement history_data history_weights joint_partial mass_matrix plane_compliance plane_table positions residual solution trial"),

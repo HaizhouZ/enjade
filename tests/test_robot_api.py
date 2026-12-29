@@ -105,6 +105,8 @@ class RobotTests(unittest.TestCase):
         stage.mask.copy_(np.array([True, False]))
         stage.qpos.copy_(np.stack([q, q]))
         stage.qvel.copy_(np.stack([v, v]))
+        gravity = sim.worlds[0].gravity.numpy().copy()
+        mass = sim.runtime_batches[0].rigid_data.params[0, :, 0].numpy().copy()
         stage.gravity.zero_()
         stage.mass.fill_(1.0)
         stage.gains.zero_()
@@ -135,6 +137,10 @@ class RobotTests(unittest.TestCase):
         )
         drive.call()
         np.testing.assert_allclose(target.numpy()[0], w.body_pose.numpy(), atol=1e-6)
+        sim.reset()
+        assert sim.runtime_batches[0] is batch
+        np.testing.assert_array_equal(w.gravity.numpy(), gravity)
+        np.testing.assert_array_equal(batch.rigid_data.params[0, :, 0].numpy(), mass)
 
     def test_cuda_contact_slots_are_borrowed(self):
         scene = SceneCfg(robot=URDFCfg(path=ROOT / "experiments/robot/fixtures/arm.urdf"))

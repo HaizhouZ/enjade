@@ -282,8 +282,18 @@ def j2_return(gram, correction, shear, yield_stress, hardening, alpha, original)
         norm += (gram[i,i] - mean) * (gram[i,i] - mean)
     trial = shear * cute.math.sqrt(1.5 * norm)
     limit = yield_stress + hardening * cutlass.Float32(alpha[original])
-    if trial > limit:
+    smallest = min(gram[0,0], min(gram[1,1], gram[2,2]))
+    yielded = trial > limit and smallest > 0
+    if yielded:
         det = gram[0,0] * gram[1,1] * gram[2,2]
+        # Solve for the smallest corrected eigenvalue, not the shift.
+        # The latter can cancel almost all significant digits under compression.
+        geometric = cute.math.exp(cute.math.log(det) / 3)
+        gaps = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+        for i in cutlass.range_constexpr(3):
+            gaps[i] = gram[i,i] - smallest
+        largest = max(gaps[0], max(gaps[1], gaps[2]))
+        product = gaps[0]*gaps[1] + gaps[1]*gaps[2] + gaps[2]*gaps[0]
         lo = limit / trial
         hi = cutlass.Float32(1)
         # Solve q_new = sigma_y + H (alpha + ||delta log U_p||_eq).
@@ -292,17 +302,19 @@ def j2_return(gram, correction, shear, yield_stress, hardening, alpha, original)
         increment = cutlass.Float32(0)
         for step in range(iters):
             a = (lo + hi) * 0.5 if hardening > 0 else lo
-            shift = mean * (1 - a)
-            # Starting at the trial mean lies above the positive cubic root.
-            # All three corrected principal values remain positive.
-            for iteration in range(10):
-                x = a * gram[0,0] + shift
-                y = a * gram[1,1] + shift
-                z = a * gram[2,2] + shift
-                shift -= (x*y*z-det) / max(x*y+y*z+z*x, 1e-20)
+            # For x(x+b)(x+c)=det each of x³, x² max(b,c) and xbc
+            # is bounded by det. Newton descends from their tightest bound.
+            x = geometric
+            if largest > 0:
+                x = min(x, cute.math.sqrt(det / (a*largest)))
+            if product > 0:
+                x = min(x, det / (a*a*product))
+            for iteration in range(6):
+                u, v, w = x + a*gaps[0], x + a*gaps[1], x + a*gaps[2]
+                x -= (u*v*w - det) / (u*v + v*w + w*u)
             square = cutlass.Float32(0)
             for i in cutlass.range_constexpr(3):
-                ratio = max((a * gram[i,i] + shift) / gram[i,i], 1e-20)
+                ratio = (x + a*gaps[i]) / gram[i,i]
                 correction[i] = cute.math.sqrt(ratio) - 1.0
                 logp = 0.5 * cute.math.log(ratio)
                 square += logp * logp
@@ -312,7 +324,7 @@ def j2_return(gram, correction, shear, yield_stress, hardening, alpha, original)
             else:
                 hi = a
         alpha[original] += increment
-    return trial > limit
+    return yielded
 
 
 @cute.jit

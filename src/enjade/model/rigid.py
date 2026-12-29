@@ -1,6 +1,7 @@
 """Runtime rigid-body algorithms and device state ownership."""
 from __future__ import annotations
 
+
 import numpy as np
 import cuda.bindings.driver as cuda
 from collections.abc import Callable
@@ -84,10 +85,12 @@ class RigidBodySystemAlgo:
                 )
         self.data.points, self.data.ranges = cached
         chunks = self.geometry_n - self.soft_n
-        self.data.chunks = gpu.empty((chunks, 3), dtype="int32")
+        self.data.chunks = gpu.empty((chunks, 2), dtype="int32")
         allocate = gpu.zeros if self.body_dofs == 6 else gpu.empty
         # Body kernels only write rigid vertices; soft vertices need zero curvature.
-        self.data.curve = gpu.zeros((self.worlds, self.geometry_n, 5))
+        shape = (self.worlds, self.geometry_n, 5)
+        self.data.curve = (self.world_models[0].scratch("body_curve", shape).zero_()
+                           if self.worlds == 1 else gpu.zeros(shape))
         self.data.plane_tangent = gpu.zeros(
             (
                 self.worlds,
@@ -111,6 +114,18 @@ class RigidBodySystemAlgo:
         else:
             self.data.partial = gpu.zeros((self.worlds, self.geometry_n - self.soft_n, 27))
         self.joint_data = None
+        world = self.world_models[0]
+        if self.worlds == 1 and world.body_attached and world.body_dofs == self.body_dofs:
+            # A material edit only shifts the rigid geometry offset. Bind the
+            # original state after initializing the new chunk descriptors.
+            for key, field in (("committed", "pose"), ("prior", "prior"), ("trial", "trial"),
+                               ("anchor", "anchor"), ("target", "target"), ("velocity", "velocity")):
+                value = getattr(world, "body_" + field)
+                setattr(self.data, key, value.view(1, *value.shape))
+            if self.body_dofs == 6:
+                self.data.rdot = world.body_rotation_rate.view(1, self.count, 3, 3)
+            del self.world_models
+            return
         for index, world in enumerate(self.world_models):
             world.body_dofs = self.body_dofs
             world.body_pose = self.data.committed[index]
@@ -265,7 +280,6 @@ class RigidBody6DAlgo(RigidBodySystemAlgo):
             self.data.rdot.as_cute(3),
             self.data.ranges.as_cute(0),
             self.data.chunks.as_cute(1),
-            self.integration.integers.as_cute(1),
             cuda.CUstream(gpu.current_stream().cuda_stream),
         )
         self.attach()
@@ -367,7 +381,6 @@ class AffineBodiesAlgo(RigidBodySystemAlgo):
             d.factor.as_cute(1),
             d.ranges.as_cute(0),
             d.chunks.as_cute(1),
-            self.integration.integers.as_cute(1),
             cuda.CUstream(gpu.current_stream().cuda_stream),
         )
         self.attach()

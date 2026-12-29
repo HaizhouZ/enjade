@@ -383,10 +383,12 @@ def mesh_eligible(integers, kind, ids, ownership):
             else:
                 valid = valid and not ((ra == rb and (ra == rc or ra == rd))
                                        or (rc == rd and (rc == ra or rc == rb)))
+    # A retired soft feature has a single repeated vertex. Rigid analytic
+    # proxies also use repeated IDs and still need their shape query.
     if kind == 0:
-        valid = valid and a != b
+        valid = valid and a != b and (c != d or c >= integers[Field.soft_vertex_count])
     else:
-        valid = valid and b != c and b != d
+        valid = valid and a != b and c != d and b != c and b != d
     return valid
 
 

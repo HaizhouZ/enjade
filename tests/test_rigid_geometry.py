@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from hypothesis import example, given, settings, strategies as st
 from scipy.spatial.transform import Rotation
-from contact_matrix import BITS, DISTANCE_PAIRS, SHAPES, SIMPLEX
+from contact_matrix import DISTANCE_PAIRS, SIMPLEX
 from solver_helpers import assert_surface, box, make_scene, probe_library, shape_distance
 
 from enjade.model.body_model import rotation
@@ -236,13 +236,12 @@ def model(scale=1):
 def test_rigid_geometry_cache():
     options = SolverSettings(inner=5)
     sim = Simulation(model(), num_envs=3, cfg=SimulationCfg(dt=1 / 120, sweeps=3, solver=options))
-    sim.replace_world(2, model(1.1), None, None)
     bodies = [solver.body_transition.data for solver in sim.solvers]
-    assert sum(map(len, sim.rigid_geometry_cache.values())) == 2
+    assert sum(map(len, sim.rigid_geometry_cache.values())) == 1
     assert bodies[0].points is bodies[1].points
     assert bodies[0].ranges is bodies[1].ranges
-    assert bodies[0].points is not bodies[2].points
-    assert bodies[0].ranges is not bodies[2].ranges
+    assert bodies[0].points is bodies[2].points
+    assert bodies[0].ranges is bodies[2].ranges
     assert bodies[0].committed is not bodies[1].committed
     shared = bodies[0].points
     sim.solver_options = SolverSettings(inner=6)
@@ -254,8 +253,8 @@ def test_rigid_geometry_cache():
     poses = [world.body_pose.numpy() for world in sim.worlds]
     positions = [world.position_data.numpy() for world in sim.worlds]
     velocities = [world.velocity.numpy() for world in sim.worlds]
-    for index, scale in enumerate((1, 1, 1.1)):
-        independent = Simulation(model(scale), cfg=SimulationCfg(dt=1 / 120, sweeps=3, solver=options))
+    for index in range(3):
+        independent = Simulation(model(), cfg=SimulationCfg(dt=1 / 120, sweeps=3, solver=options))
         for _ in range(3):
             independent.step()
         np.testing.assert_array_equal(poses[index], independent.worlds[0].body_pose.numpy())
@@ -264,28 +263,15 @@ def test_rigid_geometry_cache():
     sim.reset()
     bodies = [solver.body_transition.data for solver in sim.solvers]
     assert bodies[0].points is bodies[1].points
-    assert bodies[0].points is not bodies[2].points
+    assert bodies[0].points is bodies[2].points
 
     changed = Simulation(model(), num_envs=2, cfg=SimulationCfg(dt=1 / 120, sweeps=3, solver=options))
     changed.worlds[1].model.bodies[0].points[0, 0] += 0.001
-    changed.solver_options = SolverSettings(inner=6)
+    # Switch the body layout to exercise geometry caching across a real rebind.
+    changed.solver_options = SolverSettings(affine_bodies=True)
     bodies = [solver.body_transition.data for solver in changed.solvers]
     assert bodies[0].points is not bodies[1].points
     np.testing.assert_array_equal(bodies[1].points.numpy()[:, :, 0], changed.worlds[1].model.bodies[0].points)
-
-
-def test_rigid_cache_only_keeps_live_geometry():
-    sim = Simulation(model(), num_envs=2)
-    peer = sim.runtime_batches[0].rigid_data.points
-    for i in range(5):
-        sim.replace_world(1, model(1.05 + 0.01 * i), None, None)
-        assert sim.runtime_batches[0].rigid_data.points is peer
-        cached = {id(p) for entries in sim.rigid_geometry_cache.values() for _, p, _ in entries}
-        assert cached == {id(batch.rigid_data.points) for batch in sim.runtime_batches}
-        assert all(b.rigid_geometry_cache is sim.rigid_geometry_cache for b in sim.runtime_batches)
-    sim.replace_world(1, cloth(5), None, None)
-    assert sum(map(len, sim.rigid_geometry_cache.values())) == 1
-    sim.step()
 
 
 @pytest.mark.parametrize("affine", [False, True])
@@ -500,7 +486,7 @@ def test_runtime_penetration_only_rejects_affected_world(affine):
     sim = Simulation(_round_pair(.25), num_envs=2, cfg=cfg)
     run = sim.capture_run()
     with pytest.raises(ValueError, match="penetration"):
-        sim.replace_world(1, _round_pair(.1), None, None)
+        Simulation(_round_pair(.1), cfg=cfg)
     # Inject an overlap after initialization, so this exercises the device
     # path and the real assembly guard independently of input validation.
     if affine:
@@ -780,62 +766,6 @@ def test_affine_face_gap_after_impact(left, right):
     for _ in range(12):
         sim.step()
     assert np.isfinite(sim.world.body_pose.numpy()).all()
-
-
-@pytest.mark.parametrize("shape", SHAPES[1:])
-@pytest.mark.parametrize("affine", BITS)
-def test_cut_sweep_uses_accepted_body_pose(shape, affine):
-    from enjade.model.opening import OpeningConflict
-    from solver_helpers import opening_chord
-    from solver_helpers import dat_pair
-
-    body = dat_pair(shape, "mesh")[0]
-    model = Model.mesh([], bodies=[body])
-    sim = Simulation(model, cfg=SimulationCfg(solver=SolverSettings(affine_bodies=affine)))
-    w = sim.world
-    w.body_pose[0, 0].fill_(.5)
-    if affine:
-        w.body_pose[0, 3].fill_(2.)
-    # No vertex trajectory hits the obstacle. Its center crosses the face interior.
-    tri = np.array([[[.40, -.1, .2], [.40, .1, .2], [.40, 0., .4]]])
-    with pytest.raises(OpeningConflict):
-        opening_chord(tri, tri + [.2, 0, 0], 1.e-5, body=w)
-    # The closest feature is inside an edge. Both endpoints are clear,
-    # but neither endpoint normal separates the full segment.
-    scale = 2 if affine else 1
-    for d, blocked in ((.045, False), (.025, True)):
-        edge = np.array([[[.5, d, .3], [.5 + scale*d, 0., .3], [.5 + scale*d, d, .3]]])
-        if blocked:
-            with pytest.raises(OpeningConflict):
-                opening_chord(edge, edge, 1.e-5, body=w)
-        else:
-            opening_chord(edge, edge, 1.e-5, body=w)
-    x = .5 + .02 * (2 if affine else 1)
-    p = np.array([[[x + .001, 0., .3]]])
-    opening_chord(p, p + [.01, 0, 0], .0005, body=w)
-    with pytest.raises(OpeningConflict):
-        opening_chord(p, p + [.01, 0, 0], .002, body=w)
-    # The swept box overlaps, but the oblique path clears even the box corner.
-    scale = 2 if affine else 1
-    a = np.array([[[.5, .05, .3]]])
-    opening_chord(a, a + [.05 * scale, -.05, 0], 1.e-5, body=w)
-
-
-@pytest.mark.parametrize("affine", [False, True])
-def test_cylinder_cap_clearance(affine):
-    from enjade.model.opening import OpeningConflict
-    from solver_helpers import opening_chord
-    from solver_helpers import dat_pair
-
-    model = Model.mesh([], bodies=[dat_pair("cylinder", "mesh")[0]])
-    sim = Simulation(model, cfg=SimulationCfg(solver=SolverSettings(affine_bodies=affine)))
-    # The face covers the cap but all three corners are outside the cylinder.
-    face = np.array([[[-.06, -.05, .321], [.06, -.05, .321], [0., .08, .321]]])
-    opening_chord(face, face + [0., 0., .02], .0005, body=sim.world)
-    with pytest.raises(OpeningConflict):
-        opening_chord(face, face + [0., 0., .02], .0015, body=sim.world)
-    with pytest.raises(OpeningConflict):
-        opening_chord(face, face - [0., 0., .05], 1.e-5, body=sim.world)
 
 
 def _support(body, frame, direction):

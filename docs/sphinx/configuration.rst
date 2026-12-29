@@ -71,26 +71,17 @@ each stage.
   mesh, see :py:meth:`enjade.SolverSettings.mesh_hybrid`.
 
 
-Use ``sim.replace_world(i, model, positions, velocities)`` to replace a single
-environment. Pass ``None`` for both state arrays to start from the model's
-initial state. Other environments keep their current trajectories. A successful
-replacement invalidates the old graph. After advancing time, use ``sim.step()``
-to continue and ``sim.enable_graph()`` to recapture single steps. A failed
-replacement leaves the previous run usable.
-
-Replacement collects any pending device result. When worlds have advanced by
-different numbers of frames, use the current run to advance the lagging worlds
-to the same frame before replacing one. A failed step requires ``reset()``.
+Choose the geometry when constructing the simulation. Start a new simulation
+for a different model. A failed step requires ``reset()``.
 Call ``reset()`` after ``world.update_material(...)`` to rebuild material
 data before stepping or recording a new graph.
 
 Supply kinematic goals through ``world.set_body_target()`` as a
-translation and a scalar-first quaternion. Resetting or replacing that
-world restores its initial commands.
+translation and a scalar-first quaternion. Resetting that world restores its initial commands.
 
 An online contact edit must satisfy the same contact-width constraints
 as a new model. Global CCD records the radius by value. Change the
-radius through world replacement or switch back to DAT before editing it.
+radius by reloading the model or switch back to DAT before editing it.
 The cloth-only FB variant requires a radius of 0.5 mm.
 
 Use ``log_startup=True`` in ``SimulationCfg`` to log the environment count,
@@ -130,8 +121,7 @@ Both are off by default.
 * ``coarse_modes`` adds a global correction before each PCG solve. Choose at
   most as many modes as there are free cloth vertices. With 64 modes the
   correction solves a dense 192-by-192 system per environment and iteration.
-  ``sim.set_coarse_correction(False)`` suspends the correction across world
-  replacements and budget edits. Changing the number of modes or calling
+  ``sim.set_coarse_correction(False)`` suspends the correction across budget edits. Changing the number of modes or calling
   ``sim.reset()`` without selectors restores the configured setting.
 
 Choose a contact law

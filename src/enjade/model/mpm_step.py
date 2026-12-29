@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Generic, TypeVar
 
+from enjade.assembly.plan import material_ranges
 from enjade.common.state import Lifetime, StateRecord
 from enjade.aot.dispatch import programs
 from enjade.assembly.bsr.step import AssemblyAlgo
@@ -35,27 +36,28 @@ class MPMAssemblyAlgo(AssemblyAlgo):
         self.surface_positions = world.position_data[world.model.material_slice("mpm")]
         cfg = m.settings
         size = m.nodes
-        grid_n = cfg.nodes**3 * m.fields
-        self.data.solver_soft = size + m.fem_count
+        scratch = world.scratch
+        fem_count = world.model.soft_vertex_count - m.fem_offset
+        self.data.solver_soft = size + fem_count
         width = self.data.body_dofs
         parts = width // 3
         nodes = self.data.solver_soft + parts * self.data.bodies
         grid_only = nodes == size
         capacity, bits_shape, self.grid_words = world.mesh_budget.grid_storage(
-            m, self.data.bodies, len(self.material.columns), self.local.cap,
+            m, fem_count, self.data.bodies, len(self.material.columns), self.local.cap,
             self.plane is not None and self.plane.table.shape[1], parts,
         )
         self._allocate_bsr(nodes, capacity, 9 * capacity)
-        self.data.solution = gpu.zeros((nodes, 3, 1))
+        self.data.solution = scratch("grid_solution", (nodes, 3, 1), preserve=True).zero_()
         self._initialize_contacts()
-        degrees = gpu.empty(nodes + 1, dtype=gpu.int32)
+        degrees = scratch("grid_degrees", (nodes + 1,), gpu.int32)
         self.row_scan = device.ScanAlgo(degrees)
         self.grid = MPMGridData(
-            grid_ids=gpu.full(size, -1, dtype=gpu.int32),
-            grid_map=gpu.full(grid_n, -1, dtype=gpu.int32),
-            mapped=gpu.empty_like(m.embedding_state.ids),
+            grid_ids=m.grid_ids,
+            grid_map=m.grid_map,
+            mapped=scratch("grid_mapped", m.embedding_state.ids.shape, gpu.int32),
             layout=gpu.zeros(3, dtype=gpu.int32),
-            bits=gpu.empty(bits_shape, dtype=gpu.uint32),
+            bits=scratch("grid_bits", bits_shape, gpu.uint32),
             degrees=degrees,
         )
         self.data.mpm_grid = self.grid
@@ -64,25 +66,6 @@ class MPMAssemblyAlgo(AssemblyAlgo):
         kernels = programs().model.mpm_solver
         self.numeric_workers = 0 if grid_only else budget.workers(nodes, 16)
         if not grid_only:
-            self.call_numeric = gpu.BoundLaunch(
-                kernels.numeric(width, self.material.reinforced),
-                *self._body_inputs(contacts=False),
-                self.body.diagonal.as_cute(5) if width == 12 else None,
-                self.body.rhs.as_cute(2) if width == 12 else None,
-                self.body.basis.as_cute(3) if width == 12 else None,
-                *self._joint_inputs(),
-                self.data.factors.as_cute(1),
-                self.grid.grid_ids.as_cute(0),
-                self.grid.layout.as_cute(0),
-                self.material.pairs.as_cute(1),
-                self.material.pair_rows.as_cute(0),
-                self.material.contributions.as_cute(0),
-                self.material.sources.as_cute(0),
-                self.mpm.embedding_state.ids.as_cute(1),
-                self.mpm.status.as_cute(0),
-                self.data.soft, self.local.plan.tri_count,
-                self.numeric_workers,
-            )
             history, contact_inputs = self.contact_history, self.contact_inputs
             assert history is not None and contact_inputs is not None
             self.call_grid_contact = gpu.BoundLaunch(
@@ -147,12 +130,41 @@ class MPMAssemblyAlgo(AssemblyAlgo):
                 cuda.CUstream(gpu.current_stream().cuda_stream))
         from enjade.solver.mpm_grid import SolidGrid, SparseTransfer
 
-        if m.skin_count and m.fields > 1 and (
-            m.skin_labels is None or m.skin_labels.shape != (m.surface,)
-        ):
-            raise ValueError("Missing fragment association for the material skin")
         self.solid_grid = SolidGrid(self, grid_only)
         self.call_columns = self.solid_grid.columns
+        self.bind_material()
+        m.relax.bind(world.mesh_budget)
+        transfer = SparseTransfer(self)
+        self.transfer_in = (m.relax.prepare, embedding, transfer.begin, self.solid_grid.begin)
+        self.transfer_out = (transfer.finish, self.solid_grid.load, transfer.gather,
+                             m.relax, grid_status)
+
+    def bind_material(self):
+        m = self.mpm
+        cfg, budget = m.settings, self.world.mesh_budget
+        fem_count = self.data.soft - m.fem_offset
+        kernels = programs().model.mpm_solver
+        width = self.data.body_dofs
+        if not self.solid_grid.grid_only:
+            self.call_numeric = gpu.BoundLaunch(
+                kernels.numeric(width, self.material.reinforced),
+                *self._body_inputs(contacts=False),
+                self.body.diagonal.as_cute(5) if width == 12 else None,
+                self.body.rhs.as_cute(2) if width == 12 else None,
+                self.body.basis.as_cute(3) if width == 12 else None,
+                *self._joint_inputs(),
+                self.data.factors.as_cute(1),
+                self.grid.grid_ids.as_cute(0),
+                self.grid.layout.as_cute(0),
+                self.material.pairs.as_cute(1),
+                material_ranges(self.material.pair_rows),
+                material_ranges(self.material.contributions),
+                self.material.sources.as_cute(0),
+                self.mpm.embedding_state.ids.as_cute(1),
+                self.mpm.status.as_cute(0),
+                self.data.soft, self.local.plan.tri_count,
+                self.numeric_workers,
+            )
         if m.fem_count:
             self._fem_diagonal = gpu.BoundLaunch(
                 kernels.bulk_diagonal(self.material.reinforced),
@@ -161,18 +173,12 @@ class MPMAssemblyAlgo(AssemblyAlgo):
                 self.grid.grid_ids.as_cute(0), self.grid.layout.as_cute(0),
                 self.integration.integers.as_cute(1), self.integration.positions.as_cute(2),
                 self.integration.scalars.as_cute(1),
-                self.material.incidence.as_cute(0), self.material.offsets.as_cute(0),
+                self.material.incidence.as_cute(0), material_ranges(self.material.offsets),
                 m.embedding_state.ids.as_cute(1),
                 self.data.bulk_diagonal.as_cute(1),
                 self.data.diagnostic.as_cute(1), cfg.dt,
-                self.local.plan.tri_count, budget.workers(m.fem_count, threads=64),
+                self.local.plan.tri_count, budget.workers(fem_count, threads=64),
             )
-        m.relax.bind(world.mesh_budget)
-        transfer = SparseTransfer(self)
-        self.overlap_transfer = transfer if transfer.recovery else None
-        self.transfer_in = (m.relax.prepare, embedding, transfer.begin, self.solid_grid.begin)
-        self.transfer_out = (transfer.finish, self.solid_grid.load, transfer.gather,
-                             m.relax, grid_status)
 
     def call_bulk(self):
         if self.mpm.fem_count:

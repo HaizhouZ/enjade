@@ -178,16 +178,14 @@ class ContactCandidatesData(StateRecord, Generic[TensorValue], lifetime=Lifetime
     ActiveCount: TensorValue
 
     @classmethod
-    def allocate(cls: type[ContactCandidatesData[Tensor]], worlds, integers, capacity) -> ContactCandidatesData[Tensor]:
+    def allocate(cls: type[ContactCandidatesData[Tensor]], packed, capacity) -> ContactCandidatesData[Tensor]:
         from enjade.common import runtime as gpu
         from enjade.common.fields import Field
 
-        ni = integers.shape[1]
+        worlds, width = packed.shape
         # The live prefix is usually much smaller than the VT/EE capacity.
         sparse = capacity >= 1 << 18
-        packed = gpu.empty((worlds, ni + 5 * capacity), dtype="int32", sparse=sparse)
-        packed[:, :ni].copy_(integers)
-        packed[:, Field.dat_candidates] = ni
+        packed[:, Field.dat_candidates] = width - 5 * capacity
         return cls(
             packed,
             gpu.empty((worlds, capacity, 10), sparse=sparse),
@@ -238,7 +236,7 @@ class ContactHistoryData(StateRecord, Generic[TensorValue], lifetime=Lifetime.WO
             data=gpu.zeros((fields, capacity), dtype="float32"),
             state=gpu.zeros((capacity, 8), dtype="float32"),
             seen=integers(capacity), free=integers(capacity), free_count=integers(),
-            previous=integers(capacity), control=integers(4), rows=integers(capacity),
+            previous=integers(capacity), control=integers(5), rows=integers(capacity),
             births=order_work[:capacity], order_rank=integers(4 * capacity),
             corner_masks=integers(capacity), numeric_counts=integers(vertices + 1),
             order_work=order_work,
@@ -246,6 +244,22 @@ class ContactHistoryData(StateRecord, Generic[TensorValue], lifetime=Lifetime.WO
             response_heads=integers(4 * capacity + 2),
             response_geometry=gpu.zeros((capacity, outputs), dtype="float32"),
         )
+
+    def initialize(self):
+        """Initialize a fresh or cleared contact table before restoring surviving rows."""
+        from enjade.common import runtime as gpu
+        from enjade.model.mesh import arange
+
+        n = len(self.free)
+        self.response_heads[:3*n].fill_(-1)
+        self.response_heads[3*n:4*n].copy_(arange(n))
+        self.response_geometry.view(gpu.int32)[:, 8:10].fill_(-1)
+        self.free.copy_(arange(n, reverse=True))
+        self.free_count.fill_(n)
+        self.ids.fill_(-1)
+        self.rows.fill_(-1)
+        self.order_rank.fill_(-1)
+
 
     @classmethod
     def stack(cls, histories: list[ContactHistoryData[Tensor]]) -> ContactHistoryData[Tensor]:

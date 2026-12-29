@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from contracts.scenes import fluid_scene, plate, slider, solid, water
 from contracts.scenes import fluid_settings as settings
-from solver_helpers import apic_spin, dat_pair, rejected_edit, seed_crack, seed_section
+from solver_helpers import apic_spin, dat_pair
 
 from enjade import (
     CosseratMaterial,
@@ -22,7 +22,6 @@ from enjade import (
     Simulation,
     SolverSettings,
     STFLIPCfg,
-    Topology,
 )
 from enjade.solver.stflip import STFLIP, STFLIPSettings
 
@@ -203,44 +202,6 @@ def test_contact_angle(angle, velocity, expected):
     np.testing.assert_allclose(n[contact, 2], np.cos(np.deg2rad(expected)), atol=1e-6)
 
 
-def test_wall_cut(monkeypatch):
-    p = water()
-    v = np.tile([0, 0, -1.0], (len(p), 1))
-    f = STFLIP(
-        p,
-        v,
-        settings(0.004, dynamic_topology=True, coupling_iterations=2),
-        simulation=solid(plate(True), 0.004),
-    )
-    f.step()
-    old = f.x.numpy()
-    handle = f.handle
-
-    def cut():
-        return seed_crack(f._editor(), [.14, .1, 0], [1, 0, 0], gap=.04)
-
-    with monkeypatch.context() as patch:
-        def reject(candidate):
-            assert candidate.world is not f.world
-            raise RuntimeError("fluid migration failed")
-        patch.setattr(STFLIP, "_restore_flow", reject)
-        with rejected_edit(f.simulation, "fluid migration failed", RuntimeError):
-            cut()
-    assert f.handle is handle
-    f.check()
-    assert cut()
-    np.testing.assert_array_equal(f.x.numpy(), old)
-    assert f.args.nt > 2
-    for _ in range(12):
-        f.step()
-    assert f.check()[3] == 13
-    assert f.x.numpy()[:, 2].min() < 0.11
-    f.reset()
-    np.testing.assert_array_equal(f.x.numpy(), old)
-    f.step()
-    f.check()
-
-
 @pytest.mark.parametrize("dt", [0.004, 0.008])
 def test_swept_rotating_plate(dt):
     # Rotate the plate about its Y axis. Right edge rises through the particles.
@@ -279,7 +240,6 @@ def test_strong_replay_does_not_accumulate_plastic_flow():
         f.step()
         assert f.check()[3] == 1
         pose = f.world.reference_snapshot()["tri_poses"]
-        assert f.fracture(0.04)
         f.step()
         assert f.check()[3] == 2
         return pose
@@ -489,23 +449,6 @@ def contact_rod():
     return CudaRod(CosseratMaterial().create_rod(pos), .002, contact=True)
 
 
-def test_replaced_rod_invalidates_coupling_before_writes(contact_rod):
-    rod = contact_rod
-    points = water()
-    flow = STFLIP(points, np.zeros_like(points), settings(0.002), rod=rod)
-    flow.step()
-    flow.check()
-    seed_section(rod, 4, gap=0.002)
-    rod.step()
-    before = rod.nodes.numpy()
-    frames = rod.frames
-    for operation in (flow.step, flow.check, flow.reset):
-        with pytest.raises(RuntimeError, match="Rebind ST-FLIP"):
-            operation()
-        assert rod.frames == frames
-        np.testing.assert_array_equal(rod.nodes.numpy(), before)
-
-
 def test_stale_rod_rejected_before_binding_and_replay(contact_rod):
     rod = contact_rod
     points = water()
@@ -530,35 +473,11 @@ def test_stale_rod_rejected_before_binding_and_replay(contact_rod):
         assert rod.frames == 1
         np.testing.assert_array_equal(rod.nodes.numpy(), before[0])
         np.testing.assert_array_equal(flow.x.numpy(), before[1])
-
-
-def test_cut_skin_impulse_stays_on_loaded_fragment():
-    from stflip_suite import mixture
-
-    rod = mixture(0.002)
-    editor = Topology(rod)
-    for axis, value in enumerate((0.107, 0.071)):
-        normal = np.eye(3)[axis]
-        assert seed_crack(editor, normal * value, normal, gap=0.002, material="mpm")
-    points = water()
-    flow = STFLIP(points, points * 0, settings(0.002), rod=rod)
-    m = flow.world.model.mpm
-    labels = m.labels.numpy()
-    assert np.bincount(labels).min() < 16
-    assert not m.skin_count
-    owner = flow.owner.numpy()
-    impulse = np.zeros(flow.impulse.shape, np.float32)
-    for field in np.unique(labels):
-        particle = np.flatnonzero(labels == field)[0]
-        sample = np.flatnonzero(owner == -2 - particle)[0]
-        impulse[sample, 2] = 1e-6
-        flow.impulse.copy_(impulse)
-        before = m.v.numpy()
-        flow._feedback(flow.impulse)
-        dv = m.v.numpy() - before
-        np.testing.assert_array_equal(dv[labels != field], 0)
-        np.testing.assert_allclose(m.mass.numpy() @ dv, impulse[sample], atol=1e-11)
-        impulse[sample] = 0
+    rod.simulation.sweeps -= 1
+    rod.world.model.contact.capacity = 2 * rod.world.cap
+    flow.reset()
+    flow.step()
+    assert flow.check()[3] == rod.frames == 1
 
 
 def test_radius_grazes_plate_edge_without_center_crossing():
@@ -582,7 +501,6 @@ def test_radius_grazes_plate_edge_without_center_crossing():
 
 @pytest.mark.parametrize("bins", [0, 64])
 def test_wall_cells_match_swept_boxes(monkeypatch, bins):
-    from types import SimpleNamespace
 
     from enjade.common import runtime as gpu
     from enjade.solver._schedule.policy import MeshBudget
@@ -602,9 +520,9 @@ def test_wall_cells_match_swept_boxes(monkeypatch, bins):
     links = gpu.empty((10000, 2), dtype="int32")
     counts = gpu.zeros(3, dtype="int32")
     monkeypatch.setattr(MeshBudget, "cell_frontier", lambda *args: (bins, 1))
-    mesh = SimpleNamespace(preparation=world.preparation, rest=gpu.tensor(prev))
-    for run in cell_queries(mesh, world.mesh_budget, gpu.tensor(tri), gpu.tensor(prev), gpu.tensor(now),
-                            None, head, links, counts, shape, h, margin):
+    bvh = world.preparation.tree(gpu.tensor(now), gpu.tensor(tri), 0)
+    for run in cell_queries(world.mesh_budget, bvh, gpu.tensor(tri), gpu.tensor(prev), gpu.tensor(now),
+                            None, head, links, counts, shape, h, margin, rows=world.scratch):
         run()
     expected = set()
     for i, face in enumerate(tri):
@@ -622,14 +540,14 @@ def test_wall_cells_match_swept_boxes(monkeypatch, bins):
     assert not expected
 
 
-@pytest.mark.parametrize("wall", ["plane", "box", "sphere", "capsule", "cylinder", "convex", "particles", "mixed", "separate"])
+@pytest.mark.parametrize("wall", ["plane", "box", "sphere", "capsule", "cylinder", "convex", "particles", "mixed"])
 def test_domain_boundary(wall):
     x = water(3)
     cfg = settings(.002, gravity=(0, 0, -9.81))
     scene = SceneCfg(fluids={"water": STFLIPCfg(positions=x, velocities=np.tile([0., 0., -5.], (len(x), 1)), settings=cfg)})
     if wall == "plane":
         scene.planes["floor"] = PlaneCfg(normal=(0, 0, 1), offset=.12)
-    elif wall not in ("particles", "mixed", "separate"):
+    elif wall not in ("particles", "mixed"):
         slab, _ = dat_pair(wall, "mesh")
         slab.translation[:] = [.134, .134, .09 if wall == "capsule" else .10]
         scene.obstacles = (slab,)
@@ -639,7 +557,6 @@ def test_domain_boundary(wall):
         scene.mpm["clay2"] = MPMCfg(
             positions=np.indices((5, 5, 2)).reshape(3, -1).T * .006 + [.122, .122, .112],
             rest_volumes=.006**3, material=MPMClay(),
-            fragments=np.ones(50, np.int32) if wall == "separate" else None,
             settings=MPMSettings(nodes=24, spacing=.012, dt=cfg.dt, sweeps=5))
     sim = Simulation(scene)
     assert sim.capture_run().launch(3).result()["error"] == 0
@@ -647,11 +564,6 @@ def test_domain_boundary(wall):
     flow.check()
     faces = flow.tri.numpy()
     assert (np.diff(np.sort(faces, axis=1), axis=1) > 0).all()
-    if wall == "separate":
-        assert sim.world.has_mesh_contact_pairs()
-        m = sim.world.model.mpm
-        np.testing.assert_array_equal(m.skin_labels.numpy()[:len(m.point_ids)], 1)
-        np.testing.assert_array_equal(m.skin_labels.numpy()[len(m.point_ids):], 0)
     if wall == "mixed":
         # The skin must remain visible to the fluid, with no internal VT/EE search.
         assert len(flow.tri) > 8 * len(sim.world.model.mpm.point_ids)

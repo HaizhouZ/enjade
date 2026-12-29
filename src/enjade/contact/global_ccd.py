@@ -186,7 +186,9 @@ def bind(owner, model, record_stats=False):
     pages = d.search_data
     integ = owner.integration
     alpha = gpu.ones((integ.positions.shape[0], 3))
-    counters = gpu.zeros((integ.positions.shape[0], 8 if record_stats else 0), dtype="int64")
+    counters = owner.ccd_counters[0] if record_stats else gpu.zeros((integ.positions.shape[0], 0), dtype="int64")
+    if record_stats:
+        counters.zero_()
     check = bind_sweeps(
         integ.integers, integ.scalars, integ.positions, integ.displacement, pages.Queue, pages.Sizes,
         d.plane_data.table, alpha, integ.factors, d.body.factor, counters, model.contact.radius,

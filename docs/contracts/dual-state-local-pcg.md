@@ -59,24 +59,15 @@ after a supported budget or acceptance change. Those changes keep the assembly
 plan and world state. Each solver owns its acceptance callbacks and matching
 diagnostics. A failed switch restores them together across all worlds.
 
-A successful `replace_world` invalidates the previous capture and rebuilds
-only the specified world. Its peers keep their solver, rigid poses, joint
-state, contact history and iteration counters. The contact history records
-which sparse rows have already been built, so it must stay paired with the
-same matrix storage. Binding releases unused compact material plans and rigid
-geometry. Replacement collects pending clocks and errors before handing
-off to synchronous stepping. Independent clocks must agree at handoff.
-A rejected handoff keeps the run available to finish shorter windows.
-
 A selected episode reset keeps the solver generation and capture. The
 [reset plan](../../src/enjade/solver/episode.py) describes per-world
 device writes. It clears the selected history, counters and independent
-clocks without changing the other worlds. A no-argument `sim.reset()`
-rebuilds all worlds and invalidates the capture.
+clocks without changing the other worlds. A full reset keeps World handles and retires the captured run.
 
-A failed build during replacement or full reset preserves the prior world
-handles, solver bindings and capture. The particle system receives its new
-surface view after all requested bindings succeed.
+Full and selected resets use the same device writes. Material edits refresh
+the affected rest data and plastic reset snapshots. Connectivity, contact
+storage and PCG workspaces remain bound. A world that changes shared element
+data acquires its own copy. Capture follows pointer or kernel changes.
 
 ## Runtime state contracts
 
@@ -94,8 +85,8 @@ particle embedding views bind after all worlds have built successfully.
 
 | Lifetime | Owner | Rebinding rule |
 |---|---|---|
-| World | World inputs and persistent history | Retain controls across settings edits. A full rebuild or replacement creates fresh inputs. Episode resets restore values in place. |
-| Solver | Per-world solver and its views | Rebuild for new settings or geometry. Keep untouched peers on partial replacement. |
+| World | World inputs and persistent history | Retain controls across settings edits. A full rebuild creates fresh inputs. Episode resets restore values in place. |
+| Solver | Per-world solver and its views | Rebuild for new settings. Reserve local topology capacity before stepping. |
 | Capture | Frame loops and recording buffers | Recapture after a supported live edit. Replacing the solver generation invalidates replay. |
 
 A storage record declares its lifetime and fields. Conditional fields belong

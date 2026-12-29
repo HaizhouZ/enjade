@@ -5,7 +5,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 from contracts.scenes import fluid_scene, impact_tet
-from solver_helpers import apic_spin, assert_affine_transfer, grid_sim, seed_crack
+from solver_helpers import apic_spin, grid_sim
 
 from enjade import ContactSettings, Model, Plasticity, SceneCfg, ShellMaterial, Simulation
 from enjade.aot.dispatch import programs
@@ -150,14 +150,13 @@ def test_particle_contact_preserves_force_arm():
 
 
 @pytest.mark.usefixtures("both_transfers")
-def test_free_affine_spin_in_separate_fields():
+def test_free_affine_spin_in_disjoint_stencils():
     """A spinning material has a nonzero APIC gradient even on the first step."""
     cfg = MPMSettings(
         nodes=23,
         spacing=0.02,
         dt=0.002,
         gravity=(0, 0, 0),
-        field_capacity=2,
         active_node_capacity=2048,
     )
     dx = (np.indices((6, 5, 4)).reshape(3, -1).T - [2.5, 2, 1.5]) * 0.01
@@ -166,7 +165,7 @@ def test_free_affine_spin_in_separate_fields():
     axis = np.array([1.1, -0.8, 2.0])
     velocity = np.cross(axis, dx)
     v = np.vstack([velocity, -velocity])
-    m = MPMAlgo(x, 0.01**3, v, settings=cfg, material=MPMClay(), fragments=labels)
+    m = MPMAlgo(x, 0.01**3, v, settings=cfg, material=MPMClay())
     grad = np.cross(axis, np.eye(3)).T
     m.G.copy_((1 - 2 * labels[:, None]) * grad.reshape(1, 9))
     sim = grid_sim(m)
@@ -184,12 +183,12 @@ def test_free_affine_spin_in_separate_fields():
 
 
 @pytest.mark.usefixtures("both_transfers")
-@pytest.mark.parametrize("reserve", [None, 1, 2], ids=["cloud", "grow", "reserved"])
-def test_affine_grid_momentum(reserve):
-    """Check the independent APIC moment against the actual compact P2G before and after a split."""
-    cfg = MPMSettings(nodes=17, spacing=.04, dt=.002, gravity=(0, 0, 0), field_capacity=reserve or 1)
-    rng = np.random.default_rng(311 if reserve else 389)
-    if reserve:
+@pytest.mark.parametrize("lattice", [False, True], ids=["cloud", "lattice"])
+def test_affine_grid_momentum(lattice):
+    """Check the independent APIC moment against the actual compact P2G."""
+    cfg = MPMSettings(nodes=17, spacing=.04, dt=.002, gravity=(0, 0, 0))
+    rng = np.random.default_rng(311 if lattice else 389)
+    if lattice:
         q = np.indices((5, 4, 3)).reshape(3, -1).T * .012 + [.269, .27, .27]
         volume = rng.uniform(.6, 1.4, len(q)) * .009**3
     else:
@@ -197,13 +196,13 @@ def test_affine_grid_momentum(reserve):
         volume = rng.uniform(.5, 1.5, len(q)) * .01**3
     m = MPMAlgo(q, volume, settings=cfg, material=MPMClay())
     grad = rng.normal(size=(len(q), 3, 3))
-    if reserve:
+    if lattice:
         grad[:, 0, 1] += 3
         grad[:, 1, 0] -= 3
     m.G.copy_(grad.reshape(-1, 9))
     sim = grid_sim(m)
     sim.enable_graph()
-    center = .3 if reserve else np.average(m.x.numpy().astype(float), axis=0, weights=m.mass.numpy())
+    center = .3 if lattice else np.average(m.x.numpy().astype(float), axis=0, weights=m.mass.numpy())
 
     def measure():
         material, assembly = sim.mpm, sim._solvers[0].assembly
@@ -224,16 +223,7 @@ def test_affine_grid_momentum(reserve):
         np.testing.assert_allclose(observed, expected.sum(0), rtol=1e-5, atol=1e-10)
         return observed
 
-    reference = measure()
-    if reserve:
-        assert seed_crack(sim.topology, [.29, .30, .30], [1, 0, 0], gap=.014, material="mpm")
-        np.testing.assert_allclose(measure(), reference, rtol=1e-5, atol=1e-11)
-        assert_affine_transfer(m, sim.mpm)
-        after = sim.mpm.G.numpy()
-        sim.step()
-        sim.mpm.check()
-        sim.reset([0])
-        np.testing.assert_array_equal(sim.mpm.G.numpy(), after)
+    measure()
 
 
 def test_particle_frontier_preserves_impact(mpm_scenes, monkeypatch):
@@ -257,18 +247,21 @@ def test_particle_frontier_preserves_impact(mpm_scenes, monkeypatch):
 
 
 @pytest.mark.parametrize("skin_first", [False, True])
-def test_mixed_field_contact(skin_first):
-    """Adding an unrelated skin cannot disable the exposed particle pair."""
+def test_shared_grid_mixed_proxies(skin_first):
+    """An unrelated skin cannot turn shared-grid neighbours into a collision pair."""
     shell = fluid_scene("mixed").mpm["clay"]
     points = replace(shell, positions=np.array([[.10, .12, .12], [.105, .12, .12]]),
-                     fragments=np.array([1, 2]), surface=None)
+                     surface=None)
     specs = {"points": points, "skin": shell}
     if skin_first:
         specs = dict(reversed(specs.items()))
-    sim = Simulation(SceneCfg(mpm=specs))
+    sim = Simulation(SceneCfg(mpm=specs), num_envs=2)
     sim.step()
-    m = sim.world.model.mpm
-    m.check()
-    vx = m.v.numpy()[m.point_ids, 0]
-    assert vx[0] < -.001 and vx[1] > .001, vx
-    np.testing.assert_allclose(vx.sum(), 0., atol=2e-5)
+    for w in sim.worlds:
+        m = w.mpm
+        m.check()
+        ids = m.point_ids
+        np.testing.assert_array_equal(m.particle_sample_map().numpy()[ids], [0, 1])
+        vx = m.v.numpy()[ids, 0]
+        np.testing.assert_allclose(vx, 0., atol=2e-5)
+        np.testing.assert_allclose(vx.sum(), 0., atol=2e-5)

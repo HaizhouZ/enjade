@@ -61,35 +61,8 @@ under the monotone tensile traction curve is $G_c$. The force uses the
 latest accepted configuration. The stored peak also includes the newly
 accepted step, before any subsequent unloading.
 
-## Topology and transfer
-
-The FEM cutter already returns each child's parent and a matrix $B$
-whose rows locate its corners in the parent. A material patch has a pair
-of trace matrices $S^-, S^+$, initially identity. For each pair of child
-faces clip the barycentric triangle by the six inequalities
-$\lambda S^\pm (B^\pm)^{-1}\ge 0$. For each triangulated piece with
-corners $P$ in the old patch, the new traces are
-
-$$
-S^\pm_{\rm new}=P S^\pm (B^\pm)^{-1}.
-$$
-
-This common subdivision changes interface quadrature only. Evaluating each
-side at its trace and scattering forces through the transpose preserves
-virtual work without welding the lips or introducing extra nodes. Verify
-$\sum_P \det(P) P^T \mathbf{1} = \mathbf{1}$ for every original patch
-before publishing the edit. Interpolate the corner **damage** by $P$, then
-invert the softening law to recover peak history in its active interval.
-This preserves the reference integral of piecewise linear damage. Direct
-interpolation of the peak would distort that integral. The transfer alone
-does not conserve thresholded fully detached area or elastic energy.
-Subsequent opening and contact can change the damage.
-
-Only changed rows of each transfer are retained. Edge tears preserve face
-identity. Rod cuts and MPM repacking can change vertex offsets without
-changing material faces. The host remaps the current vertex indices on
-the next bind. Use `layer.rebind(system)` to inspect history immediately
-after several edits without advancing time.
+The interface connects existing faces. Losing adhesion releases the
+connector forces without splitting either shell or changing connectivity.
 
 ## Numerical scope
 
@@ -100,8 +73,8 @@ six vertex contributions separately in FP64. A stable ordering
 of these contributions by vertex gives a fixed reduction order. The result
 is added to the external command before conversion to the solver's FP32
 force array. The original command is restored after the step. The accepted
-peak separation is computed on CUDA and copied to the host for inspection
-and remeshing. This does not ensure that the iterative solver, contacts or
+peak separation stays on the GPU until requested for inspection.
+This does not ensure that the iterative solver, contacts or
 the complete trajectory are deterministic.
 
 Resolve the time scale $\sqrt{\rho_A/K}$ for areal

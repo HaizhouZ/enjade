@@ -5,6 +5,7 @@ from cutlass import Float64 as F, cute
 
 from enjade.aot.declarations import kernel_exports, kernel_launcher, tensor_arguments, variants, worker_kernel
 from enjade.common.math import cross, dot
+from enjade.common.views import local_arrays
 
 
 @cute.jit
@@ -121,13 +122,38 @@ def _evaluate(double: cutlass.Constexpr, q: cute.Tensor, pairs: cute.Tensor,
 
 
 @cute.kernel
+def _split(cells: cute.Tensor, faces: cute.Tensor, pairs: cute.Tensor, rows: cute.Tensor,
+           order: cute.Tensor, scratch: cute.Tensor, events: cute.Tensor, count: cute.Tensor,
+           workers: cutlass.Int32):
+    """Partition only split vertices, keeping quadrature IDs and load order."""
+    tid = 128*cute.arch.block_idx()[0]+cute.arch.thread_idx()[0]
+    for slot in range(events[0]-count[0]+tid, events[0], 128*workers):
+        v, child = events[slot+2], events[1]+slot
+        lo, hi = rows[2*v], rows[2*v+1]
+        left, right = lo, hi
+        for j in range(lo, hi):
+            c = order[j]
+            u = cells[3*faces[c//3]+c%3]
+            pairs[c] = u
+            if u == child:
+                right -= 1
+                scratch[right] = c
+            else:
+                scratch[left] = c
+                left += 1
+        for j in range(lo, hi):
+            order[j] = scratch[j if j < left else hi-1-(j-left)]
+        rows[2*v+1], rows[2*child], rows[2*child+1] = left, left, hi
+
+
+@cute.kernel
 def _gather(double: cutlass.Constexpr, load: cute.Tensor, rows: cute.Tensor, order: cute.Tensor,
             values: cute.Tensor, extra: cute.Tensor, error: cute.Tensor, has_extra: cutlass.Boolean,
             n: cutlass.Int32, workers: cutlass.Int32):
     tid = 128 * cute.arch.block_idx()[0] + cute.arch.thread_idx()[0]
     for i in range(tid, n, 128 * workers):
         f = _vec()
-        for j in range(rows[i], rows[i + 1]):
+        for j in range(rows[2*i], rows[2*i+1]):
             for k in cutlass.range_constexpr(3):
                 f[k] += values[3 * order[j] + k]
         for k in cutlass.range_constexpr(3):
@@ -146,9 +172,61 @@ def _latch(error: cute.Tensor, status: cute.Tensor):
         cute.arch.atomic_or(status.iterator + 2, cutlass.Int32(512))
 
 
+@cute.kernel
+def _patches(cells: cute.Tensor, rest: cute.Tensor, faces: cute.Tensor, shape: cute.Tensor,
+             reference: cute.Tensor, pairs: cute.Tensor, geometry: cute.Tensor, error: cute.Tensor,
+             workers: cutlass.Int32):
+    """Check correspondence and compute rest gaps and tangential connectors."""
+    tid = 128*cute.arch.block_idx()[0]+cute.arch.thread_idx()[0]
+    for p in range(tid, cute.size(faces)//2, workers*128):
+        x, = local_arrays(1, (6,3), F)
+        x.fill(0)
+        for j in cutlass.range_constexpr(6):
+            face = faces[2*p+j//3]
+            v = cutlass.Int32(0)
+            if face < 0 or face >= cute.size(cells)//3:
+                cute.arch.atomic_or(error.iterator,cutlass.Int32(1))
+            else:
+                v = cells[3*face+j%3]
+            pairs[6*p+j] = v
+            for k in cutlass.range_constexpr(3):
+                weight = _weight(shape,p,j,k,cute.size(shape) > 0)
+                for r in cutlass.range_constexpr(3):
+                    x[3*(j//3)+k,r] += weight*rest[3*v+r]
+        a,b,n = _vec(),_vec(),_vec()
+        for i in cutlass.range_constexpr(3):
+            origin = x[0,i]+x[3,i]
+            a[i] = (x[1,i]+x[4,i]-origin)*0.5
+            b[i] = (x[2,i]+x[5,i]-origin)*0.5
+        cross(a,b,n)
+        det = dot(n,n)
+        length = cute.math.sqrt(det)
+        if length <= 1e-14 or not cute.math.isfinite(length):
+            cute.arch.atomic_or(error.iterator,cutlass.Int32(2))
+        else:
+            base = 10*p
+            geometry[base] = 0.5*length
+            for j in cutlass.range_constexpr(3):
+                d = _vec()
+                for r in cutlass.range_constexpr(3):
+                    d[r] = x[3+j,r]-x[j,r]
+                    for side in cutlass.range_constexpr(2):
+                        k = 3*side+j
+                        if abs(x[k,r]-reference[18*p+3*k+r]) > 1e-10:
+                            cute.arch.atomic_or(error.iterator,cutlass.Int32(4))
+                l,rhs = dot(a,d),dot(b,d)
+                geometry[base+1+j] = dot(d,n)/length
+                geometry[base+4+2*j] = (l*dot(b,b)-rhs*dot(a,b))/det
+                geometry[base+5+2*j] = (rhs*dot(a,a)-l*dot(a,b))/det
+
+
+patches = worker_kernel(_patches,128)
+
+
 evaluate = worker_kernel(_evaluate, 128, (False,), (True,))
 
 
+split = worker_kernel(_split, 128)
 gather = worker_kernel(_gather, 128, (False,), (True,))
 
 
@@ -160,12 +238,12 @@ def latch(*args):
 
 
 def aot_exports():
-    return kernel_exports("solver_cohesive", evaluate, gather, latch)
+    return kernel_exports("solver_cohesive", evaluate, split, gather, latch, patches)
 
 
 def aot_arguments(function, choices):
     def layout(name):
-        if name in {"pairs", "rows", "order", "error", "status"}:
+        if function is split or name in {"pairs", "rows", "order", "error", "status", "cells", "faces"}:
             return 1, "i"
         return 1, "f" if name in {"q", "load"} and not choices[0] else "d"
 

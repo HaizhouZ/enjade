@@ -134,14 +134,30 @@ class _Segments:
         for col in (8, 9):
             self.write(h.response_geometry[:, col], first=-1)
 
-        self.invalidate_caches(solver)
+        # Restore the original intervals and allocator together. Static BSR
+        # rows are preassembled once, and dense rows never change capacity.
+        a = solver.assembly
+        data, reserve = a.data, a.initial_reserve
+        starts = solver.local.data.contact_offsets[0]
+        self.write(*a.initial_arena)
+        self.write(data.reserve[:w.n], first=reserve)
+        self.write(starts[:-1], increment=reserve)
+        self.write(data.contact_ends, increment=reserve)
+        self.zero(starts[-1:], data.reserve[w.n:])
+        if a.initial_bounds is not None:
+            self.write(data.bounds, a.initial_bounds)
+        if not data.is_mpm and a.dynamic_pattern and not a.dense_rows:
+            self.zero(data.rows)
+        self.invalidate_search(solver)
 
     def invalidate_caches(self, solver):
-        # Keep the arena reservations. Empty every incident range, then epoch
-        # one rebuilds the active sparsity pattern from the next contact set.
+        # Trial rollback keeps live reservations within the same episode.
         starts = solver.local.data.contact_offsets[0]
         self.write(solver.assembly.data.contact_ends, starts[:-1])
         self.zero(starts[-1:])
+        self.invalidate_search(solver)
+
+    def invalidate_search(self, solver):
         pages = solver.dat.search_data
         self.zero(pages.Sizes)
         if solver.dat.search_builder is not None:
@@ -200,12 +216,6 @@ class _Segments:
             for dst, src in mpm.reset_pairs():
                 self.write(dst, src)
             self.zero(mpm.centers, mpm.status)
-            if mpm.fracture is not None:
-                for dst, value in mpm.fracture.reset_values(w):
-                    if isinstance(value, int):
-                        self.write(dst, first=value)
-                    else:
-                        self.write(dst, value)
 
     def recording(self, w, start, record, io=None):
         # Only the prefix through the device clock is valid. Row zero starts
@@ -264,11 +274,20 @@ class EpisodeReset:
         self.workers = sim.worlds[0].mesh_budget.blocks
         for i, w in enumerate(sim.worlds):
             plan.world = i
+            if sim._warning_reset is not None:
+                plan.write(sim._warning_reset[i:i+1], first=1)
             if w.has_solid:
                 solver = sim._solvers[i]
                 plan.motion(w, sim.runtime_batches[i], solver, run.joint_io if run is not None else None)
+                if w.rod is not None:
+                    plan.zero(w.rod._commands)
+                    plan.write(w.rod.load, w.rod._gravity_load)
+                if w.fem_topology is not None:
+                    state = w.fem_topology
+                    for dst, src in state.initial:
+                        plan.write(dst, src)
                 plan.contacts(w, solver)
-                plan.zero(sim._execution.counters[i])
+                plan.zero(sim._execution.counters[i], *solver.dat_counters, *solver.ccd_counters)
             else:
                 plan.zero(w.count)
             if w.flow is not None:
@@ -282,13 +301,14 @@ class EpisodeReset:
         self._host_mask = gpu.empty(sim.num_envs, dtype="uint8")
         self.done = gpu.zeros(sim.num_envs, dtype="bool")
 
-    def launch(self, selected):
+    def launch(self, selected, run=None):
         if isinstance(selected, gpu.Tensor):
             mask = selected
         else:
             mask = self._host_mask.copy_(selected)
         _apply(self.table, mask, self.workers)
-        return mask
+        if run is not None and run._articulation_reset is not None:
+            run._articulation_reset.restore_defaults(mask)
 
 
 class ArticulationReset:

@@ -69,7 +69,7 @@ set(VERTEX_CUTE_MODULES
   contact.preparation_kernels solver.pcg solver.pressure solver.galerkin common.preparation solver.run
   model.preparation assembly.local contact.bvh contact.point_dat contact.global_ccd contact.wrench
   solver.resident solver.rod_direct
-  solver.segments contact.remap_kernels
+  solver.segments model.topology_kernels
   solver._schedule.control solver.mpm_constitutive solver.stflip_coupling solver.cohesive
   solver.multihop solver.mpm_assembly solver.rod_kernels
   solver._schedule.bounds solver._schedule.local

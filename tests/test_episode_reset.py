@@ -125,11 +125,41 @@ def test_reset_validation_and_invalidation():
     sim.reset([])
     assert clocks(run) == [3, 3, 3]
     run.reset([0, 1, 2])
+    owners = tuple(sim.worlds)
+    pointers = [w.position_data.data_ptr() for w in owners]
     sim.reset()
+    assert tuple(sim.worlds) == owners
+    assert [w.position_data.data_ptr() for w in owners] == pointers
     with pytest.raises(RuntimeError, match="invalidated"):
         run.reset([0])
     current = sim.capture_run()
     assert clocks(current.launch(2).reset([0])) == [0, 2, 2]
+
+
+def test_reset_warning_clock(monkeypatch):
+    from enjade.contact.confinement import ConfinementMonitor
+
+    checks = []
+    monkeypatch.setattr(ConfinementMonitor, "check", lambda monitor, i, *_: checks.append(i))
+    sim = Simulation(cloth(6), cfg=SimulationCfg(contact_warning_interval=2))
+    run = sim.capture_run()
+    run.launch(2).result()
+    run.reset(mask=gpu.tensor([1], dtype=gpu.int32)).launch(2).result()
+    assert checks == [0, 0]
+
+
+def test_rejected_subset_keeps_original_layout():
+    sim = batch(n=2)
+    sim.enable_graph()
+    sim.step()
+    left, right = sim.worlds
+    graph, solver = sim.graph, sim._solvers[1]
+    right.model.contact.capacity = 2 * right.cap
+    left.update_material(tri_materials=left.model.data.tri_materials, stiffness_scale=1.2)
+    with pytest.raises(RuntimeError, match="material"):
+        sim.reset([1])
+    assert right.cap == 512 and right.frames == 1
+    assert sim.graph is graph and sim._solvers[1] is solver
 
 
 def test_particle_reset():
@@ -171,21 +201,6 @@ def test_warm_gpu_reset_and_replay_need_no_copy_or_sync(monkeypatch):
     run.reset([0])
     assert run.reset_mask is done
     np.testing.assert_array_equal(done.numpy(), [False, True, False])
-
-
-def test_reset_after_world_replacement_uses_new_initial_state():
-    sim = batch()
-    sim.reset([1])
-    new = cloth(5, height=0.8, pinned=False)
-    initial = new.rest.numpy()
-    velocity = np.full_like(initial, 0.02)
-    sim.replace_world(1, new, initial, velocity)
-    sim.step()
-    peer = sim.worlds[0].positions()
-    sim.reset(mask=gpu.tensor([0, 1, 0], dtype=gpu.int32))
-    np.testing.assert_array_equal(sim.worlds[0].positions(), peer)
-    np.testing.assert_array_equal(sim.worlds[1].positions(), initial)
-    np.testing.assert_array_equal(sim.worlds[1].velocities(), velocity)
 
 
 def test_sync_reset_must_include_all_failed_worlds(monkeypatch):
@@ -257,3 +272,78 @@ def test_recorded_controller_publishes_action_and_resets_capture_defaults():
     np.testing.assert_array_equal(run.joint_io.action.numpy()[0], np.array([.05, 0.], dtype=np.float32))
     np.testing.assert_array_equal(run.records[0].controls[0].numpy(), sim.worlds[0].joint_control.numpy())
     np.testing.assert_array_equal(run.joint_io.action.numpy()[1], -targets[2])
+
+
+def test_reset_applies_explicit_capacity_to_selected_world():
+    sim = batch(n=2)
+    sim.enable_graph()
+    sim.step()
+    left, right = sim.worlds
+    peer, original = sim._solvers
+    graph = sim.graph
+    for limit in (right.candidate_capacity, 0):
+        sim.cache_capacity = limit
+        sim.reset([1])
+        assert sim.graph is graph and sim._solvers[1] is original
+    before = left.positions()
+    right.model.contact.capacity = 1024
+    sim.reset([1])
+    assert right.cap == sim._solvers[1].contact.local_capacity == 1024
+    assert sim._solvers[1] is not original
+    assert sim._solvers[0] is peer and left.cap == 512
+    np.testing.assert_array_equal(left.positions(), before)
+    sim.step()
+    solvers = tuple(sim._solvers)
+    sim.reset()
+    assert tuple(sim._solvers) == solvers
+    assert right.cap == 1024
+    sim.cache_capacity = 4096
+    sim.reset()
+    assert all(w.candidate_capacity == 4096 for w in sim.worlds)
+    assert all(s.dat.search_data.capacity == 4096 for s in sim._solvers)
+    sim.step()
+    solvers = tuple(sim._solvers)
+    sim.reset()
+    assert tuple(sim._solvers) == solvers and right.cap == 1024
+
+
+@pytest.mark.parametrize("captured", [False, True])
+def test_reset_restores_grown_rows(captured):
+    # A small overlapping patch grows incidence lists and sparse rows, and
+    # shifts PCG partition boundaries towards the contact-heavy corner.
+    n, k = 22, 8
+    sheet = cloth(n, ground=False)
+    v = sheet.rest.numpy()
+    patch = v.reshape(n, n, 3)[:k, :k].reshape(-1, 3)
+    faces = cloth(k, ground=False).data.tri_indices.numpy()
+    model = Model.mesh(np.vstack((v, patch + [.001, .001, .00045])),
+                       np.vstack((sheet.data.tri_indices.numpy(), faces + len(v))),
+                       collision_thickness=.00015)
+    model.contact.capacity = 2048
+    model.contact.margin = .002
+    sim = Simulation(model, cfg=SimulationCfg(sweeps=2), num_envs=2)
+    solvers = tuple(sim._solvers)
+
+    def slots(s):
+        d = s.assembly.data
+        return [x.numpy().copy() for x in (d.rows, d.reserve, d.arena, d.bounds, d.contact_ends,
+                                            s.local.data.contact_offsets)]
+
+    initial = slots(solvers[0])
+    run = sim.capture_run() if captured else None
+    if run:
+        assert not run.launch(1).result()["error"]
+    else:
+        sim.step()
+    grown = slots(solvers[0])
+    assert grown[0][-1] > initial[0][-1] and grown[1].max() > initial[1].max()
+    peer = slots(solvers[1])
+    (run or sim).reset([0])
+    for solver, expected in zip(solvers, (initial, peer), strict=True):
+        for actual, old in zip(slots(solver), expected, strict=True):
+            np.testing.assert_array_equal(actual, old)
+    assert tuple(sim._solvers) == solvers
+    if run:
+        assert not run.launch(1).result()["error"]
+    else:
+        sim.step()

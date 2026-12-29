@@ -142,7 +142,6 @@ class MPMCfg:
     velocities: ArrayLike | None = None
     material: MPMMaterial | None = None
     settings: MPMSettings | None = None
-    fragments: ArrayLike | None = None
     surface: TriangleMeshCfg | None = None
 
     def build(self, cfg):
@@ -153,7 +152,7 @@ class MPMCfg:
             gravity=(0, 0, -9.81) if cfg.gravity is None else tuple(cfg.gravity),
         )
         return MPMAlgo(self.positions, self.rest_volumes, self.velocities,
-                       material=self.material, settings=settings, fragments=self.fragments)
+                       material=self.material, settings=settings)
 
 
 @dataclass(kw_only=True)
@@ -330,9 +329,9 @@ class SceneCfg:
         specs = list(self.mpm.values())
         settings = settings or MPMSettings(dt=cfg.dt, sweeps=cfg.sweeps,
                                          gravity=cfg.gravity if cfg.gravity is not None else (0, 0, -9.81))
-        positions, velocities, volumes, labels, regions = [], [], [], [], []
+        positions, velocities, volumes, regions = [], [], [], []
         points, faces, offset = [], [], 0
-        exposed, skin_fields, skin_ranges = [], [], []
+        exposed, skin_ranges = [], []
         first = 0
         for obj in specs:
             if obj.settings is not None and obj.settings != settings:
@@ -343,8 +342,7 @@ class SceneCfg:
                 if obj.attached:
                     raise ValueError("Cannot merge a live MPM state")
                 obj = MPMCfg(positions=obj.x.numpy(), velocities=obj.v.numpy(),
-                             rest_volumes=obj.volume.numpy(), material=obj.material,
-                             fragments=None if obj.labels is None else obj.labels.numpy())
+                             rest_volumes=obj.volume.numpy(), material=obj.material)
             x = gpu.host_array(obj.positions)
             if x.ndim != 2 or x.shape[1] != 3 or not len(x):
                 raise ValueError("Expected nonempty MPM positions")
@@ -355,19 +353,12 @@ class SceneCfg:
                 raise ValueError("Expected one velocity per particle")
             velocities.append(v)
             volumes.append(np.broadcast_to(gpu.host_array(obj.rest_volumes), (n,)))
-            ids = np.zeros(n, np.int32) if obj.fragments is None else gpu.host_array(obj.fragments)
-            if ids.shape != (n,) or ids.dtype.kind not in "iu" or ids.min() < 0:
-                raise ValueError("Expected one nonnegative integer field per particle")
-            labels.append(ids)
             for count, law in segments or [(n, obj.material or MPMMaterial())]:
                 if regions and regions[-1][1] == law:
                     count += regions.pop()[0]
                 regions.append((count, law))
             if obj.surface is not None:
-                if np.any(ids != ids[0]):
-                    raise ValueError("Provide one named closed MPM surface per velocity field")
                 skin_ranges.append((first, first + n, len(obj.surface.vertices)))
-                skin_fields.append(np.full(len(obj.surface.vertices), ids[0]))
                 points.append(gpu.host_array(obj.surface.vertices))
                 tri = gpu.host_array(obj.surface.faces)
                 if (tri.ndim != 2 or tri.shape[1] != 3 or not len(tri) or tri.dtype.kind not in "iu"
@@ -379,23 +370,18 @@ class SceneCfg:
                 exposed.append((first, first + n))
             first += n
         positions_all = np.concatenate(positions)
-        fields = np.concatenate(labels)
         particles = MPMAlgo(positions_all, np.concatenate(volumes),
                             np.concatenate(velocities), settings=settings, regions=regions,
-                            material=regions[0][1], fragments=fields)
+                            material=regions[0][1])
         if points:
-            particles.skin_ranges = tuple(skin_ranges)
+            particles._skin_ranges = tensor(skin_ranges, gpu.int32)
             if exposed:
                 ids = np.concatenate([np.arange(i, j, dtype=np.int32) for i, j in exposed])
-                particles.point_ids = ids
+                particles._point_ids = tensor(ids, gpu.int32)
                 points.insert(0, positions_all[ids])
-                skin_fields.insert(0, fields[ids])
                 offset = len(ids)
             else:
                 offset = 0
-            if particles.fields > 1:
-                owners = np.searchsorted(np.unique(fields), np.concatenate(skin_fields))
-                particles.skin_labels = gpu.tensor(owners, dtype=gpu.int32)
             return particles, np.concatenate(points), np.concatenate(faces) + offset
         return particles, None, None
 

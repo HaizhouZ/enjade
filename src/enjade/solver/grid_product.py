@@ -119,38 +119,6 @@ def _surface_contacts(a, tid, stride):
 
 
 @cute.jit
-def _ligament(a, tid, stride):
-    # Endpoint stencils live in distinct velocity fields. Use the
-    # compression-projected transverse stiffness cached during assembly.
-    energy = cutlass.Float32(0)
-    for e in range(tid, a.live_bonds[0], stride):
-        n, u, value = local_arrays(3)
-        u.fill(0.0)
-        for b in cutlass.range_constexpr(3):
-            n[b] = a.axis[4 * e + b]
-        transverse = a.axis[4 * e + 3]
-        for j in cutlass.range_constexpr(8):
-            at = 4 * a.ends[2 * e + j // 4] + j % 4
-            row = a.mapped[at]
-            if row >= 0:
-                w = (1.0 if cutlass.const_expr(j < 4) else -1.0) * a.weights[at]
-                for b in cutlass.range_constexpr(3):
-                    u[b] += w * a.p[3 * row + b]
-        axial = (a.law[2 * e + 1] - transverse) * dot(n, u)
-        for b in cutlass.range_constexpr(3):
-            value[b] = transverse * u[b] + axial * n[b]
-        energy += dot(u, value)
-        for j in cutlass.range_constexpr(8):
-            at = 4 * a.ends[2 * e + j // 4] + j % 4
-            row = a.mapped[at]
-            if row >= 0:
-                w = (1.0 if cutlass.const_expr(j < 4) else -1.0) * a.weights[at]
-                for b in cutlass.range_constexpr(3):
-                    cute.arch.atomic_add(a.ap.iterator + 3 * row + b, w * value[b])
-    return energy
-
-
-@cute.jit
 def _material_row(a, i, energy, grid_only: cutlass.Constexpr):
     p, y = local_arrays(2)
     for j in cutlass.range_constexpr(3):
@@ -190,7 +158,6 @@ def _mixed_product(a, tid, stride, width: cutlass.Constexpr):
 @cute.jit
 def product(a, grid_only: cutlass.Constexpr, tid, stride, width: cutlass.Constexpr):
     energy = cutlass.Float32(0)
-    bond_energy = cutlass.Float32(0)
     if cutlass.const_expr(grid_only):
         if a.diagnostic[0] == 0 and a.status[0] == 0:
             for i in range(tid, a.layout[2], stride):
@@ -200,7 +167,4 @@ def product(a, grid_only: cutlass.Constexpr, tid, stride, width: cutlass.Constex
     else:
         if a.diagnostic[0] == 0 and a.status[0] == 0:
             energy = _mixed_product(a, tid, stride, width)
-    if a.bonds != 0:
-        if a.diagnostic[0] == 0 and a.status[0] == 0:
-            bond_energy = _ligament(a, tid, stride)
-    return energy, bond_energy
+    return energy

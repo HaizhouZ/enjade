@@ -84,6 +84,10 @@ def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt
     method = "maximal joint Jacobi with pair UBT" if joint_solver == "maximal_jacobi" else "joint primal simplex"
 
     dat = solver.dat
+    if record_stats:
+        solver.dat_counters = (*dual.admission.counters, dual.row_count)
+        if dual.selected_count is not dual.row_count:
+            solver.dat_counters += (dual.selected_count,)
 
     def report():
         result = dict(cloth_final_lp=cloth_final_lp, joint_columns=width,
@@ -203,6 +207,8 @@ def _bind_analytic(solver, model, joint_solver, scalar_final, record_stats, moti
         if 0 < n < unit.numel():
             j.JointPrevious.view(-1).copy_(unit[:n])
 
+    if record_stats:
+        solver.dat_counters = (*device.counters, j.Rows)
     final.joint_acceptance.solve = coupled
     solver.final_accept = final.accept
     width = _bind_intermediate(solver, model, joint_solver)

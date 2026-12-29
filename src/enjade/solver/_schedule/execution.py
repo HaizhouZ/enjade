@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes as ct
+import os
 from collections.abc import Callable, Iterable
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING
@@ -108,7 +109,7 @@ class Execution(BindingOwner):
         if tuple(self.settings) != self.worlds or len(self.counters) != len(self.worlds):
             raise RuntimeError("Execution settings and counters must follow world order")
 
-    def __init__(self, simulation, common, previous=None):
+    def __init__(self, simulation, common, previous=None, edited=None):
         from .search import MeshSearch, PageCache
 
         self.worlds = tuple(simulation.worlds)
@@ -122,8 +123,11 @@ class Execution(BindingOwner):
         self.dt = simulation.dt
         self.width = len(self.worlds) if simulation.batch_execution == "concurrent" else 1
         budget = MeshBudget.device(gpu.device_properties(), self.width)
+        connections = os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "")
+        queues = int(connections) if connections.isdecimal() and len(connections) <= 2 else 8
+        self.capture_span = budget.capture_span(queues if 1 <= queues <= 32 else 8)
         for index, w in enumerate(self.worlds):
-            if previous is not None and w in previous.settings:
+            if previous is not None and index != edited and w in previous.settings:
                 if w in previous.mpm:
                     self.mpm[w] = previous.mpm[w]
                 if w in previous.stats:
@@ -187,19 +191,20 @@ class Execution(BindingOwner):
                 )
             owner.iterations.exit_test = OuterExit(w.mesh_budget, record, options.outer_speed * self.dt, radius)
 
-    def bind_frames(self, simulation, solvers: Iterable[DualStateSolve | None]) -> None:
+    def bind_frames(self, simulation, solvers: Iterable[DualStateSolve | None], edited=None) -> None:
         from weakref import proxy
 
         from .materials import advance_frame
 
         sim = proxy(simulation)
-        from ..mpm_grid import bind_material_load
 
-        self.frames = tuple(
-            partial(advance_frame, sim, w, solver,
-                    bind_material_load(w) if w.mpm is not None and w.mpm.fracture is not None else None)
-            for w, solver in zip(self.worlds, solvers, strict=True)
-        )
+        def frame(i, w, solver):
+            if edited is not None and i != edited:
+                return simulation._execution.frames[i]
+            return partial(advance_frame, sim, w, solver)
+
+        self.frames = tuple(frame(i, w, solver) for i, (w, solver) in
+                            enumerate(zip(self.worlds, solvers, strict=True)))
         self.validate_bindings()
 
     def prepare(self):

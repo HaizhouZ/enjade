@@ -53,20 +53,22 @@ def check_choices(method):
     return amounts
 
 
-def execute(models, options, frames, concurrent):
+def execute(model, loads, options, frames, concurrent):
     sim = Simulation(
-        models[0],
-        num_envs=len(models),
+        model,
+        num_envs=len(loads),
         cfg=SimulationCfg(
             dt=1 / 120, sweeps=5, solver=SolverSettings(**options) if isinstance(options, dict) else options
         ),
         batch_execution="concurrent" if concurrent else "serial",
     )
-    for i, item in enumerate(models[1:], 1):
-        sim.replace_world(i, item, None, None)
-    assert len(sim.runtime_batches) == len(models)
     runs = []
     for repeat in range(2):
+        for world, load in zip(sim.worlds, loads, strict=True):
+            if model.bodies:
+                world.body_force[1, 0] = load
+            else:
+                world.force[:, 0].fill_(load)
         run = sim.capture_run(record=frames)
         run.launch(frames)
         status = run.result()
@@ -96,10 +98,8 @@ def check_motion(affine):
         from solver_helpers import joint_scene
 
         reference, _ = joint_scene()
-        base = reference.worlds[0].model
-        models = [base.clone() for _ in range(4)]
-        for i, model in enumerate(models):
-            model.bodies[1].angular_velocity[:] = (0, 0, 0.05 * (i + 1))
+        model = reference.world.model
+        loads = [0., 0.01, 0.02, 0.03]
         options = dict(
             inner=10,
             affine_bodies=True,
@@ -108,17 +108,17 @@ def check_motion(affine):
             dat_max_passes=8,
         )
     else:
-        models = [cloth(5, height=h, pinned=False) for h in (0.001, 0.012, 0.03, 0.06)]
-        for model in models:
-            model.contact.capacity = 256
+        model = cloth(5, height=.03, pinned=False)
+        model.contact.capacity = 256
+        loads = [0., 1.e-5, 2.e-5, 3.e-5]
         options = dict(inner=5, linesearch=True)
-    combined = execute(models, options, 40, True)
+    combined = execute(model, loads, options, 40, True)
     assert any(not np.array_equal(combined[0]["positions"], state["positions"]) for state in combined[1:]), (
         "The worlds must exercise distinct physical trajectories"
     )
     error = 0.0
-    for model, actual in zip(models, combined):
-        expected = execute([model], options, 40, False)[0]
+    for load, actual in zip(loads, combined, strict=True):
+        expected = execute(model, [load], options, 40, False)[0]
         for name in actual:
             if actual[name].size:
                 error = max(error, float(abs(actual[name] - expected[name]).max()))

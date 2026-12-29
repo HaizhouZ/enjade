@@ -43,6 +43,8 @@ def test_mesh_hybrid():
     assert dat["joint_columns"] == 2
     assert dat["intermediate_block_jacobi_sweeps"] == 8
     assert dat["final_rows"] > 0
+    sim.reset()
+    assert sim.dat_report()["final_rows"] == 0
 
 
 def test_joint_block_live():

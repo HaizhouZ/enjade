@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import lru_cache
 from operator import attrgetter
 from typing import TYPE_CHECKING
 from weakref import proxy
@@ -26,13 +27,11 @@ def tensor_views(*tensors):
     return tuple(t.as_cute() for t in tensors)
 
 
-def _bind_fields(owner, module, kernels, name, options, scalars, refresh=True, *, disabled=(), settings_field=None):
-    """Resolve the AOT tensor order once, retaining live buffer lookups for graph rebinding."""
-    kernel = getattr(kernels, name)
-    if options:
-        kernel = kernel(*options)
+@lru_cache(maxsize=256)
+def _field_layout(fields, disabled, settings_field):
+    """Cache immutable AOT argument paths across worlds, never owners or tensor addresses."""
     paths = []
-    for key in getattr(module, name).arguments._fields:
+    for key in fields:
         if key.startswith("arg_"):
             field = key[4:]
             for group in ("assembly_data", "plane_data", "search_data", "search_pages",
@@ -43,8 +42,17 @@ def _bind_fields(owner, module, kernels, name, options, scalars, refresh=True, *
             paths.append(field)
     if settings_field is not None:
         paths[paths.index("integration.settings")] = settings_field
-    omitted = [i for i, path in enumerate(paths) if path in disabled]
+    omitted = tuple(i for i, path in enumerate(paths) if path in disabled)
     buffers = attrgetter(*(path for path in paths if path not in disabled))
+    return buffers, omitted
+
+
+def _bind_fields(owner, module, kernels, name, options, scalars, refresh=True, *, disabled=(), settings_field=None):
+    """Resolve the AOT tensor order once, retaining live buffer lookups for graph rebinding."""
+    kernel = getattr(kernels, name)
+    if options:
+        kernel = kernel(*options)
+    buffers, omitted = _field_layout(getattr(module, name).arguments._fields, frozenset(disabled), settings_field)
 
     def arguments():
         tensors = tensor_views(*buffers(owner))
@@ -124,7 +132,7 @@ class ContactAlgo:
     plane_calls: tuple[Callable[..., object], ...]
 
     def __init__(
-        self, worlds, integration, plane_data, *, pdas=False, cache_slack=0.001, cache_capacity=0
+        self, worlds, integration, plane_data, *, pdas=False, cache_slack=0.001
     ):
         self.integration = integration
         from enjade.contact.data import SearchData
@@ -140,7 +148,7 @@ class ContactAlgo:
         data.rest = w.rest.view(1, w.n, 3)
         data.trees = w.trees
         data.bounds = []
-        data.slack, data.capacity = float(cache_slack), cache_capacity
+        data.slack, data.capacity = float(cache_slack), w.candidate_capacity
         self.mesh_contacts = any(world.has_mesh_contact_pairs() for world in worlds)
         self.plane_data = plane_data
         self.plane_count = plane_data.table.shape[1]
@@ -156,15 +164,7 @@ class ContactAlgo:
                     vertices=w.n,
                     outputs=24 if w.model.analytic_collision else 12,
                 )
-                h = world.contact_history
-                h.response_heads[: 3 * w.cap].fill_(-1)
-                h.response_heads[3 * w.cap : 4 * w.cap].copy_(arange(w.cap))
-                h.response_geometry.view(gpu.int32)[:, 8:10].fill_(-1)
-                h.free.copy_(arange(w.cap, reverse=True))
-                h.free_count.fill_(w.cap)
-                h.ids.fill_(-1)
-                h.rows.fill_(-1)
-                h.order_rank.fill_(-1)
+                world.contact_history.initialize()
             histories.append(world.contact_history)
         self.history = ContactHistoryData.stack(histories)
         for index, world in enumerate(worlds):
@@ -173,7 +173,7 @@ class ContactAlgo:
         self.predictor = gpu.empty((len(worlds), 8, w.cap) if pdas and self.mesh_contacts else (1, 1, 1))
         self.predictor_flags = self.predictor[:, 7, :] if self.predictor.shape[1] == 8 else None
         self.plane_flags = plane_data.state[:, :, 11, 0] if pdas and self.plane_count else None
-        self.inputs = gpu.empty((self.search_pages.worlds, w.cap, 20), sparse=w.cap >= 1 << 18)
+        self.inputs = w.scratch("contact_inputs", (data.worlds, w.cap, 20), sparse=w.cap >= 1 << 18)
         self.compliance = gpu.zeros((self.search_pages.worlds, w.cap), device="cuda")
         self.tangent_compliance = gpu.zeros((self.search_pages.worlds, w.cap, 2), device="cuda")
 
@@ -214,9 +214,12 @@ class ContactAlgo:
         grid = w.contact_grid
         self.area_enabled = bool(w.header[Field.contact_area_enabled])
         if self.area_enabled:
-            self.area_weight = gpu.ones((worlds, w.cap), device="cuda")
-            for index, world in enumerate(self.world_group):
-                world.contact_slot_area_weight = self.area_weight[index]
+            if worlds == 1 and hasattr(w, "contact_slot_area_weight"):
+                self.area_weight = w.contact_slot_area_weight.view(1, w.cap)
+            else:
+                self.area_weight = gpu.ones((worlds, w.cap))
+                for index, world in enumerate(self.world_group):
+                    world.contact_slot_area_weight = self.area_weight[index]
             self.area_jobs = max(1, min((w.cap + 127) // 128, (w.n + 127) // 128))
             self.area_call = bind("contact_area", self.area_jobs, options=())
         else:
@@ -281,7 +284,7 @@ class ContactAlgo:
 class TreeBuildAlgo:
     """Build the tree and expose its bottom-up refit levels."""
 
-    def __init__(self, rest, primitives):
+    def __init__(self, rest, primitives, *, kind=0, rows=None):
         from enjade.common.prepare import order
 
         primitives = primitives.contiguous()
@@ -292,9 +295,9 @@ class TreeBuildAlgo:
             return
         height = (leaves - 1).bit_length()
         nodes = 2 * leaves - 1
-        self.Tree = gpu.full((nodes, 4), -1, dtype=gpu.int32)
+        self.Tree = (gpu.empty((nodes, 4), dtype=gpu.int32) if rows is None else
+                     rows(f"bvh_nodes_{kind}", (nodes, 4), gpu.int32))
         queue = gpu.full(((1 << height + 1) - 1, 3), -1, dtype=gpu.int32)
-        queue[0].copy_([0, leaves, 0])
         centers = gpu.empty((leaves, 3))
         kernels = programs().contact.preparation
         stream = cuda.CUstream(gpu.current_stream().cuda_stream)
@@ -307,7 +310,9 @@ class TreeBuildAlgo:
             (d, leaves - (1 << d) if d == height - 1 else 1 << d)
             for d in reversed(range(0, height, 3))
         ]
-        level_map = gpu.empty(sum(count for _, count in shapes), dtype=gpu.int32)
+        size = sum(count for _, count in shapes)
+        level_map = (gpu.empty(size, dtype=gpu.int32) if rows is None else
+                     rows(f"bvh_levels_{kind}", (size,), gpu.int32))
         self.levels, offsets, cursor = ([], {}, 0)
         for level, count in shapes:
             self.levels.append(level_map[cursor : cursor + count])

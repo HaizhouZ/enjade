@@ -179,6 +179,55 @@ def _segment(trial, e, status):
     return left, v, u, mid
 
 
+@cute.kernel
+def _section_load(commands: cute.Tensor, props: cute.Tensor, load: cute.Tensor,
+                  gx: F, gy: F, gz: F, workers: I):
+    tid = 128*cute.arch.block_idx()[0]+cute.arch.thread_idx()[0]
+    for i in range(tid, cute.size(load)//6, workers*128):
+        for j in cutlass.range_constexpr(3):
+            load[6*i+j] = commands[6*i+j]+props[15*i]*(gx, gy, gz)[j]
+            load[6*i+3+j] = commands[6*i+3+j]
+
+
+@cute.jit
+def _strand_id(limits, i):
+    lo, hi = I(0), cute.size(limits)//3
+    while lo < hi:
+        mid = (lo+hi)//2
+        if i >= I(limits[3*mid+1]):
+            lo = mid+1
+        else:
+            hi = mid
+    return lo
+
+
+@cute.kernel
+def _tube(limits: cute.Tensor, props: cute.Tensor, basis: cute.Tensor, ring: cute.Tensor,
+          faces: cute.Tensor, masses: cute.Tensor, flags: cute.Tensor, thickness: cute.Tensor,
+          k: I, first: I, workers: I):
+    """Generate the initial closed contact tubes."""
+    tid = first+128*cute.arch.block_idx()[0]+cute.arch.thread_idx()[0]
+    for v in range(tid, cute.size(masses), workers*128):
+        i, j = v//k, v%k
+        s = _strand_id(limits, i)
+        start, end = I(limits[3*s])*k, (I(limits[3*s+1])-1)*k
+        radius = limits[3*s+2]
+        for axis in cutlass.range_constexpr(3):
+            ring[3*v+axis] = 0.98*radius*basis[3*j+axis]
+        masses[v] = S(props[15*i]/F(k))
+        flags[v] = I(props[15*i+5] == 0.0)
+        thickness[v] = S(0.02*radius)
+        # Two unused fan corners per preceding strand.
+        row = 6*(v-2*s)
+        if v < end:
+            b = i*k+(j+1)%k
+            faces[row], faces[row+1], faces[row+2] = v, b, b+k
+            faces[row+3], faces[row+4], faces[row+5] = v, b+k, v+k
+        elif j < k-2:
+            faces[row], faces[row+1], faces[row+2] = start, start+j+2, start+j+1
+            faces[row+3], faces[row+4], faces[row+5] = end, end+j+1, end+j+2
+
+
 @cute.jit
 def _edge(col, trial, props, rest, status, i, e, side, lane, length):
     left, v, u, mid = _segment(trial, e, status)
@@ -535,6 +584,8 @@ def _record(nodes: cute.Tensor, output: cute.Tensor, clock: cute.Tensor, initial
             _write(output, 3 * (frame * n + i), _read(nodes, 18 * i))
 
 
+section_load = worker_kernel(_section_load, 128)
+tube = worker_kernel(_tube, 128)
 assemble = worker_kernel(_assemble, 64, (False,), (True,))
 retract = worker_kernel(_retract, 64, (False,), (True,))
 predict = worker_kernel(_predict, 128)
@@ -551,15 +602,14 @@ record = worker_kernel(_record, 128)
 
 
 def aot_exports():
-    return kernel_exports("solver_rod_kernels", assemble, retract, predict, fit, commit, latch,
-                          motion, caps, rows, pair_rows, accept, feedback, record)
+    return kernel_exports("solver_rod_kernels", section_load, tube, assemble, retract, predict, fit, commit, latch, motion, caps, rows, pair_rows, accept, feedback, record)
 
 
 def aot_arguments(function, choices):
     def layout(name):
-        if name in {"layout", "status", "contact", "clock", "count", "columns"}:
+        if name in {"faces", "flags", "source", "changed", "groups", "parent", "bands", "layout", "status", "contact", "clock", "count", "columns"}:
             return 1, "i"
-        if name in {"target", "force", "q", "velocity", "gravity", "anchor", "delta", "cap",
+        if name in {"masses", "thickness", "target", "force", "q", "velocity", "gravity", "anchor", "delta", "cap",
                     "packed", "unit", "output", "coeffs"} or (name == "work" and choices[0]):
             return 1, "f"
         return 1, "d"

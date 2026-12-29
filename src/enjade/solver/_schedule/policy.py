@@ -29,6 +29,75 @@ class MeshBudget:
     def share(self):
         return max(1, self.blocks // self.concurrent)
 
+    def capture_span(self, connections: int) -> int:
+        """Group worlds sharing submission queues into the same step graph.
+
+        pre: self.concurrent >= 1 and connections >= 1
+        post: 1 <= _ <= self.concurrent
+        post: 2 * self.concurrent > connections or _ == 1
+        """
+        # Independent launches need headroom for internal graph parallelism.
+        # Pair adjacent worlds at saturation. Beyond one wave, keep each
+        # wave together so that launches do not contend for the same queues.
+        if self.concurrent <= connections // 2:
+            return 1
+        if self.concurrent <= connections:
+            return min(2, self.concurrent)
+        return connections
+
+    @staticmethod
+    def topology_capacity(used: int, capacity: int = 0) -> int:
+        """Retain a live allocation, otherwise reserve a warp-aligned growth span.
+
+        pre: used >= 0 and capacity >= 0
+        post: _ >= used and _ >= capacity
+        post: used > capacity or _ == capacity
+        post: used <= capacity or _ % 32 == 0
+        """
+        if used <= capacity:
+            return capacity
+        return ((used + min(65536, max(32, used // 4)) + 31) // 32) * 32
+
+    @staticmethod
+    def fem_slots(vertices: int, corners: int) -> int:
+        """At complete separation each corner owns exactly one vertex.
+
+        pre: 0 <= vertices <= corners
+        post: _ >= 0 and _ + vertices == corners
+        """
+        return corners - vertices
+
+    @staticmethod
+    def fem_surface(cells: int, solid: bool) -> tuple[int, int]:
+        """Maximum exposed faces and edges when all elements separate."""
+        return (4*cells, 6*cells) if solid else (cells, 3*cells)
+
+    @staticmethod
+    def material_capacity(nodes: int, corners: int) -> int:
+        """Every corner has at most four peers. Isolated nodes need a diagonal."""
+        return nodes + 4*corners
+
+    @staticmethod
+    def fractured_features(dofs: int, corners: int, faces: int, edges: int, pairs: int, vertices: int) -> int:
+        """Exposure of coincident material vertices after a tet split.
+
+        pre: min(dofs, corners, faces, edges) >= 0 and pairs >= vertices > 0
+        post: _ >= max(dofs, corners, dofs // 3 + faces + edges)
+        """
+        return max(dofs, corners, (dofs // 3 + faces + edges) * pairs // vertices)
+
+    @staticmethod
+    def grid_nodes(particles: int, available: int, capacity: int | None) -> int:
+        """Two cell centers along each axis share three grid nodes.
+
+        pre: particles > 0 and available > 0 and (capacity is None or capacity > 0)
+        post: 0 < _ <= available and _ <= 27 * particles
+        post: capacity is None or _ <= capacity
+        post: _ == available or _ == capacity or _ == 27 * particles
+        """
+        limit = min(available, 27 * particles)
+        return limit if capacity is None else min(limit, capacity)
+
     @staticmethod
     def topology_blocks(world):
         # Model.add_mpm masks out the whole grid prefix. Growing the grid
@@ -168,10 +237,10 @@ class MeshBudget:
         return blocks, work <= 256 and 2 * columns * 4 <= shared_bytes
 
     @staticmethod
-    def grid_storage(m, bodies, columns, contacts, planes, parts=2):
+    def grid_storage(m, fem_count, bodies, columns, contacts, planes, parts=2):
         """BSR capacity, adjacency bit shape and packed words per MPM grid row."""
         size = m.nodes
-        tail = m.fem_count + parts * bodies
+        tail = fem_count + parts * bodies
         if not tail:
             return (14 * size if planes else 1), (1, 1), 0
         nodes = size + tail
@@ -181,7 +250,7 @@ class MeshBudget:
         per_contact = 16 if parts == 4 or m.skin_count else (10 if bodies else 7)
         capacity = min(
             nodes * nodes,
-            27 * size + m.fem_count + columns
+            27 * size + fem_count + columns
             + (parts * bodies) ** 2 + per_contact**2 * contacts,
         )
         words = (nodes + 31) // 32
@@ -189,8 +258,9 @@ class MeshBudget:
             return capacity, (nodes, words), 0
         # Grid rows see a 27-neighbour stencil plus all non-grid columns.
         # Bound both halves of the symmetric BSR.
-        grid_words = (27 + tail + 31) // 32
-        capacity = min(capacity, (27 + tail) * size + tail * nodes)
+        span = 27 + tail
+        grid_words = (span + 31) // 32
+        capacity = min(capacity, span * size + tail * nodes)
         return capacity, (1, size * grid_words + tail * words), grid_words
 
     @staticmethod
@@ -205,11 +275,9 @@ class MeshBudget:
 
     @staticmethod
     def needs_grid_preclip(model):
-        """Velocity-field separation and analytic contact precede mesh DAT."""
+        """Clip analytic contacts before mesh DAT."""
         m = model.mpm
-        return m is not None and (
-            m.fields > 1 or (m.settings.local_dat and bool(len(model.planes) or model.bodies))
-        )
+        return m is not None and m.settings.local_dat and bool(len(model.planes) or model.bodies)
 
     @classmethod
     def standalone_grid_limits(cls, model):
@@ -247,7 +315,7 @@ class MeshBudget:
         """Amortize the sort and cell scan only for dense particle grids."""
         cfg = m.settings
         particles = len(m.x)
-        cells = m.fields * (cfg.nodes - 1) ** 3
+        cells = (cfg.nodes - 1) ** 3
         return particles >= 4 * m.occupied_bins and cells <= 4 * particles
 
     @property

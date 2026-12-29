@@ -45,6 +45,11 @@ class Refinement:
                 r.rhs.as_cute(2),
                 1.0 / a.initial_dt**2,
             )
+        self.bind_force()
+
+    def bind_force(self):
+        a, g = self.solver.assembly, self.solver.integration
+        native = programs().solver.refinement
         self.force = None
         if a.data.nt:
             self.force = gpu.BoundLaunch(

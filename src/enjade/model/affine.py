@@ -273,7 +273,7 @@ def energy(*args):
         _energy(*args[:-1]).launch(grid=[cute.ceil_div(cute.size(a.State, mode=[0]), 32), 1, 1], block=[32, 1, 1], stream=a.stream)
 
 @cute.kernel
-def _initialize_affine(initial_pose: cute.Tensor, initial_twist: cute.Tensor, committed: cute.Tensor, prior: cute.Tensor, trial: cute.Tensor, anchor: cute.Tensor, target: cute.Tensor, inertia: cute.Tensor, motion: cute.Tensor, velocity: cute.Tensor, basis: cute.Tensor, factor: cute.Tensor, ranges: cute.Tensor, chunks: cute.Tensor, integers: cute.Tensor):
+def _initialize_affine(initial_pose: cute.Tensor, initial_twist: cute.Tensor, committed: cute.Tensor, prior: cute.Tensor, trial: cute.Tensor, anchor: cute.Tensor, target: cute.Tensor, inertia: cute.Tensor, motion: cute.Tensor, velocity: cute.Tensor, basis: cute.Tensor, factor: cute.Tensor, ranges: cute.Tensor, chunks: cute.Tensor):
     block = cute.arch.block_idx()[0]
     task = block * 32 + cute.arch.thread_idx()[0]
     body_count = cute.size(initial_pose, mode=[1])
@@ -314,9 +314,7 @@ def _initialize_affine(initial_pose: cute.Tensor, initial_twist: cute.Tensor, co
                 cutlass.Int32(ranges[body]), cutlass.Int32(ranges[body + 1]), 1
             ):
                 chunks[at, 0] = body
-                soft_n = cutlass.Int32(integers[0, Field.soft_vertex_count])
-                chunks[at, 1] = soft_n + at
-                chunks[at, 2] = soft_n + at + 1
+                chunks[at, 1] = at
 
 
 
@@ -420,7 +418,7 @@ def aot_arguments(function, choices):
     integers = {"ranges", "chunks", "integers", "mode_tensor", "status", "diagnostic"}
     ranks = iter({
         "energy": (2, 2, 2, 1, 2, 3, 3),
-        "initialize_affine": (3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 2, 1, 2, 2),
+        "initialize_affine": (3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 2, 1, 2),
         "state": (3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 4, 2, 3, 2, 2, 2, 2, 3, 2),
     }[function.__name__])
 

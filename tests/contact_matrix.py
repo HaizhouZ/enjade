@@ -116,8 +116,7 @@ def geometry(ids):
     disk = branch(support, "disks[side] != 0")
     assert ast.unparse(axial.value) == "abs(point[2])" and axial.lineno < disk.body[0].lineno
     assert "half[side] * axial" in map(ast.unparse, nodes(support, ast.BinOp))
-    assert not any(n.name in {"_support_distance", "_clear_hull"} for module in ("contact/geometry", "model/opening")
-                   for n in nodes(source(module), ast.FunctionDef))
+    assert not any(n.name in {"_support_distance", "_clear_hull"} for n in nodes(source("contact/geometry"), ast.FunctionDef))
     for dofs in (6, 12):
         fn = distance
         if dofs == 12:
@@ -243,26 +242,21 @@ def contacts():
         ast.unparse(a) for a in nodes(mixed, ast.Attribute)}
     flow = source("solver/stflip", "_FlowKernels._bind_solid")
     assert "_boundary_mesh" in calls(flow)
-    assert {"particle_shells", "_primitive_surface"} <= set(calls(source("solver/stflip", "_boundary_mesh")))
+    assert "_fixed_wall" in calls(source("solver/stflip", "_FlowKernels.__init__"))
+    assert "_primitive_surface" in calls(source("solver/stflip", "_fixed_wall"))
+    wall = source("solver/stflip", "_boundary_mesh")
+    assert "particle_shells" in calls(wall)
+    assert not {"_fixed_wall", "_primitive_surface", "gpu.host_array", "gpu.tensor"} & set(calls(wall) + calls(flow))
     shared = source("model/modeling", "SceneCfg._shared_mpm")
     rejects(shared, "obj.settings is not None and obj.settings != settings")
     rejects(source("model/modeling", "SceneCfg.to_model"), "any(f.settings != fluid.settings for f in flows)")
     prefix = branch(branch(shared, "points"), "exposed")
-    assert {"points.insert", "skin_fields.insert"} <= set(calls(prefix))
-    assert "particles.point_ids" in map(ast.unparse, nodes(prefix, ast.Attribute))
-    # A display/contact mesh may retire without changing material mechanics.
-    adapter = source("model/mpm_skin", "replace_proxies")
-    assert {"_owners", "VertexTransfer"} <= set(calls(adapter))
-    assert not {"split", "_cap", "cut_ligament"} & set(calls(adapter))
-    damage = source("model/damage", "Damage")
-    resident = source("model/mpm_ligament", "enable_contact_fracture")
-    assert "commit" in calls(resident)
-    assert "bind_material_load" in calls(source("solver/_schedule/execution", "Execution.bind_frames"))
-    assert not {"numpy", "item"} & {n.attr for n in nodes(source("solver/mpm_grid", "bind_material_load"), ast.Attribute)}
-    assert "w.contact_snapshot" in calls(source("solver/mpm_grid", "bind_material_load"))
-    assert not {"skin_count", "skin_labels", "point_ids", "particle_contacts"} & {
-        n.attr for n in nodes(damage, ast.Attribute)
-    }
+    assert "points.insert" in calls(prefix)
+    assert "particles._point_ids" in map(ast.unparse, nodes(prefix, ast.Attribute))
+    for operation in (source("model/particles", "MPMAlgo.particle_sample_map"), source("solver/stflip", "particle_shells")):
+        assert not {"numpy", "host_array", "point_ids", "skin_ranges"} & {
+            a.attr for a in nodes(operation, ast.Attribute)
+        }, operation.name
     point = source("solver/dual_state_step", "DualStateSolve._bind_transitions")
     rejects(point, "not w.model.soft_vertex_count or (moving and (not joint_dat))")
     rejects(point, "(w.model.analytic_collision and not joint_dat) or (w.model.data.dat_group is not None and w.model.mpm is None)")
@@ -284,20 +278,10 @@ def contacts():
         assert pairs[a, b] == pairs[b, a], (a, b)
         yield "contact", a, b, pairs[a, b]
     shared = branch(source("model/scene", "Model.collision_surfaces"),
-                    "m is not None and not m.fem_count and not self.bodies and m.fragment_count == 1 and m.ligament is None")
+                    "m is not None and not m.fem_count and not self.bodies")
     assert ast.unparse(shared) == "return (self.surface_triangles[:0], self.surface_edges[:0])"
-    contact = source("solver/mpm_transfer", "_field_contact")
-    assert "a.labels[p] != a.labels[q]" in map(ast.unparse, nodes(contact, ast.Compare))
-    assert "_sample_id" in calls(contact)
-    transfer = source("solver/mpm_transfer", "_transfer")
-    for stage, kernel in (("== 1", "_index"), ("in (2, 3)", "_field_contact")):
-        path = branch(transfer, f"cutlass.const_expr(stage {stage})")
-        # Only the first arm belongs to this stage, not the following elifs.
-        assert kernel in calls(branch(path.body[0], "_sample_id(a, p) >= 0"))
-    recovery = branch(transfer, "cutlass.const_expr(stage == 14)")
-    assert "_field_contact" in calls(branch(recovery, "penetrations[sample] != 0"))
     for a, b in product(("particles", "skin"), repeat=2):
-        yield "separate-fields", a, b, "particle-contact" if a == b == "particles" else "grid"
+        assert pairs[a, b] == "shared-grid"
 
 
 def profile(left, right, rounds):
@@ -444,7 +428,8 @@ def materials():
     # product here before collapsing equivalent layouts for frame dispatch.
     rod = source("model/cosserat", "CosseratMaterial")
     yields = {n.target.id for n in rod.body if isinstance(n, ast.AnnAssign) and n.target.id.startswith("yield_")}
-    packed = source("solver/rod", "RodState.__init__")
+    assert "_properties" in calls(source("solver/rod", "RodState.__init__"))
+    packed = source("solver/rod", "_properties")
     assert yields == {n.attr for n in nodes(packed, ast.Attribute) if n.attr.startswith("yield_")}
     assert yields == {"yield_strain", "yield_twist", "yield_curvature"}
     plastic = source("model/materials", "Plasticity")
@@ -455,11 +440,6 @@ def materials():
     rejects(settings, "model.plasticity.fiber_yield is not None and len(model.data.tet_indices)")
     rejects(settings, "model.plasticity.yield_stress is not None and not len(model.data.tet_indices)")
     assert "j2_return" in calls(branch(source("assembly/local", "plastic_metric"), "yield_stress > 0"))
-    score = source("model/cut_geometry", "fracture_score")
-    rejects(score, "(critical_strain is None) == (plastic_limit is None)")
-    rejects(branch(score, "plastic_limit is not None"), "alpha is None")
-    for domain in ("mpm", "fem"):
-        assert "fracture_score" in calls(source(f"model/{domain}_cut", "plan_fracture"))
     assert "ShellMaterial" in map(ast.unparse, source("model/fiberic_fem", "FibericFEM").bases)
     for geometry, law, bend, rod_flags in product(("shell", "fiberic_fem", "bonded", "tet", "shell+tet"),
                                                 ("elastic", "strain", "fiber_yield", "J2"), BITS,
@@ -477,13 +457,10 @@ def materials():
     exposed = branch(validate, "particle_contacts or ids is not None")
     rejects(exposed, "self.settings.continuous_embedding is False")
     assert not {"material", "regions", "is_plastic"} & {n.attr for n in nodes(validate, ast.Attribute)}
-    assert ast.unparse(branch(source("model/particles", "MPMAlgo.point_fields"),
-                              "self.point_count and self.fields > 1")) == "return self.sample_labels[:self.point_count]"
-    for owner, test in (("SparseTransfer", "m.point_fields is not None and cfg.particle_radius_ratio"),
-                        ("GridLimits", "labels is not None")):
-        init = source("solver/mpm_grid", owner + ".__init__")
-        assert "m.point_fields" in map(ast.unparse, nodes(init, ast.Attribute))
-        assert "gpu.empty" in calls(branch(init, test))
+    for kernel in ("_scatter", "_gather", "_surface"):
+        assert not {"labels", "fields", "skin"} & {
+            n.attr for n in nodes(source("solver/mpm_transfer", kernel), ast.Attribute)
+        }
     # Each law may occur in multiple regions. Project their union onto the packed layout.
     for regions, continuous in product(product(("", "points", "skin", "points+skin"), repeat=1 + len(laws)), BITS):
         layout = set(filter(None, "+".join(regions).split("+")))
@@ -491,97 +468,33 @@ def materials():
         yield "material", *zip(["MPMMaterial", *laws], regions), continuous, "rejected" if blocked else "+".join(sorted(layout))
 
 
-def openings(planners):
-    # Check the actual path from each planner to the event-time sweep. No
-    # exemption list: every solid contact representation must have a route.
-    fem, mpm, rod = "model/fem_cut", "model/mpm_cut", "solver/rod"
-    for module, path, required in (
-        (fem, "plan_tear", {"_edge_tear", "_try_crack"}), (fem, "_edge_tear", {"_try_crack"}),
-        (fem, "plan_fracture", {"_try_crack"}), (fem, "_try_crack", {"plan_cut"}),
-        (rod, "RodState._plan_fracture", {"self._plan_cut"}),
-        (rod, "RodState._plan_cut", {"self._check_cut_opening"}),
-        (mpm, "plan_fracture", {"plan_cut"}), (mpm, "plan_cut", {"_particle_opening", "replace_proxies"}),
-        (fem, "plan_cut", {"TopologyChange", "_opening_offset", "support_planes"}),
-        (fem, "_opening_offset", {"plane_translation"}),
-        (rod, "RodState._check_cut_opening", {"plane_translation"}),
-        ("model/mpm_skin", "replace_proxies", {"VertexTransfer"}),
-    ):
-        fn = source(module, path)
-        assert required <= set(calls(fn)), (path, required - set(calls(fn)))
-        assert not any(n.attr == "analytic_collision" for n in nodes(fn, ast.Attribute)), path
-
-    # All layouts submit the actual remeshed samples to the solver before publication.
-    for module, path in ((fem, "plan_cut"), (mpm, "plan_cut"), (rod, "RodState._plan_cut")):
-        plan = source(module, path)
-        assert {"opening_gap", "TopologyChange"} <= set(calls(plan))
-    migrate = source("model/topology_change", "commit.migrate")
-    assert "sim._open_vertices" in calls(branch(migrate, "change.gap and change.vertices is not None"))
-    query = source("solver/runtime", "Simulation._open_vertices")
-    assert {"dat.advance", "OpeningConflict", "dat.iteration.Next.numpy"} <= set(calls(query))
-    assert "dat.advance(True, prescribed=True)" in map(ast.unparse, nodes(query, ast.Call))
-    assert "advance" in calls(source("contact/accd", "point_triangle"))
-    points = source(mpm, "_particle_opening")
-    assert "plane_translation" in calls(points)
-    assert "_check_fragment_sweeps" in calls(points)
-    layouts = {"fem": ("shell", "tet"), "rod": ("rod",), "mpm": ("points", "skin", "points+skin")}
-    for domain, op in planners:
-        for layout, obstacle in product(layouts[domain], (*SHAPES, "shell", "tet", "rod", "skin", "points", "plane")):
-            if layout == "tet" and op == "tear":
-                continue  # plan_tear rejects solid regions before opening.
-            route = "dat.advance"
-            if domain == "mpm" and obstacle == "points":
-                route += "+_check_fragment_sweeps"
-            yield "opening", layout, op, obstacle, route
-
-
 def topology(frames):
-    apply = source("model/topology", "Topology._apply")
-    plan = source("solver/world", "World._plan_topology")
-    rejects(apply, "material not in ('mpm', 'fem', 'rod') or material not in counts")
-    planners = {}
-    rod, = (n for n in apply.body if isinstance(n, ast.If) and "world._plan_topology" in calls(n))
-    assert ast.unparse(rod.test) == "material == 'rod'" and "world._plan_topology" in calls(rod.orelse[0])
-    assert "rod._plan_fracture" in calls(rod)
-    planners["rod", "fracture"] = "_plan_fracture"
-    for domain, path in (("mpm", branch(plan, "material == 'mpm'")),
-                         ("fem", branch(plan, "material == 'mpm'", False))):
-        table, = nodes(path, ast.Dict)
-        for key, value in zip(table.keys, table.values, strict=True):
-            assert value.value.id.removesuffix("_cut") == domain
-            pair = domain, ast.literal_eval(key)
-            assert pair not in planners, pair
-            planners[pair] = value.attr
-            source(f"model/{domain}_cut", value.attr)
-    for op in ("tear", "fracture"):
-        fn = source("model/topology", "Topology." + op)
-        call, = (n for n in nodes(fn, ast.Call) if ast.unparse(n.func).endswith("._apply"))
-        assert ast.literal_eval(call.args[0]) == op
-    expected = {"rod": {"fracture": "_plan_fracture"},
-                "fem": {"tear": "plan_tear", "fracture": "plan_fracture"},
-                "mpm": {"fracture": "plan_fracture"}}
-    assert planners == {(k, op): v for k, ops in expected.items() for op, v in ops.items()}, planners
-    yield from openings(planners)
-    commit = source("model/topology_change", "commit")
-    assert "sim.replace_world" in calls(commit)
-    assert {"restore_coupling", "copy_material_block"} <= set(calls(source("contact/remap", "restore_edit")))
-    assert "restore_edit" in calls(source("model/topology_change", "commit.migrate"))
+    runtime = source("solver/runtime", "Simulation.step")
+    device_updates = [source("model/fem_topology", "FEMTopology.__init__.update")]
+    material = source("assembly/plan", "MaterialPlanAlgo.__init__")
+    device_updates.extend(f for f in nodes(material, ast.FunctionDef) if f is not material)
+    for frame in (*device_updates, source("model/fem_topology", "bind_surface.publish"),
+                  runtime, source("solver/rod", "CudaRod.step"), source("solver/stflip", "STFLIP.step"),
+                  source(MATERIALS, "advance_frame")):
+        assert not {c.split(".")[-1] for c in calls(frame)} & {
+            "_bind_geometry", "_solver_update", "_commit_topology", "_stage_topology",
+            "_advance_damage", "_sample_damage", "_plan_topology", "_open_vertices",
+        }
+        reads = [c for c in calls(frame) if c.endswith((".numpy", ".item"))]
+        assert reads == (["self._status.numpy"] if frame is runtime else [])
+    assert "advance" in calls(source("contact/accd", "point_triangle"))
     assert {"_project_pair", "triangle_projection", "segment_projection"} <= set(calls(source("contact/dat_refine", "_prepare_geometry")))
     for kernel in ("_particle_feedback", "_material"):
         assert "_spin" in calls(source("solver/stflip_coupling", kernel))
     counts, = nodes(source("model/scene", "Model.topology"), ast.Dict)
     domains = tuple(map(ast.literal_eval, counts.keys))
     assert domains == ("fem", "rod", "mpm", "fluid", "body", "joint", "plane")
-    rejects(source("model/topology", "Topology.tear"), "material != 'fem'")
-    rejects(source("model/fem_cut", "plan_tear"), "region.solid")
-    rejects(source("model/fem_cut", "mesh_region"),
-            "solid and (host_array(d.tri_materials).any() or host_array(d.edge_bending_properties).any())")
-    locked = branch(branch(apply, "world.flow is not None"), "not world.flow.settings.dynamic_topology")
-    assert calls(locked) == ["RuntimeError"]
-    migrate = source("model/topology_change", "commit.migrate")
-    assert "bind_rod" in calls(branch(migrate, "managed"))
-    assert "old.bonds._stage_topology" in calls(branch(migrate, "old.bonds is not None"))
-    assert calls(branch(migrate, "old.flow is not None"))[:2] == ["old.flow._stage_topology", "bind_checkpoint"]
-
+    region = source("model/fem_topology", "mesh_region")
+    check = branch(region, "solid")
+    assert {"d.tri_materials", "d.edge_bending_properties"} <= set(map(ast.unparse, nodes(check, ast.Attribute)))
+    assert "validate_into" in calls(check)
+    rejects(region, "mixed")
+    rejects(region, "missing")
     # Inspect each independent feedback launch. An elif here silently drops a second material.
     feedback = source("solver/stflip", "_FlowKernels._bind_feedback")
     responses = {}
@@ -590,8 +503,11 @@ def topology(frames):
             responses[ast.unparse(n.test)] = {a.attr for a in nodes(n, ast.Attribute) if ast.unparse(a.value) == "kernels"}
     assert responses == {"m is not None and self.shell_count": {"particle_feedback"},
                          "m is not None and m.skin_count": {"material"},
-                         "self.world.model.soft_vertex_count": {"feedback"},
+                         "fem.stop > fem.start": {"feedback"},
                          "self.affine is not None": {"affine", "rigid"}}
+    assert "self.world.model.material_slice" in calls(feedback)
+    assert {"Field.particle_mass", "Field.particle_flags"} <= {
+        ast.unparse(a) for a in nodes(branch(feedback, "fem.stop > fem.start"), ast.Attribute)}
     assert "programs().model.mpm_solver.embedding" in calls(branch(feedback, "m is not None and m.skin_count"))
     assert "self.rod.feedback" in calls(source("solver/stflip", "_FlowKernels._feedback"))
     alloc = source("solver/stflip", "_FlowKernels._allocate_grid")
@@ -610,7 +526,6 @@ def topology(frames):
         if isinstance(n, ast.If):
             coupled.setdefault(ast.unparse(n.test), set()).update(
                 a.attr for a in nodes(n, ast.Attribute) if ast.unparse(a.value) == "coupling")
-    operations = sorted({op for _, op in planners})
     modes = [("off", False, False), *product(("single", "fixed", "adaptive"), BITS, BITS)]
     for fem, rod, mpm, (mode, editable, conservative), body, joint, plane in product(
             ("", "shell", "bonded", "tet", "shell+tet"), BITS, ("", "points", "skin", "points+skin"),
@@ -640,13 +555,9 @@ def topology(frames):
                     actual.update(coupled[f"self.{field} is not None"])
             assert required == actual, scene
         yield "scene", *scene, *route
-        for domain, op in product(domains, operations):
-            target = planners.get((domain, op))
-            if not present[domain] or (fluid and not editable):
-                target = None
-            if domain == "fem" and (fem == "shell+tet" or fem == "tet" and op == "tear"):
-                target = None
-            yield "topology", *scene, domain, op, target or "unsupported"
+        for domain in domains:
+            supported = domain == "fem" and present[domain] and fem != "shell+tet"
+            yield "topology", *scene, domain, "corner partition", "internal" if supported else "unsupported"
 
 
 def audit():
@@ -664,14 +575,7 @@ def audit():
         if row[0] == "frame":
             frames[row[1:3]] = row[3:]
         yield row
-    for row in topology(frames):
-        if row[0] == "opening" and row[3] in SHAPES[1:]:
-            _, layout, op, shape, route = row
-            samples = ("point",) if layout in ("points", "skin", "points+skin") else ("triangle",)
-            for dofs, feature in product((6, 12), samples):
-                yield (*row, dofs, feature, distances[dofs, shape, feature])
-        else:
-            yield row
+    yield from topology(frames)
 
 
 if __name__ == "__main__":

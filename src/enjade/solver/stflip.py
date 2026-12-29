@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from copy import copy
 from dataclasses import dataclass
 from functools import partial
 from types import SimpleNamespace
@@ -161,13 +162,26 @@ def _primitive_surface(shape, spacing):
     return points @ shape.rotation.T + shape.translation, faces
 
 
-def _boundary_mesh(model, settings, particles):
-    """Append fluid-only witnesses after the original solid vertex IDs."""
-    points, owners = [], []
-    solid = gpu.host_array(model.collision_surfaces()[0] if model.analytic_collision else model.surface_triangles)
-    # Analytic broadphase uses (i, i, i) proxies. Fluid CCD uses the tessellation below.
-    faces = [solid[solid[:, 0] != solid[:, 1]] if model.analytic_collision else solid]
-    offset = len(model.rest)
+def particle_shells(model, offset, budget, template, local, owner, faces):
+    """Build the octahedra directly from the live MPM contact radii."""
+    from enjade.model.mesh import arange
+
+    m = model.mpm
+    n = m.point_count
+    ids = arange(n) if m._point_ids is None else m._point_ids
+    radius = model.data.collision_thickness[model.material_slice("points")]
+    programs().solver.stflip_coupling.shells(
+        radius.cute_flat, ids.cute_flat, template.cute_flat, local.cute_flat,
+        owner.cute_flat, faces.cute_flat, offset, budget.workers(n), gpu.current_stream().native_handle,
+    )
+
+
+def _fixed_wall(w, settings):
+    """Tessellate fixed local surfaces and upload inertia data once per flow."""
+    model = w.model
+
+    points, owners, faces = [], [], []
+    offset = 0
 
     def append(vertices, triangles, owner):
         nonlocal offset
@@ -194,28 +208,89 @@ def _boundary_mesh(model, settings, particles):
         v = np.cross(n, u)
         origin = center + n * (plane[3] / scale - center @ n)
         append(origin + extent * np.array([-u-v, u-v, u+v, v-u]), [[0, 1, 2], [0, 2, 3]], -1)
-    m = model.mpm
-    if particles:
-        from enjade.model.particles import particle_shells
+    # Only the fixed analytic tessellation is host data. Moving solid
+    # triangles and MPM witnesses stay on the device across a wall edit.
+    local = np.vstack(points).astype(np.float32) if points else np.empty((0, 3), np.float32)
+    added = np.concatenate(owners).astype(np.int32) if points else np.empty(0, np.int32)
+    surface = np.vstack(faces).astype(np.int32) if faces else np.empty((0, 3), np.int32)
+    inverse = weights = None
+    if any(b.mode == "dynamic" for b in model.bodies):
+        native = len(model.rest) - model.soft_vertex_count
+        weights = np.zeros((native + len(added), 4), np.float32)
+        first = 0
+        for i, body in enumerate(model.bodies):
+            rows = np.arange(first, first + body.slot_count)
+            first += body.slot_count
+            if body.mode != "dynamic":
+                continue
+            moment = np.eye(3) * np.trace(body.inertia) * 0.5 - body.inertia
+            coords = body.solver_coordinates
+            if len(added):
+                coords = np.vstack((coords, local[added == i]))
+                rows = np.r_[rows, native + np.flatnonzero(added == i)]
+            weights[rows, 0] = 1 / body.mass
+            if w.body_dofs == 12:
+                weights[rows, 1:] = coords @ np.linalg.inv(moment)
+            else:
+                weights[rows, 1:] = coords
+        if w.body_dofs == 6:
+            inverse = gpu.tensor(np.array([
+                np.linalg.inv(body.inertia) if body.mode == "dynamic" else np.zeros((3, 3))
+                for body in model.bodies], np.float32))
+        weights = gpu.tensor(weights)
+    template = None
+    if model.mpm is not None and model.mpm.settings.particle_radius_ratio:
+        template = gpu.tensor([[0, 1, 2], [1, 3, 2], [3, 4, 2], [4, 0, 2],
+                               [1, 0, 5], [3, 1, 5], [4, 3, 5], [0, 4, 5]], dtype=gpu.int32)
+    return SimpleNamespace(points=gpu.tensor(local), owners=gpu.tensor(added), faces=gpu.tensor(surface),
+                           weights=weights, inverse=inverse, template=template)
 
-        ids = np.arange(len(m.x)) if m.point_ids is None else m.point_ids
-        shell, tri = particle_shells(gpu.host_array(model.data.collision_thickness[model.material_slice("points")]))
-        append(shell, tri, np.repeat(-2 - ids, 6))
-    return (np.vstack(points).astype(np.float32), np.concatenate(owners).astype(np.int32),
-            np.vstack(faces).astype(np.int32))
+
+def _boundary_mesh(w, fixed, particles, rows):
+    """Rebase fixed indices and append MPM shells in the active device views."""
+    from enjade.model.mesh import offset_indices, tensor
+
+    model = w.model
+    local, faces = fixed.points, fixed.faces
+    start = w.n
+    end = start + len(local)
+    nv = end + 6*particles
+    owner = rows("owner", (nv,), gpu.int32)
+    if model.bodies:
+        owner[:start].copy_(tensor(model.data.vertex_body, gpu.int32))
+    else:
+        owner[:start].fill_(-1)
+    owner[start:end].copy_(fixed.owners)
+    affine = None
+    if fixed.weights is not None:
+        affine = rows("affine", (nv, 4)).zero_()
+        affine[model.soft_vertex_count:end].copy_(fixed.weights)
+    native = tensor(model.collision_triangles(), gpu.int32)
+    if not len(faces) and not particles:
+        return local, owner, native, affine
+    k = len(native) + len(faces)
+    tri = rows("tri", (k + 8*particles, 3), gpu.int32)
+    tri[:len(native)].copy_(native)
+    if len(faces):
+        tri[len(native):k].copy_(offset_indices(faces, start))
+    points = local
+    if particles:
+        points = rows("points", (nv-start, 3))
+        points[:len(local)].copy_(local)
+        particle_shells(model, end, w.mesh_budget, fixed.template, points[len(local):], owner[end:], tri[k:])
+    return points, owner, tri, affine
 
 
 class _FlowKernels(ABC, Generic[Rod]):
     """Shared MAC grid storage and bound device operations."""
 
     _bound: bool
+    storage: list[gpu.Tensor]
     world: World[gpu.Tensor] | None
 
     @abstractmethod
     def _current(self) -> bool: ...
 
-    @abstractmethod
-    def _rebind(self, owner): ...
 
     def __init__(self, x, v, settings, world: World[gpu.Tensor] | None, rod: Rod | None, controller=None):
         self.settings = s = settings
@@ -245,13 +320,24 @@ class _FlowKernels(ABC, Generic[Rod]):
         self.initial = (self.x.clone(), self.v.clone())
         self._access = world._access if world is not None else StreamOrder()
         self._access.acquire()
+        self._wall: dict[str, tuple[gpu.Tensor, gpu.Tensor]] = {}
+        self._fixed = _fixed_wall(world, s) if world is not None and (
+            world.has_solid or len(world.model.planes)) else None
+        self._tree = None
         self._bind_solid(world)
         self._allocate_grid(world)
         self.checkpoint = None
-        self.initial_flow: tuple[gpu.Tensor, ...] | None = None
 
-    def _bind_solid(self, w: World[gpu.Tensor] | None):
-        s, rod = self.settings, self.rod
+    def _wall_rows(self, key, shape, dtype=gpu.float32, *, undo=None):
+        from .lifecycle import topology_view
+
+        if not self.settings.dynamic_topology:
+            return gpu.empty(shape, dtype=dtype)
+        return topology_view(self._wall, key, shape, dtype, undo=undo)
+
+    def _bind_solid(self, w: World[gpu.Tensor] | None, undo=None):
+        self._wall = self._wall.copy()
+        rows = partial(self._wall_rows, undo=undo)
         self.solid = None
         self.world = None
         self.affine = None
@@ -262,69 +348,36 @@ class _FlowKernels(ABC, Generic[Rod]):
         model = w.model
         m = model.mpm
         if m is not None and m.skin_count:
-            # Trial and accepted impulses use the current geometry. Separate
-            # scratch keeps the accepted solid embedding intact for damage.
-            self.skin_ids = gpu.empty((m.skin_count, 4), dtype=gpu.int32)
-            self.skin_weights = gpu.empty((m.skin_count, 4))
-            self.skin_grid = gpu.empty(7 * len(m.grid_mass))
+            # Use scratch to keep the accepted solid embedding intact.
+            self.skin_ids = self._wall_rows("skin_ids", (m.skin_count, 4), gpu.int32)
+            self.skin_weights = self._wall_rows("skin_weights", (m.skin_count, 4))
+            self.skin_grid = self._wall_rows("skin_grid", (7 * len(m.grid_mass),))
             self.skin_points = m.particle_sample_map()
         self.world = w
         self.now = w.position_data
         self.tri = model.surface_triangles
+        assert w.mesh_budget is not None
         start = len(self.now)
         self.shell_count = m.point_count if m is not None and m.settings.particle_radius_ratio else 0
-        extra = model.analytic_collision or len(model.planes) or self.shell_count
-        if extra or any(b.mode == "dynamic" for b in model.bodies):
-            owners = (gpu.host_array(model.data.vertex_body) if model.bodies
-                      else np.full(start, -1, np.int32))
-            if extra:
-                local, added, faces = _boundary_mesh(model, s, self.shell_count)
-                owners = np.concatenate((owners, added))
-                self.tri = gpu.tensor(faces)
-                self.now = gpu.empty((len(owners), 3))
-            self.owner = gpu.tensor(owners)
-            if extra:
-                assert w.mesh_budget is not None
+        assert self._fixed is not None
+        self.inverse_inertia = self._fixed.inverse
+        if model.analytic_collision or len(model.planes) or self.shell_count or self._fixed.weights is not None:
+            points, self.owner, self.tri, self.affine = _boundary_mesh(w, self._fixed, self.shell_count, rows)
+            if len(points):
+                self.now = rows("now", (len(self.owner), 3))
                 self._boundary = gpu.BoundLaunch(
                     programs().solver.stflip_coupling.boundary, self.now.cute_flat,
-                    gpu.tensor(local).cute_flat, self.owner.cute_flat,
+                    points.cute_flat, self.owner.cute_flat,
                     (w.body_pose if model.bodies else self.now).cute_flat,
                     (m.x if m is not None else self.now).cute_flat,
-                    start, len(owners), w.body_pose.shape[1] if model.bodies else 0,
-                    w.mesh_budget.workers(len(local)))
+                    start, len(self.owner), w.body_pose.shape[1] if model.bodies else 0,
+                    w.mesh_budget.workers(len(points)))
                 self.sync_boundary()
-            if any(b.mode == "dynamic" for b in model.bodies):
-                weights = np.zeros((len(owners), 4), np.float32)
-                for i, body in enumerate(model.bodies):
-                    if body.mode != "dynamic":
-                        continue
-                    moment = np.eye(3) * np.trace(body.inertia) * 0.5 - body.inertia
-                    coords = body.solver_coordinates
-                    if extra:
-                        coords = np.vstack((coords, local[added == i]))
-                    weights[owners == i, 0] = 1 / body.mass
-                    if w.body_dofs == 12:
-                        weights[owners == i, 1:] = coords @ np.linalg.inv(moment)
-                    else:
-                        weights[owners == i, 1:] = coords
-                if w.body_dofs == 6:
-                    self.inverse_inertia = gpu.tensor(np.array([
-                        np.linalg.inv(body.inertia) if body.mode == "dynamic" else np.zeros((3, 3))
-                        for body in model.bodies], np.float32))
-                self.affine = gpu.tensor(weights)
-        self.prev = self.now.clone()
+        self.prev = rows("prev", self.now.shape).copy_(self.now)
         nv = len(self.now)
         if not len(self.tri) and not (m is not None and not m.skin_count and not self.shell_count):
             raise ValueError("No surface triangles")
-        self.impulse = gpu.zeros((nv, 3))
-        assert isinstance(model.data.particle_mass, gpu.Tensor)
-        assert isinstance(model.data.particle_flags, gpu.Tensor)
-        mass = model.data.particle_mass.numpy()
-        free = model.data.particle_flags.numpy() != 0
-        inv = np.zeros(nv, np.float32)
-        fem = model.material_slice("fem")
-        np.divide(1, mass[fem], out=inv[fem], where=free[fem] & (mass[fem] > 0))
-        self.inv = gpu.tensor(inv)
+        self.impulse = rows("impulse", (nv, 3)).zero_()
 
     def sync_boundary(self):
         if self._boundary is not None:
@@ -333,7 +386,7 @@ class _FlowKernels(ABC, Generic[Rod]):
                 self.now[:self.world.n].copy_(self.world.position_data)
             self._boundary()
 
-    def _allocate_grid(self, world):
+    def _allocate_grid(self, world, undo=None):
         from ._schedule.policy import MeshBudget
 
         s = self.settings
@@ -343,46 +396,52 @@ class _FlowKernels(ABC, Generic[Rod]):
 
         budget = world.mesh_budget if world is not None else MeshBudget.device(gpu.device_properties(), 1)
         grid, count, links, tiles, order = budget.fluid_storage(s, n, nt)
-        self.stats = gpu.zeros(9, dtype="int32")
-        self.storage = [
-            gpu.zeros((count, 27)),
-            gpu.zeros((count, 6)),
-            self.stats,
-            gpu.empty(count + max(count, n), dtype="int32"),
-            gpu.empty(count if nt else 1, dtype="int32"),
-            gpu.empty((links, 2), dtype="int32"),
-        ]
-        self.air = gpu.zeros((count, 3)) if s.air_density else None
-        self.tmp = gpu.empty((count, 3)) if s.viscosity else None
-        self.normal = (
-            gpu.zeros((count, 3)) if s.surface_tension or s.viscosity else None
-        )
-        self.color = gpu.zeros(count) if s.surface_tension else None
-        self.curvature = gpu.zeros(count) if s.surface_tension else None
-        self.guess = gpu.zeros((nv, 3)) if s.coupling_iterations > 1 else None
-        self.residual = gpu.zeros((nv, 3)) if self.guess is not None else None
-        self.tiles = gpu.zeros(tiles, dtype="int32") if tiles else None
-        self.ledger = gpu.zeros((len(ENERGY_STAGES), 8)) if s.diagnostics or s.conservative else None
-        vertical = (
-            s.balanced
-            and not s.air_density
-            and s.gravity[2] < 0
-            and not any(s.gravity[:2])
-        )
-        self.moments = gpu.zeros(count) if vertical else None
-        self.head_field = gpu.zeros((count, 4)) if vertical else None
-        self.warm = gpu.zeros(count) if s.warm_start else None
-        m = self.world.model.mpm if self.world is not None else None
-        changing = m is not None and m.fracture is not None
-        self.cached = gpu.zeros((nv, 3)) if nt and s.cache_bins and not changing else None
+        if hasattr(self, "storage"):
+            # Fixed MAC and particle layout. Only the wall index may grow.
+            self.storage = self.storage.copy()
+            for slot, shape in ((4, (count if nt else 1,)), (5, (links, 2))):
+                if len(self.storage[slot]) < shape[0]:
+                    self.storage[slot] = gpu.empty(shape, dtype="int32")
+        else:
+            self.stats = gpu.zeros(9, dtype="int32")
+            self.storage = [
+                gpu.zeros((count, 27)),
+                gpu.zeros((count, 6)),
+                self.stats,
+                gpu.empty(count + max(count, n), dtype="int32"),
+                gpu.empty(count if nt else 1, dtype="int32"),
+                gpu.empty((links, 2), dtype="int32"),
+            ]
+            self.air = gpu.zeros((count, 3)) if s.air_density else None
+            self.tmp = gpu.empty((count, 3)) if s.viscosity else None
+            self.normal = (
+                gpu.zeros((count, 3)) if s.surface_tension or s.viscosity else None
+            )
+            self.color = gpu.zeros(count) if s.surface_tension else None
+            self.curvature = gpu.zeros(count) if s.surface_tension else None
+            self.tiles = gpu.zeros(tiles, dtype="int32") if tiles else None
+            self.ledger = gpu.zeros((len(ENERGY_STAGES), 8)) if s.diagnostics or s.conservative else None
+            vertical = (
+                s.balanced
+                and not s.air_density
+                and s.gravity[2] < 0
+                and not any(s.gravity[:2])
+            )
+            self.moments = gpu.zeros(count) if vertical else None
+            self.head_field = gpu.zeros((count, 4)) if vertical else None
+            self.warm = gpu.zeros(count) if s.warm_start else None
+            self.order = gpu.zeros(order, dtype="int32") if order else None
+            self.multiplier = gpu.zeros(n) if s.shifts and s.balanced else None
+            self.centroid = gpu.empty(3, dtype="float64") if s.conservative else None
+        rows = partial(self._wall_rows, undo=undo)
+        self.guess = rows("guess", (nv, 3)).zero_() if s.coupling_iterations > 1 else None
+        self.residual = rows("residual", (nv, 3)).zero_() if self.guess is not None else None
+        self.cached = rows("cached", (nv, 3)).zero_() if nt and s.cache_bins else None
         self.dirty = gpu.ones(2, dtype="int32") if self.cached is not None else None
-        self.order = gpu.zeros(order, dtype="int32") if order else None
-        self.multiplier = gpu.zeros(n) if s.shifts and s.balanced else None
-        self.centroid = gpu.empty(3, dtype="float64") if s.conservative else None
         self.iteration = None
         if s.coupling_tolerance and self.guess is not None:
             self.iteration = gpu.zeros(3, dtype="float64")
-            self.previous = gpu.empty((nv, 3))
+            self.previous = self._wall_rows("previous", (nv, 3))
             self.iter_stream = gpu.conditional_stream()
         work, pressure = budget.fluid_grids(count, n, s.air_density)
         self.args = SimpleNamespace(
@@ -390,6 +449,9 @@ class _FlowKernels(ABC, Generic[Rod]):
             grid_workers=work, pressure_workers=pressure,
             poly_pcg=bool(s.air_density) if s.polynomial_pcg is None else bool(s.polynomial_pcg),
         )
+        self._tree = world.preparation.tree(
+            self.now, self.tri, 0, previous=self._tree, rows=rows if s.dynamic_topology else None,
+        ) if nt else None
         self._stages = tuple(self._bind_stages(world, budget))
         self.handle = None
 
@@ -467,20 +529,10 @@ class _FlowKernels(ABC, Generic[Rod]):
 
             # Cover a particle substep, MAC half-face, and the cache displacement budget.
             margin = s.radius + s.spacing * (0.751 if self.cached is not None else 0.55)
-            slots = None
             assert self.world is not None and self.tri is not None
-            m = self.world.model.mpm
-            if m is not None and m.fracture is not None:
-                vertices = self.tri.numpy()[:, 0]
-                ids = np.where((vertices >= m.nodes) & (vertices < m.fem_offset), vertices, -1)
-                if self.shell_count:
-                    owners = self.owner.numpy()[vertices]
-                    shell = owners <= -2
-                    ids[shell] = m.nodes - 2 - owners[shell]
-                slots = gpu.tensor(ids.astype(np.int32))
             yield from cell_queries(
-                self.world, budget, self.tri, self.prev, self.now, self.dirty, head, links,
-                counts, (a.nx, a.ny, a.nz), s.spacing, margin, slots,
+                budget, self._tree, self.tri, self.prev, self.now, self.dirty, head, links,
+                counts, (a.nx, a.ny, a.nz), s.spacing, margin, rows=self._wall_rows,
             )
             if self.cached is not None:
                 yield stage(transport.remember, 1)
@@ -563,6 +615,8 @@ class _FlowKernels(ABC, Generic[Rod]):
             }
 
     def _bind_feedback(self, kernels, budget, force):
+        from enjade.common.fields import Field
+
         assert self.world is not None and self.now is not None
         nv = self.args.nv
         workers = budget.workers(nv)
@@ -574,11 +628,8 @@ class _FlowKernels(ABC, Generic[Rod]):
                                   m.x.cute_flat, m.G.cute_flat, m.settings.nodes, m.settings.spacing,
                                   nv - 6 * count, count, budget.workers(count))
         if m is not None and m.skin_count:
-            from enjade.common.fields import Field
-
             span = self.world.model.material_slice("skin")
             size = len(m.grid_mass)
-            empty = m.status[:0]
             mask = int(self.world.header[Field.collision_vertex_mask]) + m.nodes
             yield self.skin_grid.zero_
             yield gpu.BoundLaunch(
@@ -589,8 +640,6 @@ class _FlowKernels(ABC, Generic[Rod]):
             )
             fields = (
                 force, self.world.position_data, self.skin_ids, self.skin_weights,
-                m.labels if m.labels is not None else empty,
-                m.skin_labels[m.point_count:] if m.skin_labels is not None else empty,
                 self.skin_points, self.world.integers[mask:mask + m.point_count],
                 self.skin_grid[:size], self.skin_grid[size:], self.stats, self.world.count,
                 m.x, m.v, m.mass, m.G,
@@ -600,9 +649,15 @@ class _FlowKernels(ABC, Generic[Rod]):
                     kernels.material(stage), *(t.cute_flat for t in fields),
                     m.settings.nodes, span.start, m.settings.spacing, budget.workers(count),
                 )
-        if self.world.model.soft_vertex_count:
-            yield gpu.BoundLaunch(kernels.feedback, force.cute_flat, self.world.velocity.cute_flat,
-                                  self.inv.cute_flat, self.world.n, workers)
+        fem = self.world.model.material_slice("fem")
+        if fem.stop > fem.start:
+            # Bind the same live mass and mobility rows used by the solid solve.
+            w = self.world
+            mass = w.scalars[int(w.header[Field.particle_mass]):][:w.n]
+            flags = w.integers[int(w.header[Field.particle_flags]):][:w.n]
+            yield gpu.BoundLaunch(kernels.feedback, force.cute_flat, w.velocity.cute_flat,
+                                  mass.cute_flat, flags.cute_flat, fem.start, fem.stop,
+                                  budget.workers(fem.stop - fem.start))
         if self.affine is not None:
             assert isinstance(self.owner, gpu.Tensor)
             args = (force.cute_flat, self.world.body_velocity.cute_flat, self.owner.cute_flat, self.affine.cute_flat)
@@ -616,29 +671,24 @@ class _FlowKernels(ABC, Generic[Rod]):
     def _acquire(self, *, resetting=False):
         if self.world is not None:
             if not self._current():
-                raise RuntimeError("Solid world replaced. Rebind ST-FLIP before use.")
-            if self.rod is not None:
+                raise RuntimeError("Solid bindings changed. Rebind ST-FLIP before use.")
+            if self.rod is not None and not resetting:
                 self.rod._check_bindings()
-                if not resetting and self.rod.frames != self._rod_frame:
+                if self.rod.frames != self._rod_frame:
                     raise RuntimeError("Rod advanced independently. Reset or rebind ST-FLIP.")
-            elif self.solid is not None:
+            elif self.solid is not None and not resetting:
                 self.solid._check_current()
         return self._access.acquire()
 
     def _reset_buffers(self):
         """Use the same accepted initial state for direct and masked resets."""
-        if self.initial_flow is None:
-            x, v = self.initial
-            yield self.x, x
-            yield self.render, x
-            yield self.v, v
-            yield self.lag, None
-            if self.air is not None:
-                yield self.air, None
-        else:
-            for dst, src in zip(self._flow(), self.initial_flow, strict=True):
-                if dst is not self.stats:
-                    yield dst, src
+        x, v = self.initial
+        yield self.x, x
+        yield self.render, x
+        yield self.v, v
+        yield self.lag, None
+        if self.air is not None:
+            yield self.air, None
         for buf in (self.stats, self.warm, self.ledger, self.impulse, self.guess, self.residual, self.iteration):
             if buf is not None:
                 yield buf, None
@@ -658,22 +708,6 @@ class _FlowKernels(ABC, Generic[Rod]):
                 dst.copy_(src)
         if self.dirty is not None:
             self.dirty.fill_(1)
-
-    def _restore_flow(self):
-        assert self.initial_flow is not None
-        for dst, src in zip(self._flow(), self.initial_flow, strict=True):
-            dst.copy_(src)
-
-    def _flow(self):
-        return [self.x, self.v, self.lag, self.render, self.stats] + (
-            [self.air] if self.air is not None else []
-        )
-
-    def _stage_topology(self, owner):
-        replacement = self._rebind(owner)
-        replacement.initial_flow = tuple(x.clone() for x in self._flow())
-        replacement._restore_flow()
-        return replacement
 
     @property
     def last_iterations(self):
@@ -751,8 +785,12 @@ class FlowState(_FlowKernels["RodState"]):
     def _current(self):
         return self.world is not None and self.world.flow is self
 
-    def _rebind(self, world):
-        return FlowState(self.x.numpy(), self.v.numpy(), self.settings, world)
+    def _rebind(self, world, undo):
+        staged = copy(self)
+        staged.rod = world.rod
+        staged._bind_solid(world, undo)
+        staged._allocate_grid(world, undo)
+        return staged
 
 
 @disjoint_base
@@ -769,8 +807,6 @@ class STFLIP(_FlowKernels["CudaRod"]):
 
     def __init__(self, x, v, settings: STFLIPSettings, *,
                  simulation: Simulation | None = None, controller=None, rod: CudaRod | None = None):
-        from ._schedule.materials import bind_checkpoint, bind_solid
-
         if rod is not None:
             if (simulation is not None or rod.simulation is None
                     or controller is not None or settings.coupling_iterations != 1):
@@ -783,8 +819,13 @@ class STFLIP(_FlowKernels["CudaRod"]):
             raise ValueError("Use one world with the same time step")
         self.simulation = simulation
         super().__init__(x, v, settings, simulation.world if simulation is not None else None, rod, controller)
+        self._bind_step(simulation, controller)
+
+    def _bind_step(self, simulation, controller=None):
+        from ._schedule.materials import bind_checkpoint, bind_solid
+
         if simulation is not None:
-            self.solid = bind_solid(simulation, rod, settings.dynamic_topology, controller)
+            self.solid = bind_solid(simulation, self.rod, self.settings.dynamic_topology, controller)
             self._generation = simulation._generation
         self.handle = gpu.Graph()
         with self.handle.capture():
@@ -796,30 +837,14 @@ class STFLIP(_FlowKernels["CudaRod"]):
             self.rod is None or self.rod.simulation is self.simulation
         )
 
-    def _rebind(self, owner):
-        binding = {"rod": owner} if self.rod is not None else {"simulation": owner}
-        return STFLIP(self.x.numpy(), self.v.numpy(), self.settings, **binding)
-
     def reset(self):
         from ._schedule.materials import reset
 
+        if self.rod is not None:
+            self.rod._check_bindings(resetting=True)
         reset(self.simulation, rod=self.rod, flow=self)
 
     def step(self):
         from ._schedule.materials import advance
 
         advance(self.simulation, rod=self.rod, flow=self)
-
-    def fracture(self, critical_strain, *, directional=False, **kwargs):
-        """Initiate a wall crack using tensile strain in the accepted state."""
-        editor = self._editor()
-        operation = editor.tear if directional else editor.fracture
-        return operation(critical_strain, recapture=self.rod is not None, **kwargs)
-
-    def _editor(self):
-        from enjade.model.topology import Topology
-
-        if not self.settings.dynamic_topology:
-            raise RuntimeError("Enable dynamic_topology when binding the wall")
-        self.check()
-        return Topology(self.rod or self.simulation, _dependent=self)

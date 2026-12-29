@@ -8,7 +8,7 @@ topology changes and reactions in this table. Update the tests in the same chang
 | --- | --- | --- |
 | Model and domain | SceneCfg and Model build named assets | Compiling a scene twice shares no mutable World state. Multiple MPM materials share one grid and fluid assets share one MAC domain per World. |
 | State and memory | common.state defines the host binding protocol. World publishes live state and owns its clock. | A write survives replay. Partial reset affects only selected worlds. Do not keep a second mutable copy of device history. |
-| Topology | model.topology_change prepares replacements and publishes through the binding owner | Failure preserves the live binding. Successful replacement invalidates old captures and transfers retained state. |
+| Topology | model.topology_change commits edits to the existing World | MeshBudget sizes reserves. Restore shared device writes and bindings on failure. Retire captures when layouts change. |
 | Collision | contact owns the search and geometric predicates | Keep VT and EE coverage, preserve conservative particle frontiers and check swept fluid particles. |
 | Assembly and solve | assembly supplies material terms. Solver consumes the operator and preconditioner. | Preserve physical DOFs, reaction and moment arms. Rod uses six DOFs and section PCR, MPM uses matrix-free stiffness and sparse contact. |
 | Scheduling | _schedule.execution assigns each World a MeshBudget. policy computes worker counts. | Width limits parallelism only. One worker must drain the same queue. Standalone execution uses width one. |
@@ -52,10 +52,8 @@ requires updating the declared axes. Check the declared geometry capabilities ag
 
 Use `Model.sample_layout` for named reads and recordings and `Model.material_slice`
 for packed vertex ranges. MPM stores point slots followed by skin slots.
-Use `point_count`, `skin_count` and `sample_labels` in contact order.
-For resident fracture these are capacities. The device membership mask
-determines which slots participate in contact. Particle indices need not
-be sample indices.
+Use `point_count` and `skin_count` in contact order.
+Particle indices can differ from sample indices.
 A body's `collision_shapes` lists primitives then convex parts. Its mesh faces
 come from `collision_surface`. Round-only kernels share `has_nonround_geometry`.
 
@@ -63,15 +61,9 @@ The static matrix factors material laws by their exposed geometry before
 crossing FEM layout, rod, grid layout, rigid geometry, joint and plane presence
 with fluid mode, editable walls and conservation. Each admitted scene is
 crossed with every topology target and operation. Rows describe planner
-availability, including rejected combinations. They do not guarantee that a
-particular blade, gap or contact configuration permits a cut. The checker
-also verifies independent fluid feedback launches and post-edit rebinding.
-
-The opening matrix crosses supported edit operations and edited representations
-with the solid contact geometries. It checks that material planners submit remeshed
-vertex displacements through the same pre-publication DAT call, including
-mixed MPM surfaces. Distinct MPM point fields retain a closest-approach
-check because their interaction takes place on the grid. ST-FLIP rebinds its walls after an accepted edit.
+availability, including rejected combinations. The topology matrix
+identifies the internal FEM corner-partition operation. It checks frame
+and local publication routines for host reads and geometry rebinding.
 Use `python tests/contact_matrix.py --csv` to inspect the rows.
 
 The contact matrix checks both operand orders and reports each symmetric pair
@@ -82,7 +74,7 @@ requiring a contact tree. The matrix distinguishes prescribed motion, explicit r
 routes. Each cell uses one configuration. Dynamic rigid DAT can bind a single moving body without a joint. The fluid boundary includes planes, rigid shapes and exposed MPM particles.
 Both six-coordinate and affine rigid predictors receive fluid impulses.
 The solid search omits internal pairs of the same MPM velocity field.
-A shared domain may contain independent fracture fields. Grid contacts use local DAT when required. A rejection
+All MPM materials share one velocity grid. Grid contacts use local DAT when required. A rejection
 applies to that configuration only. Distance predicates, VT/EE scanning,
 joint eligibility, frame scheduling, solver bindings and topology dispatch
 are checked separately. The checks inspect selected branches and call sites.
@@ -118,15 +110,24 @@ standalone mesh solver caches assembled blocks in shared memory.
 3. Let the outer scheduler dispatch `solver.pcg.solve()`. Material kernels
    contribute to the system and consume the accepted step. Keep Simulation,
    execution, solver and graph handles on the scheduling side.
-4. Publish a replacement only after all dependent bindings are ready. Use
-   the same binding transaction for the simulation and World CCD settings
-   so a failed graph capture restores both.
+4. Keep the World registered at its original index. Stage bindings for the
+   edited environment and record undo data for writes to live storage.
+   Publish the event only after the solver, interfaces and requested capture
+   have succeeded. Restore shared buffers and host bindings on failure.
+   A geometry edit uses the live GPU BVH until a full reset. Only static
+   layouts export immutable candidate tables during graph preparation.
+5. Keep frame callbacks and solver operands for unchanged worlds. For
+   synchronous multi-world steps, MeshBudget groups concurrent frames by
+   the CUDA connection budget. A layout change records only the group
+   containing the edit. Independent groups retain their executable graphs.
+   A change of global controls invalidates the whole capture. All workers
+   join the caller stream before state readback.
 
 Type checking rejects incompatible assignments and multiple inheritance
 across disjoint roots. It cannot see every dynamic assignment, closure or
 weak reference. The [ownership test](../../tests/contracts/test_ownership.py)
 traverses live Python objects on the GPU test host, including callbacks,
-before and after cuts. It reports the path to each forbidden owner.
+before and after rebinding. It reports the path to each forbidden owner.
 This traversal runs outside production. It covers the instantiated fixtures
 and does not inspect native pointers or arbitrary external Python objects.
 
@@ -159,7 +160,7 @@ state transactions on Python 3.11 and 3.12. It does not execute CUDA.
   Standalone runs and device-internal behavior still need dedicated coverage.
 - [Mesh pair coverage](../../tests/contracts/test_pair_coverage.py) enumerates
   cross-domain pairs in the shared fixture and exercises the Hybrid DAT search
-  directly on controlled vertex paths, including after a rod cut. A float64
+  directly on controlled vertex paths, including meshes with reserved FEM corners. A float64
   reference checks all vertex–triangle and edge–edge combinations at the start,
   midpoint and end. Every required identity must appear in the search queue
   and the packed DAT rows. Conservative extras are allowed. This checks
@@ -169,13 +170,13 @@ state transactions on Python 3.11 and 3.12. It does not execute CUDA.
 - [Physics checks](../../tests/contracts/test_physics.py) discover public grid
   materials, compare rotated and reordered shared histories to isolated
   updates and check linear and angular impulse balance on oblique liquid impacts.
-- [Topology checks](../../tests/contracts/test_topology.py) sample the live
-  material names and interleave steps, reset, capture, budget changes, cuts and
-  damage queries across two worlds. They check clocks, packed reads, mass,
-  momentum through cuts and atomic rejection. Loaded fracture and tear cases
-  remain in dedicated suites.
+- [Topology checks](../../tests/contracts/test_topology.py) exercise resident
+  storage, selective reset, capture and iteration budgets across worlds.
+  [Volume FEM checks](../../tests/test_tet_plasticity.py) verify the J2 return
+  and plastic history. [MPM checks](../../tests/test_mpm_separation.py)
+  cover overlapping and disjoint particle supports.
 - [Lifecycle checks](../../tests/contracts/test_lifecycle.py) generate sequences
-  of replacement, recapture and reset. Faults injected during binding, storage
+  of recapture and reset. Faults injected during binding, storage
   validation and budget changes must preserve the live run and recording.
 - [Transaction checks](../../tests/contracts/test_state.py) verify successful
   commits and reverse-order rollback without requiring a GPU. These run in CI.
@@ -183,38 +184,21 @@ state transactions on Python 3.11 and 3.12. It does not execute CUDA.
 Keep material-specific physics, native interop and cross-stream regressions
 when the shared checks cannot observe their failure modes.
 
-### Fracture and coupling across domains
+### Local topology storage
 
-Synchronous worlds use contact work and material stress for contact-driven
-fracture. The solver supplies ordinary mesh contact forces. Particle skins
-and fluid loading have the limitations described in the material guide.
+MeshBudget reserves FEM corner, surface and row capacity before stepping.
+An internal device edit partitions the incidence of selected vertices,
+updates affected faces, edges, hinges and assembly rows, and splits
+mass and force by rest measure. The child inherits velocity, targets,
+contact thickness and constraints. Element plastic history stays in place.
+The update does not choose a failure direction or move the surfaces apart.
 
-1. Use only accepted material states and signed contact loads. Changing
-   a tool name must not affect damage. Tool geometry and velocity enter
-   through the contact solver.
-2. Remove rigid motion and accumulate work over material neighbours
-   or connected load patches. A blocked edit retains its work. Trial iterations
-   cannot publish irreversible damage.
-3. Publish material history and connectivity together through the World
-   transaction. Preserve mass, plastic strain, surviving creases and clamps.
-   Initialize the clearance for contact gradients and use the public DAT
-   path for the remaining opening. Keep ordinary contact for reentry.
-
-| Domain | Physical contribution and representation |
-| --- | --- |
-| Volume FEM | Initiate on loaded patches. Extend existing cracks under local tensile and shear loads, preserving J2 history and independent fronts. |
-| Shell FEM, cloth and paper | Use edge forces, bending moments and material directions. Preserve plastic strain and crease history on surviving elements. |
-| Cosserat rod | Resolve section forces and moments using all six degrees of freedom. Preserve the rod block preconditioner. |
-| Solid MPM | Map material links to the shared grid with the transfer weights. Allow independent velocities across a crack and preserve intact ligaments, plasticity and compaction. Keep the matrix-free operator. |
-| Rigid and articulated bodies | Return reactions and torques to the dynamic body. Account for prescribed motion as external work. Only explicitly breakable connections have a failure law. |
-| ST-FLIP | Use the partitioned pressure and impulse exchange. Refresh moving walls after a split, including newly exposed fragments. Fluid separation requires no solid damage variable. |
-
-Cross each supported fracture target with its admissible loading partners
-and check both operand orders. Include loading without tool contact,
-compression during failure, unloading, separation, recontact and mixed
-World reset. Check plastic history across edits and repeat with smaller steps. Report actual tool travel, connected pieces and
-damage outside the loaded region separately from the number of edits.
-Passing a dispatch check alone does not certify any of these measurements.
+The production frame has no failure stage, damage capture or automatic
+split. TODO: redesign FEM and rod failure separately from data publication.
+Define the accepted-state input, local contact-history invalidation and
+admissible initialization of coincident surfaces before enabling it.
+Keep global connectivity passes, World replacement and CPU decisions
+out of the time step. MPM and ST-FLIP transport stay independent.
 
 ## Choosing a check
 
@@ -266,7 +250,7 @@ cases on a CUDA host. The hosted CPU job does not certify GPU behavior.
 | --- | --- |
 | ABD and FEM control, selective reset, replay and error recovery | test_episode_reset, test_runtime_ownership, test_rigid_geometry |
 | Named FEM, Rod, MPM and ST-FLIP together, state writes, clocks, shared domains and one-worker coverage | test_solid_system |
-| Topology transfer, failed replacement, stale handles, schedule and graph invalidation | test_mixed_topology, test_mesh_schedule, test_runtime_ownership |
+| Topology storage, failed reset, stale handles, schedule and graph invalidation | test_mixed_topology, test_mesh_schedule, test_runtime_ownership |
 | Solid contact and reaction, swept thin plates, pressure impulse and torque | test_dat, test_mpm_coupling, test_stflip |
 
 For a new domain, extend the mixed scene and exercise the relevant transfer
@@ -293,7 +277,7 @@ from 6 examples of up to 5 operations to 50 of up to 20 and expands the optional
 its local example database. Preserve the failure output and add minimized
 public operations to [the replay corpus](../../tests/regressions) for durable
 cross-version coverage. Run a saved case with
-`python -m pytest tests/contracts/test_topology.py -k mixed_cut`.
+`python -m pytest tests/contracts/test_topology.py`.
 
 With `--perf` and `ENJADE_PERF_BASE`, the same harness starts separate processes for each checkout,
 alternating order. The baseline stays read-only. Each process warms up once
@@ -311,7 +295,7 @@ Memory warnings flag any sampled increase above 10% plus 16 MiB. Device
 free-memory deltas include other allocations and can miss transient peaks.
 
 The performance test writes `diagnostics.json` from an independent eager FEM
-contact step and a mixed-world cut. Refresh, assembly, solve and finish
+contact step and a mixed step. Refresh, assembly, solve and finish
 (including recovery and DAT acceptance) use CUDA events. The fixed update
 count comes from observed solve calls times the fixed inner budget. The
 residual is the final workspace norm. These observations include probe costs

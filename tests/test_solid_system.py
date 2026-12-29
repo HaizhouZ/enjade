@@ -5,7 +5,6 @@ from dataclasses import replace
 import numpy as np
 import pytest
 from contracts.scenes import fluid_scene, particles, sheets, solids, strand
-from solver_helpers import dat_pair, rejected_edit, seed_crack, seed_section
 
 from enjade import (
     CosseratMaterial,
@@ -22,7 +21,6 @@ from enjade import (
     SolidCfg,
     SolverSettings,
 )
-from enjade.model.opening import OpeningConflict
 
 
 @pytest.mark.parametrize("mixed", [False, True])
@@ -42,14 +40,6 @@ def test_interface_commands_and_immediate_history(mixed):
     np.testing.assert_array_equal(w.force[span].numpy(), expected)
     with pytest.raises(ValueError, match="Invalid targets"):
         w.set_targets(q[:-1], material="fem")
-    assert seed_crack(sim.topology, [.237, .24, .22], [1, 0, .4], gap=.0015, material="fem")
-    assert len(b.peak) > 2 and np.min(b.peak) > .003
-    if mixed:
-        assert seed_crack(sim.topology, [.31, .31, .3], [1, 0, 0], gap=0, material="mpm")
-        assert seed_section(sim.topology, 5, gap=.004)
-        assert [e.material for e in sim.topology.events] == ["fem", "mpm", "rod"]
-    w = sim.world
-    span = w.model.material_slice("fem")
     prefix = w.target[:span.start].numpy()
     q = w.positions("fem")
     w.set_targets(q, material="fem")
@@ -70,7 +60,7 @@ def test_unbound_inputs():
 
 
 @pytest.mark.parametrize("with_fem", [False, True])
-def test_particle_commands_and_split(with_fem):
+def test_particle_commands_and_reset(with_fem):
     b = sheets() if with_fem else None
     scene = SceneCfg(fem=b, mpm={"mpm": particles((0, 0, 0))}, planes={"floor": PlaneCfg()} if b else {})
     sim = Simulation(scene)
@@ -82,23 +72,34 @@ def test_particle_commands_and_split(with_fem):
         sim.set_forces(np.zeros_like(sim.mpm.x.numpy()), material="mpm")
     sim.step()
     np.testing.assert_array_equal(sim.velocities("mpm")[0], sim.mpm.v.numpy())
-    assert seed_crack(sim.topology, [.31] * 3, [1, 0, 0], gap=0, material="mpm" if b else None)
     assert sim.time == sim.mpm.snapshot()["time"] == .001
     sim.step()
     assert sim.mpm.steps == 2
     sim.reset()
-    assert sim.time == 0 and sim.mpm.fragment_count == 2
+    assert sim.time == 0 and sim.topology.counts()["mpm"] == 1
     if b:
         assert sim.positions("fem").shape == (1, 8, 3)
 
 
-def test_local_rod_forces_keep_gravity_and_torques():
+def test_local_rod_forces_keep_gravity_and_torques(monkeypatch):
+    from enjade.common import runtime as gpu
+
     system = Simulation(
         SceneCfg(rods={"rod": strand()}), cfg=SimulationCfg(gravity=(0, 0, -3), dt=0.001)
     )
     torques = np.full((13, 3), 1.0e-8)
-    system.rod.set_load(torques=torques, gravity=(0, 0, -3))
-    system.set_forces(np.zeros((13, 3)), material="rod")
+    with gpu.stream(gpu.Stream()):
+        system.rod.set_load(torques=torques, gravity=(0, 0, -3))
+    np.testing.assert_array_equal(system.rod.torques, torques)
+    with monkeypatch.context() as patch:
+        read = gpu.Tensor.numpy
+        def scalar(t):
+            assert t.numel() == 1, t.shape
+            return read(t)
+
+        patch.setattr(gpu.Tensor, "numpy", scalar)
+        system.set_forces(gpu.tensor([0., 0., 1.e-5], dtype="float32"), material="rod")
+    np.testing.assert_array_equal(system.rod.forces, np.broadcast_to(np.float32([0, 0, 1.e-5]), (13, 3)))
     np.testing.assert_array_equal(system.rod.gravity, [0, 0, -3])
     np.testing.assert_array_equal(system.rod.torques, torques)
     system.step()
@@ -106,18 +107,8 @@ def test_local_rod_forces_keep_gravity_and_torques():
     assert system.time == 0.001
     system.reset()
     assert system.time == 0
-
-
-def cut_mixed(sim, env):
-    water = sim.worlds[env].positions("water")
-    assert seed_section(sim.topology, 4, gap=.004, env_id=env)
-    for material, point in (("mpm", [.2, .18, .14]), ("fem", [.133, 0, 0])):
-        assert seed_crack(sim.topology, point, [1, 0, 0], material=material, env_id=env, gap=.002)
-    w = sim.worlds[env]
-    assert w.flow.rod is w.rod and w.flow.world is w.rod.world is w
-    np.testing.assert_array_equal(w.positions("water"), water)
-    assert w.topology["rod"] == w.topology["mpm"] == 2 and w.topology["fem"] > 9
-    assert [(e.env_id, e.material) for e in sim.topology.events] == [(env, k) for k in ("rod", "mpm", "fem")]
+    assert not system.rod.forces.any() and not system.rod.torques.any()
+    np.testing.assert_allclose(system.rod.load.numpy()[:, :3], system.rod.mass[:, None] * [0, 0, -3])
 
 
 def reload_pair(scene, tmp_path):
@@ -128,7 +119,17 @@ def reload_pair(scene, tmp_path):
 
 
 @pytest.mark.parametrize("wall", ["none", "mixed", "bonded", "iterative"])
-def test_world_material_clocks_and_recording(wall, tmp_path):
+def test_world_material_clocks_and_recording(wall, tmp_path, monkeypatch):
+    from enjade.solver.world import RuntimeBatch
+
+    builds = []
+    init = RuntimeBatch.__init__
+
+    def track(batch, worlds):
+        builds.extend(worlds)
+        init(batch, worlds)
+
+    monkeypatch.setattr(RuntimeBatch, "__init__", track)
     scene = fluid_scene("cloth" if wall == "iterative" else wall)
     water = scene.fluids["water"]
     if wall == "bonded":
@@ -138,6 +139,9 @@ def test_world_material_clocks_and_recording(wall, tmp_path):
         water.settings = replace(water.settings, coupling_iterations=2)
     model, sim = reload_pair(scene, tmp_path)
     left, right = sim.worlds
+    expected = [w for w in sim.worlds if w.has_solid]
+    batches = tuple(sim.runtime_batches)
+    assert builds == expected
     reports = sim.execution_report()
     assert all(r["fluid"]["concurrent"] == 2 for r in reports)
     if wall == "bonded":
@@ -160,19 +164,22 @@ def test_world_material_clocks_and_recording(wall, tmp_path):
     assert [w.frames for w in sim.worlds] == [1, 0]
     assert sim.time == sim.dt
     if wall == "mixed":
+        assert not right.rod.forces.any()
         graph, peer = sim.graph, sim._solvers[0]
-        cut_mixed(sim, 1)
+        water_before = right.positions("water")
+        from enjade.model.fem_topology import reserve_fem
+        reserve_fem(sim, 1)
+        expected.append(right)
+        assert sim.runtime_batches[0] is batches[0] and sim.runtime_batches[1] is not batches[1]
+        batches = tuple(sim.runtime_batches)
+        assert right.flow.rod is right.rod and right.flow.world is right.rod.world is right
+        np.testing.assert_array_equal(right.positions("water"), water_before)
+        assert left.topology == right.topology
         assert sim.worlds[0] is left and sim._solvers[0] is peer
         assert sim.graph is not graph and sim.graph.key.current(sim)
         with pytest.raises(RuntimeError, match="invalidated"):
             graph.replay()
         assert left.topology == model.topology
-        prior = left.rod.forces.copy()
-        with pytest.raises(ValueError):
-            sim.set_forces(np.ones((11, 3)), material="rod")
-        np.testing.assert_array_equal(left.rod.forces, prior)
-        with pytest.raises(ValueError, match="matching shapes"):
-            sim.positions("rope")
         values, offsets = sim.velocities("rope", packed=True)
         np.testing.assert_array_equal(offsets, [0, 11, len(values)])
         sim.set_forces(values * 1e-4, material="rod", packed=True)
@@ -189,6 +196,7 @@ def test_world_material_clocks_and_recording(wall, tmp_path):
     sim.reset()
     sim.step()
     assert all(w.frames == w.flow.check()[3] == 1 for w in sim.worlds)
+    assert builds == expected and tuple(sim.runtime_batches) == batches
 
 
 def test_shared_material_domains(tmp_path):
@@ -214,23 +222,13 @@ def test_shared_material_domains(tmp_path):
     scene.cloth["other"] = replace(wall, position=(0.14, 0.14, 0.24))
     model, sim = reload_pair(scene, tmp_path)
     w = sim.worlds[1]
-    assert w.mpm.fields == 1 and len(w.mpm.regions) == 2
+    assert w.topology["mpm"] == 1 and len(w.mpm.regions) == 2
     np.testing.assert_allclose(w.mpm.mass.numpy()[64:], 0.006**3 * snow.density)
     assert len(w.flow.x) == 35
     assert w.rod.rods[1].material.radius == 0.002
     sim.step()
-    # A named strand and a named cloth split in one world, leaving their peers intact.
-    original = w.positions("rope")
-    assert seed_section(sim.topology, 5, strand=1, gap=.004, env_id=1)
-    w = sim.worlds[1]
-    assert w.rod.world is w and len(w.positions("wire")) > len(rope.centerline)
-    np.testing.assert_array_equal(w.positions("rope"), original)
-    assert len(sim.worlds[0].positions("wire")) == len(rope.centerline)
-    other = w.positions("other")
-    assert seed_crack(sim.topology,
-        [0.133, 0, 0], [1, 0, 0], material="fem", name="wall", env_id=1, gap=0.002
-    )
-    np.testing.assert_allclose(other, sim.worlds[1].positions("other"), atol=1e-6)
+    assert w.rod.world is w and len(w.positions("wire")) == len(rope.centerline)
+    assert not np.array_equal(w.positions("other"), w.positions("wall"))
     sim.step()
     packed, offsets = sim.positions("wall", packed=True, device="cuda")
     np.testing.assert_array_equal(offsets.numpy(), [0, 9, len(packed)])
@@ -279,7 +277,7 @@ def test_shared_grid_material_order(with_skin):
     results = []
     for objects in ({"clay": clay, "snow": snow}, {"snow": snow, "clay": clay}):
         sim = Simulation(SceneCfg(mpm=objects))
-        assert sim.mpm.fields == 1 and sim.mpm.labels is None
+        assert sim.topology.counts()["mpm"] == 1
         for _ in range(4):
             sim.step()
         assert sim.velocities("clay")[0, :, 0].mean() < 0.09
@@ -470,38 +468,3 @@ def test_named_fem_survives_grid_prefix(solid):
     run = sim.capture_run(record=1)
     run.launch(1).result()
     np.testing.assert_allclose(run.records[0].samples["wall"][1].numpy(), sim.world.positions("wall"))
-
-
-@pytest.mark.parametrize("material", ["fem", "rod", "mpm", "skin", "mixed"])
-@pytest.mark.parametrize("shape", ["sphere", "capsule", "box", "cylinder", "convex", "mesh"])
-def test_analytic_opening(material, shape):
-    body = dat_pair(shape, "mesh")[0]
-    if material in ("skin", "mixed"):
-        clay = fluid_scene("mixed").mpm["clay"]
-        scene = SceneCfg(mpm={"skin": clay}, obstacles=(body,))
-        if material == "mixed":
-            scene.mpm["points"] = replace(clay, surface=None, positions=clay.positions - [.0, .06, 0])
-        sim = Simulation(scene, cfg=SimulationCfg(dt=.002))
-        material, point, gap = "mpm", [.2, .18, .14], .003
-    else:
-        sim = Simulation(replace(solids(), obstacles=(body,)), cfg=SimulationCfg(dt=.001))
-        point, gap = {"fem": ([.237, .24, .22], .0015), "rod": ([.25, .31, .4], .004),
-                      "mpm": ([.31, .31, .31], .003)}[material]
-    before = sim.world.body_pose.numpy()
-    if material == "rod":
-        assert seed_section(sim.topology, 5, gap=gap)
-    else:
-        assert seed_crack(sim.topology, point, [1, 0, 0], gap=gap, material=material)
-    np.testing.assert_array_equal(sim.world.body_pose.numpy(), before)
-    sim.step()
-
-def test_particle_opening_crosses_sphere():
-    from enjade.model.body_model import BodyModel
-    from enjade.model.primitive import Primitive
-
-    # The outer sample clears both endpoints but sweeps through the sphere.
-    body = BodyModel([], [], 1., np.eye(3), primitives=(Primitive.sphere(.001),),
-                     translation=(.331, .3055, .3055))
-    sim = Simulation(replace(solids(), obstacles=(body,)), cfg=SimulationCfg(dt=.001))
-    with rejected_edit(sim, "body", OpeningConflict):
-        seed_crack(sim.topology, [.31]*3, [1, 0, 0], material="mpm", gap=.03)

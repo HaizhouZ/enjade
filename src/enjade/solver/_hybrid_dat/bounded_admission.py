@@ -26,6 +26,10 @@ class AdmissionGraph:
     _graph: gpu.Graph | None = field(default=None, init=False)
 
     @property
+    def counters(self):
+        return self.admission_state, self.stats, self.direct_counts
+
+    @property
     def ready(self):
         return self._graph is not None
 

@@ -1,6 +1,4 @@
-"""Exercise material fracture and topology migration on live, independently resettable worlds."""
-import json
-from pathlib import Path
+"""Check resident material storage on independently resettable worlds."""
 
 import numpy as np
 import pytest
@@ -12,13 +10,23 @@ from hypothesis.stateful import (
     rule,
     run_state_machine_as_test,
 )
-from solver_helpers import rejected_edit, seed_crack, seed_section
 
-from enjade import BondedSheets, Simulation, SimulationCfg, STFLIPCfg, STFLIPSettings
-from enjade.contact import remap
-from enjade.model.opening import OpeningConflict
+from enjade import Simulation, SimulationCfg
+from enjade.common import runtime as gpu
+from enjade.common.fields import Field
 
 from .scenes import fluid_scene, solids
+
+
+def resident(w):
+    fields = (w.position_data, w.velocity, w.target, w.force, w.gravity, w.planes, w.settings, w.count)
+    if w.mpm is not None:
+        fields += tuple(getattr(w.mpm, key) for key in w.mpm._reset_fields())
+    if w.rod is not None:
+        fields += (w.rod.nodes, w.rod.rest, w.rod.props, w.rod.load, w.rod.matrix)
+    if w.flow is not None:
+        fields += (w.flow.x, w.flow.v, w.flow.storage[0], w.flow.storage[1])
+    return w, tuple(field.data_ptr() for field in fields)
 
 
 def weights(w):
@@ -32,7 +40,7 @@ class Edits(RuleBasedStateMachine):
         self.sim = Simulation(solids(), num_envs=2)
         self.initial = {k: m.sum(dtype=float) for k, m in weights(self.sim.worlds[0]).items()}
         self.clocks = [0, 0]
-        self.edited = set()
+        self.bindings = [resident(w) for w in self.sim.worlds]
 
     @rule()
     def step(self):
@@ -60,50 +68,10 @@ class Edits(RuleBasedStateMachine):
         self.sim.reset()
         self.clocks = [0, 0]
 
-    @rule(env=st.integers(0, 1), data=st.data(), cut=st.booleans())
-    def edit(self, env, data, cut):
-        material = data.draw(st.sampled_from(sorted(self.sim.topology.counts(env))))
-        self.change(env, material, cut, data.draw(st.booleans()))
-
-    def change(self, env, material, cut, zero=False):
-        top = self.sim.topology
-        key = env, material
-        w = self.sim.worlds[env]
-        graph, n = self.sim.graph, len(top.events)
-        if not cut or key in self.edited:
-            if material == "fem":
-                result = top.tear((1., 1.), env_id=env)
-            else:
-                result = top.fracture(1., material=material, env_id=env)
-        else:
-            before = weights(w)[material].reshape(-1) @ w.velocities(material)
-            point = w.positions(material).mean(0)
-            normal = (1, 0, .4) if material == "fem" else (1, 0, 0)
-            gap = 0. if zero else {"rod": .004, "fem": .0015, "mpm": 0.}[material]
-            if material == "rod":
-                result = seed_section(top, 5, gap=gap, env_id=env)
-            else:
-                result = seed_crack(top, point, normal, material=material, gap=gap, env_id=env)
-        if cut and key not in self.edited:
-            assert result is not None and len(top.events) == n + 1
-            event = top.events[-1]
-            assert (event.env_id, event.material) == key and event.after > event.before
-            updated = self.sim.worlds[env]
-            after = weights(updated)[material].reshape(-1) @ updated.velocities(material)
-            np.testing.assert_allclose(after, before, atol=self.initial[material]*2e-6, rtol=2e-5)
-            self.edited.add(key)
-        else:
-            assert result is None and len(top.events) == n
-            assert self.sim.graph is graph and self.sim.worlds[env] is w
-
-    def rejected_joint(self, env):
-        # This split falls just short of the central node within the mesh self-contact clearance.
-        with rejected_edit(self.sim, None, OpeningConflict, env):
-            seed_section(self.sim.topology, 5, .999, gap=.004, env_id=env)
-
     @invariant()
     def valid(self):
         assert not self.sim.failed
+        assert [resident(w) for w in self.sim.worlds] == self.bindings
         for clock, w in zip(self.clocks, self.sim.worlds, strict=True):
             assert clock == w.frames == w.mpm.steps == w.rod.frames
             for name, value in weights(w).items():
@@ -123,95 +91,95 @@ def test_edits(pytestconfig):
     ))
 
 
-@pytest.mark.parametrize("case", sorted((Path(__file__).parents[1] / "regressions").glob("*.json")),
-                         ids=lambda p: p.stem)
-def test_replay(case):
-    machine = Edits()
-    for name, *args in json.loads(case.read_text()):
-        assert name in {"step", "recapture", "budget", "reset", "change", "rejected_joint"}
-        getattr(machine, name)(*args)
-        machine.valid()
-
-
-def test_damage_edit_history():
-    scene = Edits()
-    sim = scene.sim
-    states = {
-        kind: sim.topology.enable_fracture(kind, fracture_energy=1.0)
-        for kind in ("rod", "fem", "mpm")
-    }
+def test_resident_frame(monkeypatch):
+    sim = Simulation(solids(), cfg=SimulationCfg(dt=.001), num_envs=2)
     sim.enable_graph()
+    graph = sim.graph
+    read = gpu.Tensor.numpy
+
+    def trace(t):
+        assert t is sim._status
+        return read(t)
+
+    with monkeypatch.context() as guard:
+        guard.setattr(gpu.Tensor, "numpy", trace)
+        for _ in range(3):
+            sim.step()
+    assert sim.graph is graph
+    for w in sim.worlds:
+        assert np.isfinite(w.mpm.F.numpy()).all()
+        assert w.model.collision_geometry[0].data_ptr() == w.integers[int(w.header[Field.surface_tri_indices]):].data_ptr()
+
+
+def test_failed_reservation_keeps_live_batches(monkeypatch):
+    from enjade.model.fem_topology import reserve_fem
+
+    sim = Simulation(solids(), cfg=SimulationCfg(dt=.001), num_envs=2)
+    sim.enable_graph()
+    graph = sim.graph
+    batches = tuple(sim.runtime_batches)
+    before = [resident(w) for w in sim.worlds]
+
+    def fail(**kwargs):
+        raise RuntimeError("injected capture failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sim, "_capture_step", fail)
+        with pytest.raises(RuntimeError, match="injected capture failure"):
+            reserve_fem(sim, 1)
+    assert sim.graph is graph
+    assert all(old is live for old, live in zip(batches, sim.runtime_batches, strict=True))
+    assert [resident(w) for w in sim.worlds] == before
     sim.step()
-    scene.rejected_joint(0)
-    for kind, state in states.items():
-        if kind == "fem":
-            state.energy[:, 0, 0] = 1
-            work = state.energy.sum()
-        scene.change(0, kind, True)
-        if kind == "fem":
-            assert state.energy.trace(axis1=1, axis2=2).sum() == pytest.approx(work)
-        sim.step()
-        assert all(s.spent == 0 for s in states.values())
     sim.reset([1])
-    assert states["fem"].energy.trace(axis1=1, axis2=2).sum() == pytest.approx(work)
-    sim.reset([0])
-    assert all(not s.energy.any() for s in states.values())
-    with pytest.raises(RuntimeError, match="fracture"):
-        sim.capture_run()
-
-
-@pytest.mark.parametrize("stage", ["coupling", "capture", "bonds", "mixed", "water", "wall"])
-def test_edit_publication(stage, monkeypatch):
-    """Fail after staging a candidate, then retry the identical edit on the old world."""
-    scene = fluid_scene("mixed") if stage == "wall" else solids(stage == "mixed")
-    if stage == "water":
-        settings = STFLIPSettings((.4, .4, .4), .001, .01, .005, .001, dynamic_topology=True)
-        scene.fluids["water"] = STFLIPCfg(positions=[[.24, .24, .26]], settings=settings)
-    sim = Simulation(scene, cfg=SimulationCfg(dt=.001) if stage != "wall" else None)
-    sim.enable_graph()
+    reserve_fem(sim, 1)
     sim.step()
-    w, bonds = sim.world, scene.fem
-    if bonds:
-        layout, peak = bonds._layout, bonds.peak
-    if w.flow:
-        handle = w.flow.handle
-    if stage == "capture":
-        target = sim, "enable_graph"
-    elif stage == "coupling":
-        target = remap, "restore_coupling"
-    elif w.flow:
-        target = type(w.flow), "_restore_flow"
+    assert np.isfinite(sim.positions("fem")).all()
+
+
+@pytest.mark.parametrize("case", ["cloth", "reserved", "fem", "solids", "flow", "mixed"])
+def test_material_reset(case):
+    from enjade.model.fem_topology import reserve_fem
+    from enjade.model.scene import cloth
+
+    if case in ("cloth", "reserved"):
+        scene = cloth(7)
+    elif case in ("fem", "solids"):
+        scene = solids(mixed=case == "solids")
     else:
-        target = BondedSheets, "rebind"
-    original = getattr(*target)
-
-    def fail(*args, **kwargs):
-        if stage in ("bonds", "mixed"):
-            original(*args, **kwargs)
-            assert args[0].bound is not w and args[0]._layout is not layout
-        elif w.flow:
-            assert args[0].world is not w
-        else:
-            assert sim.world is not w
-        raise RuntimeError("failed staged edit")
-
-    def split():
-        if stage == "wall":
-            return seed_section(sim.topology, 4, gap=.004)
-        return seed_crack(sim.topology, [.237, .24, .22], [1, 0, .4], gap=.0015, material="fem")
-
-    with monkeypatch.context() as patch, rejected_edit(sim, "failed staged edit", RuntimeError):
-        patch.setattr(*target, fail)
-        split()
-    if bonds:
-        assert bonds.bound is w and bonds._layout is layout and bonds.peak is peak
-    if w.flow:
-        assert sim.flow.world is w and sim.flow.handle is handle
+        scene = fluid_scene("cloth" if case == "flow" else "mixed")
+    dt = .002 if case in ("flow", "mixed") else .001
+    sim = Simulation(scene, cfg=SimulationCfg(dt=dt), num_envs=2)
+    if case == "reserved":
+        reserve_fem(sim, 1)
+    sim.enable_graph()
+    solvers, batches = tuple(sim._solvers), tuple(sim.runtime_batches)
+    before = [resident(w) for w in sim.worlds]
+    left, right = sim.worlds
+    peer = batches[0].local_data.plan.elements.numpy().copy()
     sim.step()
-    assert split() and len(sim.topology.events) == 1
-    assert sim.world is not w and (not bonds or bonds.bound is sim.world)
+    right.update_material(tri_materials=right.model.data.tri_materials, stiffness_scale=1.2)
+    sim.reset()
+    graph = sim.graph
+    assert graph is not None and graph.key.current(sim)
+    np.testing.assert_array_equal(batches[0].local_data.plan.elements.numpy(), peer)
+    from enjade.assembly.plan import CompactMaterialPlanAlgo
+    plan = batches[1].local_data.plan
+    expected = CompactMaterialPlanAlgo(batches[1]).data
+    for field in ("elements", "scales", "edge_angles"):
+        np.testing.assert_array_equal(getattr(plan, field).numpy(), getattr(expected, field).numpy())
     sim.step()
-    if w.flow:
-        assert sim.flow.world is sim.world and sim.flow.check()[3] == 3
-        sim.reset()
-        assert sim.flow.check()[3] == 0 and (not bonds or not bonds.peak.any())
+    sim.reset()
+    assert graph is sim.graph
+    assert tuple(sim._solvers) == solvers and tuple(sim.runtime_batches) == batches
+    assert [resident(w) for w in sim.worlds] == before
+    assert sim.time == left.frames == right.frames == 0
+
+    # Repeating an edit on a private table must also reuse the captured loop.
+    run = sim.capture_run()
+    saved = run.graph
+    run.launch(1)
+    right.update_material(tri_materials=right.model.data.tri_materials, stiffness_scale=1.3)
+    result = run.reset([1]).launch(1).result()
+    assert result["error"] == 0 and [w["completed"] for w in result["worlds"]] == [2, 1]
+    assert run.graph is saved and sim._solvers[1] is solvers[1]

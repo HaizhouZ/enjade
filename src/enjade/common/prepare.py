@@ -17,13 +17,16 @@ if TYPE_CHECKING:
     from enjade.assembly.plan import CompactMaterialData, MaterialConnectivityData
 
 class OrderAlgo:
-    def __init__(self, keys):
+    def __init__(self, keys, *, out=None, scratch=None):
         n = keys.shape[0]
         self.packed = keys.ndim == 1
         self.values = keys.view(n, 1) if self.packed and n else keys
-        self.result = gpu.empty(n, dtype=gpu.int32)
+        self.result = gpu.empty(n, dtype=gpu.int32) if out is None else out
         passes = max(0, (n - 1).bit_length() - 7)
-        self.scratch = gpu.empty_like(self.result) if passes else None
+        self.scratch = None
+        if passes:
+            self.scratch = (gpu.empty_like(self.result) if scratch is None else
+                            scratch("sort_merge", (n,), gpu.int32))
         kernels = programs().common.preparation
         self.call_block = kernels.order_block(self.packed)
         if passes:
@@ -51,7 +54,7 @@ class OrderAlgo:
 
 
 class ScanAlgo:
-    def __init__(self, values, *, inplace=False):
+    def __init__(self, values, *, inplace=False, scratch=None, level=0):
         if values.ndim not in (1, 2):
             raise ValueError("Scan accepts a vector or a matrix of independent rows")
         n = values.shape[-1]
@@ -69,8 +72,11 @@ class ScanAlgo:
             else self.result
         )
         shape = ((n + 127) // 128,) if rows == 1 else (rows, (n + 127) // 128)
-        totals = gpu.empty(shape, dtype=gpu.int32) if n > 128 else None
-        self.prefix = ScanAlgo(totals, inplace=True) if totals is not None else None
+        self.prefix = None
+        if n > 128:
+            totals = (gpu.empty(shape, dtype=gpu.int32) if scratch is None else
+                      scratch(f"scan_totals_{level}", shape, gpu.int32))
+            self.prefix = ScanAlgo(totals, inplace=True, scratch=scratch, level=level+1)
         self.totals = (
             self.prefix.values if self.prefix is not None else self.flat_result
         )
@@ -94,35 +100,38 @@ class ScanAlgo:
                     cuda.CUstream(gpu.current_stream().cuda_stream))
 
 
-def order(keys):
-    plan = OrderAlgo(keys)
+def order(keys, *, out=None, scratch=None):
+    plan = OrderAlgo(keys, out=out, scratch=scratch)
     plan()
     return plan.result
 
 
-def scan(values, *, inplace=False):
-    plan = ScanAlgo(values, inplace=inplace)
+def scan(values, *, inplace=False, scratch=None):
+    plan = ScanAlgo(values, inplace=inplace, scratch=scratch)
     plan()
     return plan.result
 
 
-def unique(keys, metadata, offset, *, permutation=None, require_pairs=False):
+def unique(keys, metadata, offset, *, permutation=None, require_pairs=False, scratch=None):
     n = keys.shape[0]
     if not n:
         empty = keys.view("int32").view(0)
         return empty, empty
-    representatives = gpu.empty(n, dtype=gpu.int32)
-    inverse = gpu.empty_like(representatives)
+    # With scratch, consume these views before the next unique operation.
+    def rows(name):
+        return gpu.empty(n, dtype=gpu.int32) if scratch is None else scratch(name, (n,), gpu.int32)
+    representatives = rows("unique_representatives")
+    inverse = rows("unique_inverse")
     if permutation is None:
-        permutation = order(keys)
-    flags = gpu.empty_like(inverse)
+        permutation = order(keys, out=rows("unique_order"), scratch=scratch)
+    flags = rows("unique_flags")
     kernels = programs().common.preparation
     packed = keys.ndim == 1
     matrix = keys.view(n, 1) if packed else keys
     stream = cuda.CUstream(gpu.current_stream().cuda_stream)
     kernels.unique_flags(packed)(matrix.cute_pointer, permutation.cute_pointer, flags.cute_pointer, n,
         matrix.shape[1], matrix.strides[0], matrix.strides[1], permutation.strides[0], flags.strides[0], stream)
-    prefix = scan(flags)
+    prefix = scan(flags, inplace=True, scratch=scratch)
     kernels.unique_publish(packed)(matrix.cute_pointer, permutation.cute_pointer, prefix.cute_pointer,
         representatives.cute_pointer, inverse.cute_pointer, metadata.cute_pointer, n, matrix.shape[1],
         matrix.strides[0], matrix.strides[1], permutation.strides[0], prefix.strides[0], representatives.strides[0],
@@ -134,7 +143,7 @@ class InitializationAlgo:
     """One preparation transaction; immutable results shared, live state never shared."""
 
     inputs: dict[tuple, list[tuple[gpu.Tensor, int]]]
-    input_templates: dict[int, tuple[gpu.Tensor, gpu.Tensor, np.ndarray, ContactSites | None, gpu.Tensor]]
+    input_templates: dict[int, tuple[gpu.Tensor, gpu.Tensor, np.ndarray, np.ndarray | None, ContactSites | None, gpu.Tensor, int]]
     trees: dict[int, tuple[gpu.Tensor, list[gpu.Tensor]]]
     query_plans: dict[tuple[tuple[int, ...], int], gpu.Tensor]
     wide_trees: dict[tuple[tuple[int, ...], int], gpu.Tensor]
@@ -169,7 +178,7 @@ class InitializationAlgo:
         pending.inputs = {k: v.copy() for k, v in self.inputs.items()}
         return pending
 
-    def identify(self, model, q, dt, capacity):
+    def identify(self, model, q, dt):
         import numpy as np
 
         from enjade.model.primitive import Primitive
@@ -202,10 +211,6 @@ class InitializationAlgo:
             index for index, value in enumerate(model_data) if value is not None
         )
         values = [q, model.rest, *(model_data[index] for index in present)]
-        if model.mpm is not None and model.mpm.skin_count:
-            labels = model.mpm.skin_labels
-            if labels is not None:
-                values.append(labels)
         shapes = []
         for body in model.bodies:
             values.extend(
@@ -245,7 +250,6 @@ class InitializationAlgo:
             present,
             tuple(shapes),
             dt,
-            capacity,
             model.length_unit,
             None if not model.rod_sections else model.rod_sections[:2] + model.rod_sections[3:],
             tuple(contact.packed()),
@@ -320,7 +324,7 @@ class InitializationAlgo:
         from enjade.assembly.plan import CompactMaterialPlanAlgo
 
         # Plastic rest metrics and angles are private episode state.
-        if batch.worlds[0].model.plasticity is not None:
+        if batch.worlds[0].model.plasticity is not None or batch.worlds[0].model.fem_spares:
             return CompactMaterialPlanAlgo(batch).data
         key = self._compact_key(batch)
         if key not in self.compact_plans:
@@ -328,22 +332,33 @@ class InitializationAlgo:
             self.statistics["compact-plan"] += 1
         return self.compact_plans[key]
 
-    def tree(self, rest, primitives, kind):
+    def tree(self, rest, primitives, kind, *, previous=None, rows=None):
         from enjade.model.mesh import concatenate, tensor
 
+        # Connectivity and leaf permutation depend only on the leaf count
+        # for correctness. Every traversal refits bounds from the live geometry.
+        if previous is not None and len(previous[1][0]) == len(primitives):
+            return previous
         rest, primitives = tensor(rest, "float32"), tensor(primitives, "int32")
-        words = concatenate(
-            [rest.contiguous().view("int32").view(-1), primitives.contiguous().view(-1)]
-        )
-        key = (kind, rest.shape, primitives.shape)
-        token = self._intern(key, words)
+        if rows is not None:
+            token = self.new_key()
+        else:
+            words = concatenate(
+                [rest.contiguous().view("int32").view(-1), primitives.contiguous().view(-1)]
+            )
+            token = self._intern((kind, rest.shape, primitives.shape), words)
         if token not in self.trees:
             from enjade.contact.runtime import TreeBuildAlgo
 
-            build = TreeBuildAlgo(rest, primitives)
+            build = TreeBuildAlgo(rest, primitives, kind=kind, rows=rows)
             self.trees[token] = build.Tree, build.levels
             self.statistics["bvh"] += 1
         return self.trees[token]
+
+    def new_key(self):
+        """A single-world edit has no sibling template to deduplicate."""
+        self.serial += 1
+        return self.serial - 1
 
     def _intern(self, key, words):
         from enjade.model.mesh import equal
@@ -352,8 +367,7 @@ class InitializationAlgo:
             for previous, token in self.inputs[key]:
                 if equal(words, previous):
                     return token
-        token = self.serial
-        self.serial += 1
+        token = self.new_key()
         if key not in self.inputs:
             self.inputs[key] = []
         self.inputs[key].append((words, token))

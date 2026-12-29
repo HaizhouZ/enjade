@@ -6,11 +6,24 @@ from cutlass.utils import SmemAllocator
 
 from enjade.aot.backend import set_conditional
 from enjade.aot.declarations import kernel_exports, kernel_launcher, tensor_arguments, variants, worker_kernel
-from enjade.common.math import dot
+from enjade.common.math import block_sum, dot
 from enjade.common.views import local_arrays, view
 from enjade.solver.mpm_stencil import lattice, lattice_pos
 from enjade.model.body_math import quaternion_matrix
 from enjade.solver._stflip_math import add, cross, norm, read, vec, write
+
+
+@cute.kernel
+def _shells(radius: cute.Tensor, ids: cute.Tensor, unit: cute.Tensor, local: cute.Tensor,
+            owner: cute.Tensor, faces: cute.Tensor, offset: cutlass.Int32, workers: cutlass.Int32):
+    tid = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+    for i in range(tid, cute.size(radius), workers * 128):
+        for k in cutlass.range_constexpr(6):
+            owner[6*i+k] = -2 - ids[i]
+            for axis in cutlass.range_constexpr(3):
+                local[18*i+3*k+axis] = radius[i] * cutlass.Float32((int(k < 3)*2-1) * int(k % 3 == axis))
+        for j in cutlass.range_constexpr(24):
+            faces[24*i+j] = offset + 6*i + unit[j]
 
 
 @cute.kernel
@@ -77,12 +90,12 @@ def _particle_feedback(impulse: cute.Tensor, velocity: cute.Tensor, mass: cute.T
 
 
 @cute.kernel
-def _feedback(impulse: cute.Tensor, velocity: cute.Tensor, inv: cute.Tensor, nv: cutlass.Int32,
-              workers: cutlass.Int32):
+def _feedback(impulse: cute.Tensor, velocity: cute.Tensor, mass: cute.Tensor, flags: cute.Tensor,
+              first: cutlass.Int32, stop: cutlass.Int32, workers: cutlass.Int32):
     tid = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
-    for i in range(tid, nv, workers * 128):
-        if inv[i] > 0:
-            write(velocity, i, read(velocity, i) + read(impulse, i) * inv[i])
+    for i in range(first + tid, stop, workers * 128):
+        if (flags[i] & 1) != 0 and mass[i] > 0:
+            write(velocity, i, read(velocity, i) + read(impulse, i) * (cutlass.Float32(1) / mass[i]))
 
 
 @cute.kernel
@@ -144,7 +157,7 @@ def _rigid(impulse: cute.Tensor, velocity: cute.Tensor, owner: cute.Tensor, weig
 
 @cute.kernel
 def _material(stage: cutlass.Constexpr, impulse: cute.Tensor, now: cute.Tensor,
-              ids: cute.Tensor, weights: cute.Tensor, labels: cute.Tensor, skin: cute.Tensor,
+              ids: cute.Tensor, weights: cute.Tensor,
               samples: cute.Tensor, mask: cute.Tensor, grid: cute.Tensor, kicks: cute.Tensor, stats: cute.Tensor,
               status: cute.Tensor, x: cute.Tensor, velocity: cute.Tensor, mass: cute.Tensor,
               G: cute.Tensor, nodes: cutlass.Int32, start: cutlass.Int32, h: cutlass.Float32,
@@ -157,18 +170,15 @@ def _material(stage: cutlass.Constexpr, impulse: cute.Tensor, now: cute.Tensor,
         for i in range(tid, cute.size(ids) // 4, workers * 128):
             j = read(impulse, start + i)
             if dot(j, j) != 0:
-                base = cutlass.Int32(0)
-                if cute.size(skin) > 0:
-                    base = skin[i] * nodes * nodes * nodes
                 total = cutlass.Float32(0)
                 for k in cutlass.range_constexpr(4):
                     at = 4 * i + k
-                    if grid[base + ids[at]] > 0:
+                    if grid[ids[at]] > 0:
                         total += weights[at]
                 if total > 0:
                     for k in cutlass.range_constexpr(4):
                         at = 4 * i + k
-                        idx = base + ids[at]
+                        idx = ids[at]
                         if weights[at] > 0 and grid[idx] > 0:
                             q, = local_arrays(1)
                             lattice_pos(idx, nodes, h, q)
@@ -192,8 +202,6 @@ def _material(stage: cutlass.Constexpr, impulse: cute.Tensor, now: cute.Tensor,
             cell, valid = lattice(view(x, (3,), offset=3 * p), m, h, 0.5, r)
             if valid and not exposed:
                 base = (cell // (m * m) * nodes + cell // m % m) * nodes + cell % m
-                if cute.size(labels) > 0:
-                    base += labels[p] * nodes * nodes * nodes
                 dv, spin = vec(0, 0, 0), vec(0, 0, 0)
                 for t in cutlass.range_constexpr(27):
                     a, b, c = t // 9, t // 3 % 3, t % 3
@@ -216,22 +224,6 @@ def _material(stage: cutlass.Constexpr, impulse: cute.Tensor, now: cute.Tensor,
                     _spin(G, x, p, mass, nodes, h, spin * mass[p])
 
 
-@cute.jit
-def _block_sum(v, scratch):
-    for k in cutlass.range_constexpr(5):
-        v += cute.arch.shuffle_sync_down(v, 16 >> k)
-    tid = cute.arch.thread_idx()[0]
-    lane = tid % 32
-    cute.arch.sync_threads()
-    if lane == 0:
-        scratch[tid // 32] = v
-    cute.arch.sync_threads()
-    v = scratch[lane] if lane < 8 else cutlass.Float64(0)
-    for k in cutlass.range_constexpr(3):
-        v += cute.arch.shuffle_sync_down(v, 4 >> k)
-    return cute.arch.shuffle_sync(v, 0)
-
-
 @cute.kernel
 def _control(residual: cute.Tensor, impulse: cute.Tensor, guess: cute.Tensor, prev: cute.Tensor,
              state: cute.Tensor, nv: cutlass.Int32, relaxation: cutlass.Float32,
@@ -252,10 +244,10 @@ def _control(residual: cute.Tensor, impulse: cute.Tensor, guess: cute.Tensor, pr
             dr2 += cutlass.Float64(dot(d, d))
             proj += cutlass.Float64(dot(last, d))
         write(prev, i, r)
-    r2 = _block_sum(r2, scratch)
-    j2 = _block_sum(j2, scratch)
-    dr2 = _block_sum(dr2, scratch)
-    proj = _block_sum(proj, scratch)
+    r2 = block_sum(r2, scratch)
+    j2 = block_sum(j2, scratch)
+    dr2 = block_sum(dr2, scratch)
+    proj = block_sum(proj, scratch)
     relative = cute.math.sqrt(r2) / max(cute.math.sqrt(j2), cutlass.Float64(1e-12))
     again = step < steps and relative > tolerance
     if again and step > 1:
@@ -310,8 +302,8 @@ def inertia_solve(matrix, rhs):
 
 @cute.jit
 def _sum3(v, scratch):
-    return vec(_block_sum(v[0], scratch), _block_sum(v[1], scratch),
-               _block_sum(v[2], scratch), cutlass.Float64)
+    return vec(block_sum(v[0], scratch), block_sum(v[1], scratch),
+               block_sum(v[2], scratch), cutlass.Float64)
 
 
 @cute.kernel
@@ -341,7 +333,7 @@ def _balance(impulse: cute.Tensor, now: cute.Tensor, centroid: cute.Tensor, ledg
         weight = cutlass.Float64(norm(read(impulse, i)))
         total += weight
         center = center + read(now, i).to(cutlass.Float64) * weight
-    total = _block_sum(total, scratch)
+    total = block_sum(total, scratch)
     if total != 0:
         center = _sum3(center, scratch) * (1.0 / total)
         matrix = cute.make_rmem_tensor(cute.make_layout((3, 3)), cutlass.Float64)
@@ -355,7 +347,7 @@ def _balance(impulse: cute.Tensor, now: cute.Tensor, centroid: cute.Tensor, ledg
                     matrix[a, b] += weight * (diag - r[a] * r[b])
         for a in cutlass.range_constexpr(3):
             for b in cutlass.range_constexpr(a, 3):
-                value = _block_sum(matrix[a, b], scratch)
+                value = block_sum(matrix[a, b], scratch)
                 matrix[b, a], matrix[a, b] = value, value
         if tid == 0:
             mass = cutlass.Float64(1000) * dp * dp * dp * n
@@ -398,6 +390,7 @@ def _launch(kernel, single=False):
     return launch
 
 
+shells = _launch(_shells)
 boundary = _launch(_boundary)
 particle_feedback = _launch(_particle_feedback)
 feedback = _launch(_feedback)
@@ -411,12 +404,12 @@ balance = _launch(_balance, True)
 
 
 def aot_exports():
-    return kernel_exports("solver_stflip_coupling", boundary, particle_feedback, feedback, relax, rigid, affine, material, control, centroid, balance)
+    return kernel_exports("solver_stflip_coupling", shells, boundary, particle_feedback, feedback, relax, rigid, affine, material, control, centroid, balance)
 
 
 def aot_arguments(function, choices):
     def layout(name):
-        if name in {"owner", "ids", "labels", "skin", "samples", "mask", "stats", "status"}:
+        if name in {"flags", "faces", "unit", "slots", "owner", "ids", "samples", "mask", "stats", "status"}:
             return 1, "i"
         if name in {"state", "centroid"}:
             return 1, "d"

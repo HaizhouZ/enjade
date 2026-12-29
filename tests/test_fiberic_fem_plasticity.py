@@ -2,7 +2,6 @@
 
 import numpy as np
 import pytest
-from solver_helpers import seed_crack
 
 from enjade import (
     FibericFEM,
@@ -12,7 +11,6 @@ from enjade import (
     ShellMaterial,
     Simulation,
     SimulationCfg,
-    Topology,
 )
 from enjade.common.fields import Field
 
@@ -51,8 +49,11 @@ def test_fiberic_fem_direction_and_control():
     # Updating the matrix moduli must leave the longitudinal reinforcement active.
     m = ShellMaterial().create_model(q, tri, pinned_vertices=[0, 1, 2])
     sim = Simulation(m, cfg=SimulationCfg(gravity=(0, 0, 0)))
+    sim.enable_graph()
+    graph, solver = sim.graph, sim._solvers[0]
     sim.world.update_material(tri_materials=[[0, 0, 0, sheet.longitudinal * sheet.thickness, 0]])
     sim.reset()
+    assert sim.graph is not graph and sim._solvers[0] is solver
     sim.world.set_targets(stretch)
     sim.step()
     assembly = sim._solvers[0].assembly
@@ -97,8 +98,19 @@ def test_plastic_return_and_reset(solid):
             np.testing.assert_allclose(packed, value, rtol=1e-5)
     s.reset([1])
     np.testing.assert_allclose(reference(s, field, dim**2), expected, rtol=1e-5)
+    graph = s.graph
+    name = "tet_poses" if solid else "tri_poses"
+    rest = getattr(s.worlds[0].model.data, name).numpy() * 1.1
+    s.worlds[0].update_material(**{name: rest})
+    with pytest.raises(RuntimeError, match="material changes"):
+        s.reset([1])
     s.reset([0])
-    np.testing.assert_array_equal(reference(s, field, dim**2), start)
+    s.step()
+    s.reset()
+    assert s.graph is graph
+    np.testing.assert_array_equal(reference(s, field, dim**2), rest.ravel())
+    np.testing.assert_array_equal(reference(s, field, dim**2, 1), start)
+    assert not s.worlds[0].plastic_strain.numpy().any()
 
 
 def pull_and_release(model, axis, force, hold, release, **options):
@@ -210,7 +222,7 @@ def test_rod_and_carton_graph(tmp_path):
         assert np.all(np.linalg.det(poses.reshape(-1, 2, 2)) > 0)
 
 
-def test_material_axis_yield_and_tear(tmp_path):
+def test_material_axis_yield(tmp_path):
     q = np.array([[0.0, 0, 0], [0.1, 0, 0], [0, 0.1, 0]])
     material = FibericFEM()
     law = Plasticity(fiber_yield=(0.02, 0.15), rate=5000)
@@ -226,22 +238,9 @@ def test_material_axis_yield_and_tear(tmp_path):
     sim.step()
     pose = w.reference_snapshot()["tri_poses"][0]
     np.testing.assert_allclose(pose, np.diag([np.exp(0.02) / 0.11, 10]), atol=1.0e-5)
-    assert Topology(sim).tear((0.04, 0.11)) is None
-    split = Topology(sim).tear((0.04, 0.06))
-    assert split is not None
-    crossed = split.ends[:, 0] != split.ends[:, 1]
-    cutpoints = sim.worlds[0].positions()[crossed]
-    material_points = split.interpolate(q * 1.10)[crossed]
-    assert len(cutpoints) >= 2
-    np.testing.assert_allclose(material_points[:, 1], 0.11 / 3, atol=1e-7)
-    assert len(np.unique(material_points, axis=0)) * 2 == len(cutpoints)
-    assert len(np.unique(cutpoints, axis=0)) == len(cutpoints)
-    assert np.ptp(cutpoints[:, 1]) > material.thickness
-    assert np.ptp(cutpoints[:, 0]) > 0.05
-    sim.step()
 
 
-def test_score_softening_reset_and_cut():
+def test_score_softening_reset():
     q = np.array([[0.0, 0, 0], [0.1, 0, 0], [0, 0.1, 0], [0, -0.1, 0]])
     paper = FibericFEM(bending_modulus=0.001)
 
@@ -276,7 +275,6 @@ def test_score_softening_reset_and_cut():
     np.testing.assert_allclose(w.reference_snapshot()["edge_bending_properties"][:, 0], initial)
     w.set_targets(q)
     sim.step()
-    assert seed_crack(Topology(sim), [0.04, 0, 0], [1, 0, 0])
     state = sim.worlds[0].reference_snapshot()
     assert abs(state["edge_rest_angle"]).max() > 0.2
     sim.step()

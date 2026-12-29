@@ -14,13 +14,14 @@ RUNTIME = "enjade.common.runtime"
 # Only these operations create unmanaged resources. A supplied stream handle
 # borrows the caller's stream. Conditional streams live inside a capture.
 OWNERS = {
+    "enjade.solver.world.World": {"solver.runtime.Simulation.__init__"},
     "cutlass.cute.compile": {"aot.build.main", "aot.build_cloth_fb.main"},
     "ctypes.CDLL": {"aot.library.load_support", "contact.global_ccd._accd_entry"},
     "cutlass.runtime.load_module": {"aot.library.Library.__init__"},
     RUNTIME + ".Stream": {"solver._schedule.build.rebuild_solver", "common.viewer.Viewer.__init__"},
     RUNTIME + ".Graph": {
         "solver.device_run.DeviceRunAlgo.__init__", "solver.episode.ArticulationReset._bind_projection",
-        "solver.contact_wrench.ContactWrench.__init__", "solver.stflip.STFLIP.__init__",
+        "solver.contact_wrench.ContactWrench.__init__", "solver.stflip.STFLIP._bind_step",
         "solver._hybrid_dat.bounded_admission.AdmissionGraph.solve",
     },
 }
@@ -109,9 +110,8 @@ class Audit(ast.NodeVisitor):
 
     def visit_Subscript(self, node):
         if (isinstance(node.ctx, (ast.Store, ast.Del)) and isinstance(node.value, ast.Attribute)
-                and node.value.attr == "worlds"
-                and (self.module, self.function) != ("enjade.solver.runtime", "Simulation.replace_world")):
-            self.error(node, "publish topology through Simulation.replace_world")
+                and node.value.attr == "worlds"):
+            self.error(node, "keep World resident")
         self.generic_visit(node)
 
     def visit_Attribute(self, node):
@@ -193,7 +193,8 @@ BYPASSES = [
     ("from enjade.common.runtime import Stream as S\nS()", "resource owner"),
     ("from enjade.solver.runtime import World", "eager solver"),
     ("from cutlass.runtime import load_module as load\nload(path)", "resource owner"),
-    ("sim.worlds[0] = candidate", "replace_world"),
+    ("sim.worlds[0] = candidate", "keep World resident"),
+    ("from enjade.solver.world import World\nsim.worlds = [World(model)]", "resource owner"),
     ("sim._batch_streams = []", "batch publication"),
     ("w.mesh_budget = budget", "Execution owns"),
     ("jobs = props.multi_processor_count", "MeshBudget"),

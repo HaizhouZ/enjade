@@ -304,26 +304,22 @@ def _body_chunks(analytic: cutlass.Constexpr, body_dofs: cutlass.Constexpr, ids:
     reduced_channels = 72 if body_dofs == 12 else channels
     reduced = smem.allocate_tensor(cutlass.Float32, cute.make_layout((reduced_channels,)))
     lane = cute.arch.thread_idx()[0]
-    body, start, end = (
-        cutlass.Int32(chunks[chunk, 0]),
-        cutlass.Int32(chunks[chunk, 1]),
-        cutlass.Int32(chunks[chunk, 2]),
-    )
-    vertex = start
+    # Rigid slots do not move when a soft prefix grows or splits.
+    body = cutlass.Int32(chunks[chunk, 0])
+    slot = cutlass.Int32(chunks[chunk, 1])
+    vertex = cutlass.Int32(I[Field.soft_vertex_count]) + slot
     accum = cute.make_rmem_tensor(cute.make_layout((72 if body_dofs == 12 else channels,)), cutlass.Float32)
     for i in cutlass.range_constexpr(accum.shape[0]):
         accum[i] = 0.0
-    has_mesh = cutlass.Boolean(False)
-    if vertex < end:
-        lo = cutlass.Int32(I[cutlass.Int32(layout[Field.contact_offsets]) + vertex])
-        hi = cutlass.Int32(ends[w, vertex])
-        has_mesh = hi > lo
-        for idx in cutlass.range(cute.ceil_div(hi - lo, threads)):
-            pos = lo + idx * threads + lane
-            if pos < hi:
-                _chunk_contact(body, w, pos, accum, analytic, body_dofs, ids, weights, contact_data, inputs, sources, integers, positions, trial, points)
-        if cute.size(plane_table, mode=[1]) > 0 and lane == 0:
-            _chunk_plane(vertex, body, w, accum, analytic, body_dofs, integers, positions, trial, points, scalars, plane_tangent, prior, plane_table, plane_active, plane_state, plane_compliance, plane_tangent_compliance)
+    lo = cutlass.Int32(I[cutlass.Int32(layout[Field.contact_offsets]) + vertex])
+    hi = cutlass.Int32(ends[w, vertex])
+    has_mesh = hi > lo
+    for idx in cutlass.range(cute.ceil_div(hi - lo, threads)):
+        pos = lo + idx * threads + lane
+        if pos < hi:
+            _chunk_contact(body, w, pos, accum, analytic, body_dofs, ids, weights, contact_data, inputs, sources, integers, positions, trial, points)
+    if cute.size(plane_table, mode=[1]) > 0 and lane == 0:
+        _chunk_plane(vertex, body, w, accum, analytic, body_dofs, integers, positions, trial, points, scalars, plane_tangent, prior, plane_table, plane_active, plane_state, plane_compliance, plane_tangent_compliance)
     if has_mesh:
         for i in cutlass.range_constexpr(reduced_channels):
             value = cutlass.Float32(accum[i])
@@ -351,7 +347,6 @@ def _body_chunks(analytic: cutlass.Constexpr, body_dofs: cutlass.Constexpr, ids:
                 )
     else:
         # Six-DOF and MPM coefficient readers share geometry indexing.
-        slot = vertex - cutlass.Int32(I[Field.soft_vertex_count])
         for i in cutlass.range(cute.arch.thread_idx()[0], channels, cute.arch.block_dim()[0]):
             partial[w, slot, i] = reduced[i]
 
@@ -670,7 +665,7 @@ def body_reduce(*args):
 
 @cute.kernel
 def _initialize_6d(Pose: cute.Tensor, Angular: cute.Tensor, rdot: cute.Tensor,
-                   ranges: cute.Tensor, chunks: cute.Tensor, integers: cute.Tensor):
+                   ranges: cute.Tensor, chunks: cute.Tensor):
     body, world = cute.arch.block_idx()[0:2]
     for lane in cutlass.range(cute.arch.thread_idx()[0], 32, cute.arch.block_dim()[0]):
         if lane == 0:
@@ -688,9 +683,7 @@ def _initialize_6d(Pose: cute.Tensor, Angular: cute.Tensor, rdot: cute.Tensor,
                 )
         for index in cutlass.range(cutlass.Int32(ranges[body]) + lane, cutlass.Int32(ranges[body + 1]), 32):
             chunks[index, 0] = body
-            soft_n = cutlass.Int32(integers[0, Field.soft_vertex_count])
-            chunks[index, 1] = soft_n + index
-            chunks[index, 2] = soft_n + index + 1
+            chunks[index, 1] = index
 
 
 @variants(())
@@ -701,11 +694,10 @@ def initialize_6d(
     rdot: cute.Tensor,
     ranges: cute.Tensor,
     chunks: cute.Tensor,
-    integers: cute.Tensor,
     stream: cuda.CUstream,
 ):
     if cute.size(pose, mode=[0]) > 0 and cute.size(pose, mode=[1]) > 0:
-        _initialize_6d(pose, angular, rdot, ranges, chunks, integers).launch(
+        _initialize_6d(pose, angular, rdot, ranges, chunks).launch(
             grid=[cute.size(pose, mode=[1]), cute.size(pose, mode=[0]), 1], block=[32, 1, 1], stream=stream,
         )
 
@@ -724,7 +716,7 @@ def aot_arguments(function, choices):
         "body_points": {'points_tensor': 3, 'pose': 3, 'motion_tensor': 3, 'curve_tensor': 3, 'integers': 2, 'positions': 3, 'displacement': 3, 'aligned': 3, 'scalars': 2, 'output': 3},
         "body_bulk": {'joint_offsets': 1, 'joint_partial': 3, 'joint_entries': 1, 'mode': 1, 'scalars': 2, 'integers': 2, 'trial': 3, 'params': 3, 'mass_matrix': 3, 'inertia': 3, 'diagnostic': 2, 'bulk_diagonal': 2, 'displacement': 3},
         "body_reduce": {'joint_offsets': 1, 'joint_partial': 3, 'joint_entries': 1, 'scalars': 2, 'integers': 2, 'trial': 3, 'params': 3, 'mass_matrix': 3, 'inertia': 3, 'ranges': 1, 'partial': 3, 'displacement': 3, 'mode': 1, 'diagnostic': 2, 'inverse': 4, 'residual': 3},
-        "initialize_6d": {'pose': 3, 'angular': 3, 'rdot': 4, 'ranges': 1, 'chunks': 2, 'integers': 2},
+        "initialize_6d": {'pose': 3, 'angular': 3, 'rdot': 4, 'ranges': 1, 'chunks': 2},
     }
 
     def layout(name):

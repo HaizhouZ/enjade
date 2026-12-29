@@ -1280,7 +1280,7 @@ def vertex_force(material_offsets, incidence, forces, vertex, total, factors=Non
     # Compact solves also need the full diagonal before contact compliance.
     for axis in cutlass.range_constexpr(3):
         total[axis] = cutlass.Float32(0)
-    for at in range(cutlass.Int32(material_offsets[vertex]), cutlass.Int32(material_offsets[vertex + 1])):
+    for at in range(cutlass.Int32(material_offsets[vertex, 0]), cutlass.Int32(material_offsets[vertex, 1])):
         code = cutlass.Int32(incidence[at])
         if cutlass.const_expr(factors is not None):
             factor_add(factors, code // 4, code % 4, code % 4, h, tri_count, True, reinforced)
@@ -1659,8 +1659,8 @@ def _contact(body_dofs: cutlass.Constexpr, diagnostic: cute.Tensor, active_rows:
             cute.arch.sync_warp()
             # Reuse the contact tile to gather one incidence per lane. The
             # three component owners still sum in the original incidence order.
-            begin = cutlass.Int32(material_offsets[vertex])
-            end = cutlass.Int32(material_offsets[vertex + 1])
+            begin = cutlass.Int32(material_offsets[vertex, 0])
+            end = cutlass.Int32(material_offsets[vertex, 1])
             r = cutlass.Float32(0)
             for start in range(begin, end, 32):
                 cute.arch.sync_warp()
@@ -1893,8 +1893,8 @@ publish = linear_kernel(_publish, lambda a: 8 * cute.size(a.residual, mode=[0]))
 @cute.jit
 def material_pair_sum(factors, contributions, sources, task, h, tri_count,
                       tetrahedral: cutlass.Constexpr, reinforced: cutlass.Constexpr, lane, width: cutlass.Constexpr):
-    begin = cutlass.Int32(contributions[task])
-    end = cutlass.Int32(contributions[task + 1])
+    begin = cutlass.Int32(contributions[task, 0])
+    end = cutlass.Int32(contributions[task, 1])
     for at in range(begin + lane, end, width):
         code = cutlass.Int32(sources[at])
         factor_add(factors, code // 16, code % 16 // 4, code % 4, h, tri_count, tetrahedral, reinforced)
@@ -1971,7 +1971,7 @@ def _soft_bulk(tetrahedral: cutlass.Constexpr, reinforced: cutlass.Constexpr, in
     width = 8 if cutlass.const_expr(tetrahedral) else 1
     vertex = (block * 128 + thread) // width
     sublane = thread % width
-    valid = vertex < cute.size(offsets, mode=[0]) - 1 and diagnostic[0, 0] == 0
+    valid = vertex < cute.size(offsets, mode=[0]) and diagnostic[0, 0] == 0
     mass = cutlass.Float32(0.0)
     movable = cutlass.Boolean(False)
     d = cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
@@ -1988,8 +1988,8 @@ def _soft_bulk(tetrahedral: cutlass.Constexpr, reinforced: cutlass.Constexpr, in
             cutlass.Int32(integers[0, cutlass.Int32(integers[0, Field.particle_flags]) + vertex]) & 1
         ) != 0 and mass > 0
         if movable:
-            begin = cutlass.Int32(offsets[vertex])
-            end = cutlass.Int32(offsets[vertex + 1])
+            begin = cutlass.Int32(offsets[vertex, 0])
+            end = cutlass.Int32(offsets[vertex, 1])
             for at in range(begin + sublane, end, width):
                 code = cutlass.Int32(incidence[at])
                 if cutlass.const_expr(tetrahedral):
@@ -2025,7 +2025,7 @@ def _soft_bulk(tetrahedral: cutlass.Constexpr, reinforced: cutlass.Constexpr, in
 @cute.jit
 def soft_bulk(*args):
     a = soft_bulk.arguments(*args)
-    count = cute.size(a.offsets, mode=[0]) - 1
+    count = cute.size(a.offsets, mode=[0])
     if count > 0:
         vertices = 16 if cutlass.const_expr(a.tetrahedral) else 128
         _soft_bulk(*args[:-1]).launch(grid=(cute.ceil_div(count, vertices), 1, 1), block=(128, 1, 1), stream=a.stream)
@@ -2214,13 +2214,16 @@ def _order(indices_only: cutlass.Constexpr, body_parts: cutlass.Constexpr, statu
         if cutlass.const_expr(not indices_only):
             assert material_rows is not None and material_columns is not None
             assert support_bits is not None and degrees is not None
+            # The material queue can change a row without any contact births.
+            if row < cutlass.Int32(integers[0, Field.soft_vertex_count]):
+                rebuild = rebuild or degrees[row] < 0
             if rebuild:
                 for word in range(thread, cute.ceil_div((cutlass.Int32(0) if indices_only else cutlass.Int32(integers[0, Field.soft_vertex_count]) + body_parts * cutlass.Int32(integers[0, Field.body_count])), 32),  32):
                     bits[word] = cutlass.Uint32(0)
                 cute.arch.sync_warp()
                 for j in range(
-                    cutlass.Int32(material_rows[row]) + thread,
-                    cutlass.Int32(material_rows[row + 1]),
+                    cutlass.Int32(material_rows[row, 0]) + thread,
+                    cutlass.Int32(material_rows[row, 1]),
                      32,
                 ):
                     column = cutlass.Int32(material_columns[j])
@@ -2444,7 +2447,7 @@ def _columns(rows: cute.Tensor, metadata: cute.Tensor, bits: cute.Tensor, diagno
                 cute.arch.sync_warp()
                 begin = cutlass.Int32(rows[4 * row])
                 end = cutlass.Int32(rows[4 * row + 1])
-                for task in range(pair_rows[row] + thread, pair_rows[row + 1], 32):
+                for task in range(pair_rows[row, 0] + thread, pair_rows[row, 1], 32):
                     peer = cutlass.Int32(pairs[task, 1])
                     if peer != row:
                         target = find_column(metadata, begin, end, peer)
@@ -2617,7 +2620,7 @@ references = linear_kernel(_references, lambda a: (cute.size(a.rows, mode=[0]) -
 
 @cute.kernel
 def _support_bits(body_parts: cutlass.Constexpr, bits: cute.Tensor, material_rows: cute.Tensor, material_columns: cute.Tensor, joint_offsets: cute.Tensor, joint_entries: cute.Tensor, joint_ids: cute.Tensor):
-    soft = cute.size(material_rows, mode=[0]) - 1
+    soft = cute.size(material_rows, mode=[0])
     nodes = cute.size(bits, mode=[0])
     words = cute.ceil_div(nodes, 32)
     block = cute.arch.block_idx()[0]
@@ -2630,7 +2633,7 @@ def _support_bits(body_parts: cutlass.Constexpr, bits: cute.Tensor, material_row
             bits[row, words] = cutlass.Uint32(0xffffffff) >> (32 - cute.ceil_div(words, 32))
         if row < soft:
             for entry in range(
-                cutlass.Int32(material_rows[row]), cutlass.Int32(material_rows[row + 1])
+                cutlass.Int32(material_rows[row, 0]), cutlass.Int32(material_rows[row, 1])
             ):
                 col = cutlass.Int32(material_columns[entry])
                 if col != row:
@@ -2852,6 +2855,12 @@ def _retire(contact_sources: cute.Tensor, status: cute.Tensor, control: cute.Ten
 def _retire_rows(contact_sources: cute.Tensor, status: cute.Tensor, control: cute.Tensor, order_rank: cute.Tensor, previous: cute.Tensor, seen: cute.Tensor, free: cute.Tensor, free_count: cute.Tensor, ids: cute.Tensor):
     block = cute.arch.block_idx()[0]
     thread = cute.arch.thread_idx()[0]
+    # Slot 4 survives the contact pass reset. Consume it once, before
+    # order and prefix, without restarting the history epoch.
+    if block == 0 and thread == 0 and cute.size(control, mode=[1]) > 4:
+        if control[0, 4] != 0:
+            cute.arch.atomic_or(control.iterator+3, cutlass.Int32(1))
+            control[0, 4] = cutlass.Int32(0)
     for row in range(
         block * 128 + thread,
         cutlass.Int32(control[0, 1]),
@@ -2987,17 +2996,17 @@ _AOT_ENTRIES = (
     (counts, (('integers', 'Int32', 2), ('status', 'Int32', 2), ('contact_ends', 'Int32', 2), ('reserve', 'Int32', 1), ('arena', 'Int8', 1), ('control', 'Int32', 2), ('ids', 'Int32', 3), ('order_work', 'Int32', 2), ('plane_counts', 'Int32', 1), ('cursor', 'Int32', 2), ('vertex_degrees', 'Int32', 2), ('contact_offsets', 'Int32', 2),)),
     (reset, (('control', 'Int32', 2), ('order_offsets', 'Int32', 2), ('contact_ends', 'Int32', 2), ('contact_offsets', 'Int32', 2), ('integers', 'Int32', 2), ('cursor', 'Int32', 2), ('bits', 'Uint32', 2), ('pattern', 'Uint32', 2),)),
     (emit, (('status', 'Int32', 2), ('integers', 'Int32', 2), ('control', 'Int32', 2), ('history_rows', 'Int32', 2), ('contact_ids', 'Int32', 3), ('order_rank', 'Int32', 2), ('reserve', 'Int32', 1), ('cursor', 'Int32', 2), ('births', 'Int32', 2), ('support_bits', 'Uint32', 2), cutlass.Int32,)),
-    (order, (('status', 'Int32', 2), ('integers', 'Int32', 2), ('control', 'Int32', 2), ('contact_ids', 'Int32', 3), ('order_rank', 'Int32', 2), ('keys', 'Int32', 3), ('order_work', 'Int32', 2), ('order_offsets', 'Int32', 2), ('contact_ends', 'Int32', 2), ('reserve', 'Int32', 1), ('contact_sources', 'Int32', 2), ('cursor', 'Int32', 2), ('contact_offsets', 'Int32', 2), ('births', 'Int32', 2), ('material_rows', 'Int32', 1), ('material_columns', 'Int32', 1), ('support_bits', 'Uint32', 2), ('degrees', 'Int32', 1),)),
+    (order, (('status', 'Int32', 2), ('integers', 'Int32', 2), ('control', 'Int32', 2), ('contact_ids', 'Int32', 3), ('order_rank', 'Int32', 2), ('keys', 'Int32', 3), ('order_work', 'Int32', 2), ('order_offsets', 'Int32', 2), ('contact_ends', 'Int32', 2), ('reserve', 'Int32', 1), ('contact_sources', 'Int32', 2), ('cursor', 'Int32', 2), ('contact_offsets', 'Int32', 2), ('births', 'Int32', 2), ('material_rows', 'Int32', 2), ('material_columns', 'Int32', 1), ('support_bits', 'Uint32', 2), ('degrees', 'Int32', 1),)),
     (prefix, (('rows', 'Int32', 1), ('degrees', 'Int32', 1), ('row_arena', 'Int8', 1), ('active', 'Int32', 1), ('bounds', 'Int32', 1), ('partition_prefix', 'Int32', 1), ('diagnostic', 'Int32', 2), ('status', 'Int32', 2), ('integers', 'Int32', 2), ('control', 'Int32', 2), cutlass.Int32,)),
-    (columns, (('rows', 'Int32', 1), ('metadata', 'Int32', 2), ('bits', 'Uint32', 2), ('diagnostic', 'Int32', 2), ('control', 'Int32', 2), ('integers', 'Int32', 2), ('pairs', 'Int32', 2), ('pair_rows', 'Int32', 1), cutlass.Int32, cutlass.Int32,)),
+    (columns, (('rows', 'Int32', 1), ('metadata', 'Int32', 2), ('bits', 'Uint32', 2), ('diagnostic', 'Int32', 2), ('control', 'Int32', 2), ('integers', 'Int32', 2), ('pairs', 'Int32', 2), ('pair_rows', 'Int32', 2), cutlass.Int32, cutlass.Int32,)),
     (references, (('contact_ends', 'Int32', 2), ('metadata', 'Int32', 2), ('coefficients', 'Float32', 1), ('control', 'Int32', 2), ('numeric_counts', 'Int32', 2), ('contact_sources', 'Int32', 2), ('corner_masks', 'Int32', 2), ('reserve', 'Int32', 1), ('rows', 'Int32', 1), ('diagnostic', 'Int32', 2), ('integers', 'Int32', 2), ('cursor', 'Int32', 2), ('births', 'Int32', 2), ('contact_offsets', 'Int32', 2),)),
     (factors, (('factors_out', 'Float32', 2), ('forces', 'Float32', 2), ('elements', 'Uint32', 2), ('aligned', 'Float32', 3), ('prior0', 'Float32', 3), ('prior1', 'Float32', 3), ('integers', 'Int32', 2), ('scalars', 'Float32', 2), cutlass.Int32, cutlass.Boolean,)),
-    (soft_bulk, (('integers', 'Int32', 2), ('scalars', 'Float32', 2), ('offsets', 'Int32', 1), ('incidence', 'Int32', 1), ('factors', 'Float32', 2), ('diagnostic', 'Int32', 2), ('bulk_diagonal', 'Float32', 2), cutlass.Int32,)),
-    (material, (('diagnostic', 'Int32', 2), ('tiles', 'Int32', 2), ('factors_out', 'Float32', 2), ('contact_ends', 'Int32', 2), ('active', 'Int32', 1), ('coefficients', 'Float32', 1), ('inverse', 'Float32', 2), ('rhs', 'Float32', 1), ('forces', 'Float32', 2), ('contributions', 'Int32', 1), ('sources', 'Int32', 1), ('material_offsets', 'Int32', 1), ('incidence', 'Int32', 1), ('contact_offsets', 'Int32', 2), ('integers', 'Int32', 2), ('scalars', 'Float32', 2), ('positions', 'Float32', 3), ('plane_table', 'Float32', 3), ('plane_active', 'Int32', 3), ('plane_state', 'Float32', 4), ('plane_depth', 'Float32', 3), ('plane_tangent', 'Float32', 4), ('plane_compliance', 'Float32', 3), cutlass.Int32, cutlass.Float32,)),
-    (contact, (('diagnostic', 'Int32', 2), ('active_rows', 'Int32', 1), ('inverse', 'Float32', 2), ('rows', 'Int32', 1), ('metadata', 'Int32', 2), ('coefficients', 'Float32', 1), ('forces', 'Float32', 2), ('reserve', 'Int32', 1), ('rhs', 'Float32', 1), ('integers', 'Int32', 2), ('scalars', 'Float32', 2), ('positions', 'Float32', 3), ('numeric_counts', 'Int32', 2), ('history_data', 'Float32', 3), ('contact_inputs', 'Float32', 3), ('material_offsets', 'Int32', 1), ('incidence', 'Int32', 1), ('births', 'Int32', 2), ('body_basis', 'Float32', 4), ('body_points', 'Float32', 3), ('body_trial', 'Float32', 3), ('plane_table', 'Float32', 3), ('plane_active', 'Int32', 3), ('plane_state', 'Float32', 4), ('plane_depth', 'Float32', 3), ('plane_tangent', 'Float32', 4), ('plane_compliance', 'Float32', 3), cutlass.Boolean, cutlass.Float32,)),
+    (soft_bulk, (('integers', 'Int32', 2), ('scalars', 'Float32', 2), ('offsets', 'Int32', 2), ('incidence', 'Int32', 1), ('factors', 'Float32', 2), ('diagnostic', 'Int32', 2), ('bulk_diagonal', 'Float32', 2), cutlass.Int32,)),
+    (material, (('diagnostic', 'Int32', 2), ('tiles', 'Int32', 2), ('factors_out', 'Float32', 2), ('contact_ends', 'Int32', 2), ('active', 'Int32', 1), ('coefficients', 'Float32', 1), ('inverse', 'Float32', 2), ('rhs', 'Float32', 1), ('forces', 'Float32', 2), ('contributions', 'Int32', 2), ('sources', 'Int32', 1), ('material_offsets', 'Int32', 2), ('incidence', 'Int32', 1), ('contact_offsets', 'Int32', 2), ('integers', 'Int32', 2), ('scalars', 'Float32', 2), ('positions', 'Float32', 3), ('plane_table', 'Float32', 3), ('plane_active', 'Int32', 3), ('plane_state', 'Float32', 4), ('plane_depth', 'Float32', 3), ('plane_tangent', 'Float32', 4), ('plane_compliance', 'Float32', 3), cutlass.Int32, cutlass.Float32,)),
+    (contact, (('diagnostic', 'Int32', 2), ('active_rows', 'Int32', 1), ('inverse', 'Float32', 2), ('rows', 'Int32', 1), ('metadata', 'Int32', 2), ('coefficients', 'Float32', 1), ('forces', 'Float32', 2), ('reserve', 'Int32', 1), ('rhs', 'Float32', 1), ('integers', 'Int32', 2), ('scalars', 'Float32', 2), ('positions', 'Float32', 3), ('numeric_counts', 'Int32', 2), ('history_data', 'Float32', 3), ('contact_inputs', 'Float32', 3), ('material_offsets', 'Int32', 2), ('incidence', 'Int32', 1), ('births', 'Int32', 2), ('body_basis', 'Float32', 4), ('body_points', 'Float32', 3), ('body_trial', 'Float32', 3), ('plane_table', 'Float32', 3), ('plane_active', 'Int32', 3), ('plane_state', 'Float32', 4), ('plane_depth', 'Float32', 3), ('plane_tangent', 'Float32', 4), ('plane_compliance', 'Float32', 3), cutlass.Boolean, cutlass.Float32,)),
     (body, (('diagnostic', 'Int32', 2), ('inverse', 'Float32', 2), ('rows', 'Int32', 1), ('metadata', 'Int32', 2), ('coefficients', 'Float32', 1), ('contact_ends', 'Int32', 2), ('contact_sources', 'Int32', 2), ('rhs', 'Float32', 1), ('residual', 'Float32', 3), ('integers', 'Int32', 2), ('positions', 'Float32', 3), ('history_data', 'Float32', 3), ('history_ids', 'Int32', 3), ('history_weights', 'Float32', 3), ('contact_inputs', 'Float32', 3), ('contact_offsets', 'Int32', 2), ('body_mode', 'Int32', 1), ('body_ranges', 'Int32', 1), ('body_inverse', 'Float32', 4), ('mass_matrix', 'Float32', 3), ('body_partial', 'Float32', 3), ('body_basis', 'Float32', 4), ('body_points', 'Float32', 3), ('body_trial', 'Float32', 3), ('body_diagonal', 'Float32', 6), ('body_rhs', 'Float32', 3), ('joint_offsets', 'Int32', 1), ('joint_entries', 'Int32', 1), ('joint_ids', 'Int32', 2), ('joint_partial', 'Float32', 3), ('joint_cross', 'Float32', 4), cutlass.Boolean,)),
     (publish, (('inverse', 'Float32', 2), ('diagnostic', 'Int32', 2), ('residual', 'Float32', 3), ('rhs', 'Float32', 1), ('integers', 'Int32', 2), ('scalars', 'Float32', 2), ('rows', 'Int32', 1), ('metadata', 'Int32', 2), ('coefficients', 'Float32', 1),)),
-    (support_bits, (('bits', 'Uint32', 2), ('material_rows', 'Int32', 1), ('material_columns', 'Int32', 1), ('joint_offsets', 'Int32', 1), ('joint_entries', 'Int32', 1), ('joint_ids', 'Int32', 2),)),
+    (support_bits, (('bits', 'Uint32', 2), ('material_rows', 'Int32', 2), ('material_columns', 'Int32', 1), ('joint_offsets', 'Int32', 1), ('joint_entries', 'Int32', 1), ('joint_ids', 'Int32', 2),)),
     (support_degrees, (('bits', 'Uint32', 2), ('degrees', 'Int32', 1),)),
 )
 

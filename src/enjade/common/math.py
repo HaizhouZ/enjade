@@ -66,3 +66,53 @@ def ilogbf(value: cutlass.Float32) -> cutlass.Int32:
 @cute.extern(name="__nv_ldexpf", overloaded=False)
 def ldexp(value: cutlass.Float32, exponent: cutlass.Int32) -> cutlass.Float32:
     ...
+
+
+@cute.jit
+def jacobi_columns(f, v, stretch, tolerance: cutlass.Constexpr = 1e-7):
+    # One-sided Jacobi. Columns of f retain the left singular vectors
+    # multiplied by their respective stretches, including the signed frame.
+    v.fill(0.0)
+    for k in cutlass.range_constexpr(3):
+        v[k, k] = 1.0
+    sweep, changed = cutlass.Int32(0), cutlass.Boolean(True)
+    while sweep < 8 and changed:
+        changed = cutlass.Boolean(False)
+        for p in cutlass.range_constexpr(2):
+            for q in cutlass.range_constexpr(p + 1, 3):
+                a, b, g = f.element_type(0), f.element_type(0), f.element_type(0)
+                for k in cutlass.range_constexpr(3):
+                    a += f[k, p] * f[k, p]
+                    b += f[k, q] * f[k, q]
+                    g += f[k, p] * f[k, q]
+                if abs(g) > tolerance * cute.math.sqrt(abs(a * b)):
+                    u = (b - a) / (2.0 * g)
+                    t = cute.math.copysign(1.0 / (abs(u) + cute.math.sqrt(1.0 + u * u)), u)
+                    c = cute.math.rsqrt(1.0 + t * t)
+                    s = t * c
+                    for k in cutlass.range_constexpr(3):
+                        x, y = f[k, p], f[k, q]
+                        f[k, p], f[k, q] = x * c - y * s, x * s + y * c
+                        x, y = v[k, p], v[k, q]
+                        v[k, p], v[k, q] = x * c - y * s, x * s + y * c
+                    changed = cutlass.Boolean(True)
+        sweep += 1
+    for j in cutlass.range_constexpr(3):
+        stretch[j] = cute.math.sqrt(dot(f[None, j], f[None, j]))
+
+
+@cute.jit
+def block_sum(v, scratch, log_warps: cutlass.Constexpr = 3):
+    """Sum one FP64 value per lane using one shared double per warp."""
+    for k in cutlass.range_constexpr(5):
+        v += cute.arch.shuffle_sync_down(v, 16 >> k)
+    tid = cute.arch.thread_idx()[0]
+    lane = tid % 32
+    cute.arch.sync_threads()
+    if lane == 0:
+        scratch[tid // 32] = v
+    cute.arch.sync_threads()
+    v = scratch[lane] if lane < (1 << log_warps) else cutlass.Float64(0)
+    for k in cutlass.range_constexpr(log_warps):
+        v += cute.arch.shuffle_sync_down(v, (1 << (log_warps-1)) >> k)
+    return cute.arch.shuffle_sync(v, 0)

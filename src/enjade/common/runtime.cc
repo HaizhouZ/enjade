@@ -8,6 +8,7 @@ struct Graph {
   cudaGraph_t graph = nullptr;
   cudaGraphExec_t executable = nullptr;
   cudaStream_t capture_stream = nullptr;
+  cudaEvent_t fence = nullptr;
   bool capturing = false;
 };
 cudaStream_t stream(int64_t value) { return reinterpret_cast<cudaStream_t>(value); }
@@ -19,6 +20,7 @@ void vertex_graph_destroy(void *opaque) {
   auto *g = static_cast<Graph *>(opaque);
   if (!g) return;
   if (g->capturing) cudaStreamEndCapture(g->capture_stream, &g->graph);
+  if (g->fence) cudaEventDestroy(g->fence);
   if (g->executable) cudaGraphExecDestroy(g->executable);
   if (g->graph) cudaGraphDestroy(g->graph);
   delete g;
@@ -47,6 +49,41 @@ int vertex_graph_end(void *opaque, int success) {
 int vertex_graph_launch(void *opaque, int64_t handle) {
   auto *g = static_cast<Graph *>(opaque);
   return int(g && g->executable ? cudaGraphLaunch(g->executable, stream(handle)) : cudaErrorInvalidValue);
+}
+// Keep conditional nodes in the executable that owns their handles.
+// A launch on the legacy default stream would serialize against all
+// earlier workers. Fork every world, then join them on the caller.
+int vertex_graph_launch_batch(void *const *frames, int count, int concurrent, int64_t handle) {
+  auto caller = stream(handle);
+  auto frame = [&](int i) { return static_cast<Graph *>(frames[i]); };
+  if (!frames || count < 1) return int(cudaErrorInvalidValue);
+  for (int i = 0; i < count; ++i) {
+    auto *g = frame(i);
+    if (!g || !g->executable) return int(cudaErrorInvalidValue);
+    if (concurrent && !g->fence) {
+      auto error = cudaEventCreateWithFlags(&g->fence, cudaEventDisableTiming);
+      if (error != cudaSuccess) return int(error);
+    }
+  }
+  // Reuse the last fence after all waits on its initial record are queued.
+  auto ready = frame(count - 1)->fence;
+  auto error = concurrent ? cudaEventRecord(ready, caller) : cudaSuccess;
+  int pending = 0;
+  for (int i = 0; i < count && error == cudaSuccess; ++i) {
+    auto *g = frame(i);
+    auto target = concurrent ? g->capture_stream : caller;
+    if (concurrent) error = cudaStreamWaitEvent(target, ready);
+    if (error == cudaSuccess) error = cudaGraphLaunch(g->executable, target);
+    if (error == cudaSuccess && concurrent) {
+      error = cudaEventRecord(g->fence, target);
+      if (error == cudaSuccess) ++pending;
+    }
+  }
+  for (int i = 0; i < pending; ++i) {
+    auto joined = cudaStreamWaitEvent(caller, frame(i)->fence);
+    if (error == cudaSuccess) error = joined;
+  }
+  return int(error);
 }
 int vertex_capture_tail(int64_t handle, cudaGraphNode_t *tail) {
   return enjade::capture_tail(stream(handle), tail);

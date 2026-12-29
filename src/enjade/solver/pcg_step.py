@@ -107,8 +107,8 @@ class ResidentOperands:
     chain: tuple = (None,) * 4
     sections: tuple = (0,) * 4
     precision: int = 0
-    fields: tuple = (None,) * 14
-    settings: tuple = (0,) * 8
+    fields: tuple = (None,) * 10
+    settings: tuple = (0,) * 7
     dt: float = 0.0
 
 
@@ -117,7 +117,7 @@ class PCGAlgo(BindingOwner):
     jacobi_workers = 0
     split = 0
 
-    def _bind_operator(self, budget=None, sections=None):
+    def _bind_operator(self, budget=None, sections=None, scratch=None):
         """Compact rows may exceed one cooperative wave. Every pass is grid-stride."""
         import numpy as np
 
@@ -126,9 +126,9 @@ class PCGAlgo(BindingOwner):
         if not hasattr(self, "workspace"):
             self.history = None
             self.soft_result = d.displacement.view(-1, 3) if d.is_mpm else d.soft_result
-            vectors = gpu.empty((3, len(d.solution), 3))
+            vectors = scratch("vectors", (3, len(d.solution), 3))
             self.workspace = MatrixFreeWorkspace(
-                residual=gpu.empty_like(d.solution) if d.is_mpm else d.residual,
+                residual=scratch("residual", d.solution.shape) if d.is_mpm else d.residual,
                 direction=vectors[0], product=vectors[1], preconditioned=vectors[2],
                 sums=sums,
             )
@@ -222,8 +222,10 @@ class PCGAlgo(BindingOwner):
 
     def __init__(
         self, assembly, inner=0, *, residual_forwarding=True, budget=None,
-        pcg_radius=0, pcg_neighbors=6, sections=None,
+        pcg_radius=0, pcg_neighbors=6, sections=None, scratch=None,
     ):
+        if scratch is None:
+            scratch = lambda name, shape: gpu.empty(shape, dtype=assembly.rhs.dtype)
         data = self.assembly = assembly
         self.inner = int(inner)
         self._exit = None
@@ -251,7 +253,7 @@ class PCGAlgo(BindingOwner):
                 # consume rows directly without cooperative PCG caches.
                 data.bounds = gpu.zeros(2, dtype=gpu.int32)
                 data.partition_prefix = data.bounds
-            self._bind_operator(budget, sections)
+            self._bind_operator(budget, sections, scratch)
             return
 
         self.blocks, self.cache_blocks, packed = _mesh_launch(data, self.nodes, budget.concurrent)
@@ -260,8 +262,8 @@ class PCGAlgo(BindingOwner):
         self.soft_result = data.soft_result
         self.history = gpu.zeros_like(data.residual)
         self.workspace = PcgWorkspaceData(
-            exchange=gpu.empty(3 * self.nodes, dtype=data.rhs.dtype),
-            work=gpu.empty((2, 5, self.blocks), dtype=data.rhs.dtype),
+            exchange=scratch("exchange", (3 * self.nodes,)),
+            work=scratch("pcg_work", (2, 5, self.blocks)),
             residual=data.residual,
         )
         self._prepare_mesh()

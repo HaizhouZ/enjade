@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from contracts.scenes import slider, strand
 from scipy.spatial.transform import Rotation
-from solver_helpers import dat_pair, rod_integrals, seed_section
+from solver_helpers import dat_pair
 
 from enjade import (
     CosseratMaterial,
@@ -189,6 +189,15 @@ def test_rod_mesh_contact():
     assert floor.mean() < 0.1195
     assert c.vertices[:, 2].min() > floor.min()
     assert c.fit_error < 1e-5
+    world = c.world
+    world.update_material(tri_materials=world.model.data.tri_materials, stiffness_scale=1.1)
+    c.reset()
+    c.step()
+    world.model.contact.capacity = 2 * world.cap
+    c.reset()
+    assert c.state is world.rod and c.graph is c.simulation.graph
+    c.step()
+    c.check()
 
 
 @pytest.mark.parametrize("kind", ["mesh", "floating", "box", "free"])
@@ -204,26 +213,6 @@ def test_rod_articulated_contact(kind):
         c.download()
         assert c.fit_error < 1.0e-5
     assert c.simulation.worlds[0].body_pose.numpy()[1, 2] < 0.11995
-
-
-def test_fracture_preserves_strain_and_momentum():
-    r = CosseratRod(line(), pinned=[0])
-    r.v = np.linspace([0, 0, 0], [0.1, 0, 0], len(r.x))
-    assert r.fracture(0.04) is None
-    r.x[5:, 2] += 0.002
-    r.rest[4, 2] += 0.02
-    pieces = r.fracture(0.04, gap=0.0015)
-    a, b = pieces
-    assert a.pinned[0] and not b.pinned.any()
-    assert a.mass.sum() + b.mass.sum() == pytest.approx(r.mass.sum())
-    np.testing.assert_allclose(a.mass @ a.v + b.mass @ b.v, r.mass @ r.v)
-    assert a.energy() + b.energy() == pytest.approx(r.energy())
-    c = CudaRod(pieces, 0.002, contact=True)
-    c.set_load(gravity=0)
-    c.step()
-    c.download()
-    assert a.x[-1, 2] < b.x[0, 2]
-    assert np.isfinite(c.vertices).all()
 
 
 def test_long_and_disconnected_cuda_strands():
@@ -260,74 +249,11 @@ def test_crossed_strands():
     np.testing.assert_array_equal(b.x, b._initial[0])
 
 
-@pytest.mark.parametrize("pins", [[], [0, 10]])
-@pytest.mark.parametrize("fraction,gap", [(0.27, 0), (0.27, 0.002), (1.0, 0.002)])
-def test_off_center_rod_cut_conserves_orbital_and_section_momentum(pins, fraction, gap):
-    q = line()
-    q[:, 0] = np.sin(q[:, 2] * 15) * 0.03
-    r = CosseratRod(q, pinned=pins)
-    r.v = np.cross([1.0, 2.0, 0.5], q) + [0.4, 0.1, -0.2]
-    r.omega = np.column_stack([np.arange(11), np.ones(11), np.linspace(7, 14, 11)])
-    r.v[r.pinned] = r.omega[r.pinned] = 0.0
-    r.rest[2, 5] += 0.4
-    before = rod_integrals(r)
-    a, b = r._split(2, fraction, gap=gap)
-    np.testing.assert_allclose(rod_integrals(a) + rod_integrals(b), before, rtol=1e-12, atol=1e-18)
-    np.testing.assert_allclose(b.x[0] - a.x[-1], gap * a.R[-1, :, 2], atol=1e-16)
-    assert a.energy() + b.energy() == pytest.approx(r.energy(), abs=1e-16)
-    if pins:
-        for field in ("x", "v", "omega"):
-            np.testing.assert_array_equal(
-                [getattr(a, field)[0], getattr(b, field)[-1]], getattr(r, field)[pins]
-            )
-
-
-def test_rod_opening_at_clamp_is_rejected():
-    r = CosseratRod(line(), pinned=[4])
-    with pytest.raises(ValueError, match="pinned"):
-        r._split(3, 1, gap=0.001)
-    a, b = r._split(3, 1)
-    assert a.pinned[-1] and b.pinned[0]
-
-
-def test_repeated_cuts_on_deformed_clamped_strand():
-    rng = np.random.default_rng(142)
-    # Irregular reference intervals, elastic twist and nonuniform velocities.
-    q = np.cumsum(rng.uniform(-0.001, 0.001, (26, 3)) + [0.01, 0, 0], axis=0)
-    r = CosseratRod(q, pinned=[0, len(q) - 1])
-    r.R = Rotation.from_rotvec(rng.normal(0, 0.12, q.shape)).as_matrix() @ r.R
-    r.v[1:-1] = rng.normal(0, 0.5, (len(q) - 2, 3))
-    r.omega[1:-1] = rng.normal(0, 8, (len(q) - 2, 3))
-    r.rest[:, 5] += rng.normal(0, 0.35, len(q) - 1)
-    conserved, energy = rod_integrals(r), r.energy()
-    pieces = [r]
-    for fraction in (0.37, 0.72, 0.28, 0.43):
-        parent = max(pieces, key=lambda p: len(p.x))
-        pieces.remove(parent)
-        prior = rod_integrals(parent)
-        a, b = parent._split(len(parent.length) // 2, fraction, gap=0.0015)
-        np.testing.assert_allclose(rod_integrals(a) + rod_integrals(b), prior,
-                                   rtol=1e-12, atol=1e-18)
-        pieces.extend((a, b))
-    np.testing.assert_allclose(sum(map(rod_integrals, pieces)), conserved, rtol=1e-12, atol=1e-18)
-    assert sum(p.energy() for p in pieces) == pytest.approx(energy, rel=1e-12)
-
-
-def test_opening_reversing_clamped_segment_does_not_mutate_parent():
-    r = CosseratRod(line(), pinned=[0])
-    x = r.x.copy()
-    with pytest.raises(ValueError, match="reverses"):
-        r._split(0, 0.1, gap=0.005)
-    np.testing.assert_array_equal(r.x, x)
-    assert r.energy() == 0
-
-
-def test_rejected_load_does_not_reappear_after_cut():
+def test_rejected_load_is_atomic():
     rod = CudaRod(CosseratMaterial().create_rod(line()), 0.002)
     rod.set_load(gravity=0)
     with pytest.raises(ValueError, match="Nonfinite"):
         rod.set_load(forces=0.001, torques=np.nan)
-    seed_section(rod, 4)
     np.testing.assert_array_equal(rod.load.numpy(), 0)
 
 

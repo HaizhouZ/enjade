@@ -8,24 +8,29 @@ from enjade.common import runtime as gpu
 
 
 class Interface:
-    def __init__(self, layer):
-        pairs = layer._pairs
-        offset = np.r_[0, np.cumsum(np.bincount(pairs.ravel(), minlength=layer._size))]
-        if offset[-1] > np.iinfo(np.int32).max:
-            raise ValueError("Too many interface corners")
-        geometry = np.column_stack(
-            (layer.area, layer._height, layer._tangent.reshape(-1, 6))
-        )
-        self.pairs = gpu.tensor(pairs, dtype="int32")
-        self.rows = gpu.tensor(offset, dtype="int32")
-        self.order = gpu.tensor(np.argsort(pairs.ravel(), kind="stable"), dtype="int32")
-        self.shape = (
-            None if layer._layout.shape is None else gpu.tensor(layer._layout.shape)
-        )
-        self.geometry = gpu.tensor(geometry)
-        self.peak = gpu.tensor(layer.peak, dtype="float64")
-        self.values = gpu.empty((len(pairs), 6, 3), dtype="float64")
-        self.error = gpu.zeros((1,), dtype="int32")
+    def __init__(self, layer, storage=None, undo=None):
+        from enjade.model.mesh import incidence
+        from .lifecycle import topology_view
+
+        if storage is None:
+            storage = {}
+
+        def scratch(name, shape, dtype=gpu.float32):
+            return topology_view(storage, name, shape, dtype, undo=undo)
+
+        self.pairs = layer._indices
+        offsets, self.order = incidence(self.pairs, layer._size, scratch=scratch, slot="ply")
+        self.rows = scratch("ply_intervals", (layer._size, 2), gpu.int32)
+        self.rows[:, 0].copy_(offsets[:-1])
+        self.rows[:, 1].copy_(offsets[1:])
+        self.shape = layer._layout._shape
+        self.geometry = layer._geometry_data
+        n = len(self.pairs)
+        self.peak = scratch("peak", (n, 3), "float64")
+        if self.peak is not layer._peak:
+            self.peak.copy_(layer._peak)
+        self.values = topology_view(storage, "values", (n, 6, 3), "float64")
+        self.error = topology_view(storage, "error", (1,), gpu.int32).zero_()
         self.size = layer._size
         self.extra = None
         # All geometry and history pointers remain stable until a topology rebind.
@@ -37,7 +42,7 @@ class Interface:
 
         budget = (layer.bound.mesh_budget if layer.bound is not None else
                   MeshBudget.device(gpu.device_properties(), 1))
-        self.patch_workers = budget.workers(len(pairs))
+        self.patch_workers = budget.workers(n)
         self.gather_workers = budget.workers(self.size)
 
     def evaluate(self, law, x, load=None, external=0.0, *, status=None):

@@ -92,29 +92,8 @@ class ClothGalerkin:
         if not self.handle:
             raise RuntimeError("Cannot allocate the GPU Galerkin solver")
         weakref.finalize(self, self.lib.vertex_galerkin_destroy, self.handle)
-        model = world.model
-        flags = tensor(model.data.particle_flags, gpu.int32)[: system.soft]
-        triangles = tensor(model.data.tri_indices, gpu.int32)
-        data = model.data
-        mass = tensor(data.particle_mass)[:system.soft]
-        inputs = tuple(map(tensor, (
-            flags, triangles, mass, world.rest[:system.soft], data.tri_poses,
-            data.tri_areas, data.tri_materials, data.edge_indices,
-            data.edge_rest_length, data.edge_bending_properties,
-        )))
-        cache = world.preparation.cloth_bases
-        for saved, basis in tuple(cache.values()):
-            if len(basis) >= modes and all(equal(x, y) for x, y in zip(inputs, saved)):
-                break
-        else:
-            if not pd_cloth:
-                local = copy(local)
-                prepare_pd(local, world)
-            basis = self._basis(flags, triangles, modes, mass, local.plan)
-            saved = tuple(x.clone() for x in inputs)
-        cache[model] = saved, basis
-        self.basis = basis[:modes]
         self.image = gpu.empty((3, self.dimension, self.dofs // 3))
+        self.set_basis(self.prepare_basis(world, local, pd_cloth))
         kernels = programs().solver.galerkin
         self.action = gpu.BoundLaunch.from_arguments(
             kernels.action,
@@ -143,6 +122,35 @@ class ClothGalerkin:
                 system.soft,
             ),
         )
+
+    def prepare_basis(self, world, local, pd_cloth):
+        system, modes = self.assembly, self.dimension // 3
+        model = world.model
+        flags = tensor(model.data.particle_flags, gpu.int32)[: system.soft]
+        triangles = tensor(model.data.tri_indices, gpu.int32)
+        data = model.data
+        mass = tensor(data.particle_mass)[:system.soft]
+        inputs = tuple(map(tensor, (
+            flags, triangles, mass, world.rest[:system.soft], data.tri_poses,
+            data.tri_areas, data.tri_materials, data.edge_indices,
+            data.edge_rest_length, data.edge_bending_properties,
+        )))
+        cache = world.preparation.cloth_bases
+        for saved, basis in tuple(cache.values()):
+            if len(basis) >= modes and all(equal(x, y) for x, y in zip(inputs, saved)):
+                break
+        else:
+            if not pd_cloth:
+                local = copy(local)
+                prepare_pd(local, world)
+            basis = self._basis(flags, triangles, modes, mass, local.plan)
+            saved = tuple(x.clone() for x in inputs)
+        cache[model] = saved, basis
+        return basis[:modes]
+
+    def set_basis(self, basis):
+        self.basis = basis
+        system = self.assembly
         self.solve_arguments = tuple(
             t.data_ptr()
             for t in (

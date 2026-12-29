@@ -26,7 +26,9 @@ concurrent execution by default for these copies.
 The launch is asynchronous. Reading the result waits for completion.
 Four worlds advancing ten steps each produce forty environment steps.
 Use ``run.reset()`` to restart all episodes in place and reuse this graph.
-The no-argument ``sim.reset()`` rebuilds all worlds and invalidates the run.
+The no-argument ``sim.reset()`` resets all worlds in place, releases the run
+and returns control to synchronous stepping. An unchanged solver and its
+previous step graph are reused.
 
 .. _episode-resets:
 
@@ -44,11 +46,21 @@ The following example continues from the captured ten-step run above.
    sim.reset(mask=[False, True, False, True])  # same run, no recapture
 
 A selected world recovers its initial positions, velocities, rigid and joint
-state, control targets and particles. The reset clears applied forces, contact
-history, solver history and errors. It keeps the model, materials, device
-addresses and graph. Reset any private policy or controller memory separately.
+state, control targets and particles. The reset clears applied forces, rod torques,
+contact history, solver history and errors. Rod gravity is retained. It keeps the model, materials, device
+addresses and graph for an unchanged layout. After ``world.update_material()``,
+include all edited worlds in the reset. The solver refreshes material data in
+place. A diverging world gets a private copy of shared element data on first
+write. New addresses or a change of kernel specialization require a new
+capture. Reset any private policy or controller memory separately.
 A recording is valid through that world's ``completed`` frame. Later slots are
 overwritten as the new episode advances.
+
+Reset restores the initial contact and sparse matrix row reservations in the
+existing GPU buffers. Changes to ``world.model.contact.capacity`` or
+``sim.cache_capacity`` persist across resets. During a captured run,
+``run.reset()`` keeps the layout fixed. Call ``sim.reset()`` without arguments
+to release the run and apply new limits.
 
 For reinforcement learning, obtain the CUDA mask once before the loop.
 PyTorch can write the termination flags into this shared buffer directly.
@@ -113,7 +125,7 @@ object. Use ``device="cuda"`` to keep the result on the GPU.
 The returned tensor supports DLPack and can be passed to libraries
 such as PyTorch. For closed-loop host control, use ``enable_graph()``
 and ``step()`` as above. A run created with ``capture_run()`` owns the
-simulation until a full rebuild or successful world replacement. Changing a step
+simulation until a full reset. Changing a step
 budget or material directly invalidates replay. You can still read the
 last result before resetting. To change budgets while keeping the run,
 call ``run.set_iteration_budget(outer=5, inner=10)`` between successful windows.

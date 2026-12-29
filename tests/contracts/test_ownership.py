@@ -8,7 +8,7 @@ from weakref import ReferenceType
 import numpy as np
 import pytest
 from cuda.bindings import driver
-from solver_helpers import box, seed_section
+from solver_helpers import box
 
 from enjade import CudaRod, Simulation, SimulationCfg
 
@@ -127,14 +127,13 @@ def test_ownership(scene):
     initial = {name: peer.positions(name) for name in model.assets}
     sim.enable_graph()
     replay(sim)
-    assert seed_section(sim.topology, 0, gap=.004)
+    replay(sim)
     check(sim)
     for name, before in initial.items():
         np.testing.assert_array_equal(peer.positions(name), before)
 
 
-@pytest.mark.parametrize("fraction", [0., .5])
-def test_standalone_controller_stays_outside_world(fraction):
+def test_standalone_controller_stays_outside_world():
     strand = pinned_strand()
     rod = CudaRod(strand, .002, contact=True)
     load = np.zeros_like(strand.x)
@@ -142,8 +141,7 @@ def test_standalone_controller_stays_outside_world(fraction):
     rod.set_load(forces=load, torques=load * .01, gravity=0)
     mass = rod.mass.sum()
     replay(rod)
-    assert seed_section(rod, 10, fraction, gap=.0018)
-    assert rod.rods[0].pinned[0] and not rod.rods[1].pinned[0]
+    assert rod.rods[0].pinned[0]
     np.testing.assert_allclose(rod.forces.sum(0), load.sum(0))
     np.testing.assert_allclose(rod.torques.sum(0), load.sum(0) * .01)
     assert rod.mass.sum() == pytest.approx(mass)

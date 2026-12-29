@@ -3,9 +3,9 @@
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
-from solver_helpers import assert_surface, seed_crack, shape_distance
+from solver_helpers import assert_surface, shape_distance
 
-from enjade import Model, Simulation, SimulationCfg, SolverSettings, Topology
+from enjade import Model, Simulation, SimulationCfg, SolverSettings
 from enjade.model.particles import MPMAlgo, MPMClay, MPMSand, MPMSettings, MPMSnow
 
 
@@ -382,111 +382,6 @@ def test_mesh_budget_strides_mixed_rows(mpm_scenes, monkeypatch):
     np.testing.assert_array_equal(bound["keys"], contacts["keys"])
 
 
-def test_field_opening_retains_stationary_contacts(mpm_scenes):
-    """Moving half of a loaded patch invalidates only its own contacts."""
-    m, sim = mpm_scenes.local_scene(True, obstacle="static", n=16, cap=3072, fields=4)
-    sim.enable_graph()
-    sim.step()
-    top = Topology(sim)
-    for p, n in (([0.5, 0, 0], [1, 0, 0]), ([0, 0.247, 0], [0, 1, 0])):
-        assert seed_crack(top, p, n, material="mpm", gap=0)
-    old = sim.world
-    live = old.contact_snapshot(forces_only=True)
-    assert len(live["keys"]) > 128
-    center = [0.315, 0.291, m.x.numpy()[0, 2]]
-    event = seed_crack(top, center, [1, 0, 0], radius=0.043, gap=0.002, material="mpm")
-    assert event and event.opening == 0.002
-    moved = np.zeros(old.n, bool)
-    moved[m.nodes : m.fem_offset] = event.side != 0
-    ids = live["ids"]
-    keep = ~np.any((ids >= 0) & moved[ids], axis=1)
-    assert keep.any() and not keep.all()
-    w = sim.world
-    assert old is not w and w.n == old.n
-    restored = w.contact_snapshot(forces_only=True)
-    for name in ("keys", "ids", "weights", "normals", "stiffness", "lam"):
-        np.testing.assert_array_equal(restored[name], live[name][keep])
-    assert np.linalg.norm(restored["lam"]) > 0
-    sim.step()
-    w.model.mpm.check()
-    h = w.contact_history
-    count = int(h.control[1].item())
-    assert count > keep.sum()
-    active = h.previous.numpy()[:count]
-    free = h.free.numpy()[: int(h.free_count.item())]
-    np.testing.assert_array_equal(np.sort(np.r_[active, free]), np.arange(w.cap))
-
-
-@pytest.mark.parametrize("spatial", ["auto", True], ids=["default", "unit"])
-def test_mesh_budget_rebind_after_cut(mpm_scenes, spatial):
-    # Reserve more than one full field under the 27-node stencil bound.
-    m, source = mpm_scenes.local_scene(True, obstacle="static", n=18, cap=18000, spatial=spatial)
-    sim = Simulation(
-        source.world.model,
-        num_envs=2,
-        cfg=SimulationCfg(
-            dt=m.settings.dt,
-            gravity=m.settings.gravity,
-            sweeps=3,
-            solver=source.requested_pcg_options,
-        ),
-    )
-    before = sim.execution_report()
-    assert before[0] == before[1] and before[0]["mpm"]["concurrent"] == 2
-    sim.enable_graph()
-    sim.step()
-    previous = sim.worlds[0]
-    live = previous.contact_snapshot(forces_only=True)
-    assert len(live["keys"]) > 128 and np.linalg.norm(live["lam"]) > 0
-    peer = sim._solvers[1]
-    # Capture selects a route and stepping updates cache counters. Compare
-    # the live peer immediately before and after the topology transaction.
-    before = sim.execution_report()
-    assert sum(before[1]["cache"]) == 2
-    assert seed_crack(Topology(sim), [0.5, 0, 0], [1, 0, 0], index=0, material="mpm", gap=0)
-    after = sim.execution_report()
-    assert sim._solvers[1] is peer and after[1] == before[1]
-    for w, report in zip(sim.worlds, after, strict=True):
-        assert w.mesh_budget.concurrent == 2
-        assert report["grid"] == w.mesh_budget.contact_grid(w)
-        assert report["mpm"]["share"] == w.mesh_budget.share
-        assert report["mpm"]["dat_coordinates"] == "unit"
-    assert sim.worlds[0].model.mpm.fields == 2
-    # Reserving more field slots grows PCG capacity only. No new
-    # collision vertices were added by this particle cut.
-    assert sim.worlds[0].n > sim.worlds[1].n
-    assert after[0]["grid"] == after[1]["grid"]
-    # The masked solver prefix shifts every collision feature by the same
-    # amount. Persistent support IDs in the data packet must also move.
-    current = sim.worlds[0]
-    shift = current.n - previous.n
-    restored = current.contact_snapshot(forces_only=True)
-    for name in ("keys", "ids", "weights", "normals", "stiffness", "lam"):
-        expected = live[name]
-        if name in ("keys", "ids"):
-            expected = np.where(expected >= 0, expected + shift, expected)
-        np.testing.assert_array_equal(restored[name], expected)
-
-    def carriers(w):
-        h = w.contact_history
-        slots = h.previous.numpy()[: h.control.numpy()[1]]
-        return h.data.numpy().view(np.int32)[3:5, slots]
-
-    np.testing.assert_array_equal(carriers(current), carriers(previous) + shift)
-    h = current.contact_history
-    occupied = h.previous.numpy()[: len(live["keys"])]
-    free = h.free.numpy()[: int(h.free_count.item())]
-    np.testing.assert_array_equal(np.sort(np.r_[occupied, free]), np.arange(current.cap))
-    for w, report in zip(sim.worlds, after, strict=True):
-        nodes = w.model.mpm.nodes
-        # Each rigid body contributes two rows in the mixed operator.
-        demand = nodes + 2 + (nodes + 31) // 32
-        assert report["mpm"]["product_grid"] == w.mesh_budget.resident_workers(w.mesh_budget.warp_grid(demand))
-    sim.step()
-    for w in sim.worlds:
-        w.model.mpm.check()
-
-
 @pytest.mark.parametrize("obstacle", [None, "tet", "rotating"])
 @pytest.mark.parametrize("local,spatial", [(False, "auto"), (False, True), (True, False)])
 def test_mpm_mesh_rejects_nonlocal_contact(mpm_scenes, obstacle, local, spatial):
@@ -503,41 +398,6 @@ def test_grid_dat_rejects_solver_downgrade(mpm_scenes):
     sim.enable_graph()
     sim.step()
     sim.world.model.mpm.check()
-
-
-@pytest.mark.parametrize("auto", [False, True])
-def test_grid_dat_replacement(mpm_scenes, auto):
-    m, source = mpm_scenes.local_scene(True, obstacle="tet", spatial="auto")
-    isolated = MPMAlgo(m.x.numpy(), .01**3, settings=m.settings, material=MPMSand())
-    free = Model.mesh([], mpm=isolated)
-    if not auto:
-        settings = SolverSettings(hybrid_dat_coordinates=None, residual_forwarding=False)
-        cfg = SimulationCfg(dt=m.settings.dt, gravity=m.settings.gravity, sweeps=m.settings.sweeps, solver=settings)
-        sim = Simulation(free, cfg=cfg)
-        sim.enable_graph()
-        graph = sim.graph
-        with pytest.raises(ValueError, match="requires local grid DAT"):
-            sim.replace_world(0, source.world.model, None, None)
-        assert sim.graph is graph and sim.world.model.mpm is isolated
-        sim.step()
-        isolated.check()
-        return
-
-    sim = source
-    sim.enable_graph()
-    _, replacement_scene = mpm_scenes.local_scene(True, obstacle="tet", spatial="auto")
-    mesh = replacement_scene.world.model
-    del replacement_scene
-    for replacement, mode in ((free, None), (mesh, "unit")):
-        sim.replace_world(0, replacement, None, None)
-        assert sim.requested_pcg_options.hybrid_dat_coordinates == "auto"
-        assert sim.effective_pcg_options[0].hybrid_dat_coordinates == mode
-        report = sim.execution_report()[0]["mpm"]
-        assert report["dat_coordinates"] == mode
-        assert report["continuous_embedding"] is True
-        sim.enable_graph()
-        sim.step()
-        sim.world.model.mpm.check()
 
 
 def test_particle_sampling_rejects_off_plane_force_arm():

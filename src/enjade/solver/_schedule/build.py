@@ -29,7 +29,7 @@ def _prepare_batch(sim, world):
     batch.plane_data = plane.data
     contact = ContactAlgo(
         batch.worlds, batch.integration, plane.data, pdas=sim.pcg_options.pdas,
-        cache_slack=sim.cache_slack, cache_capacity=sim.cache_capacity,
+        cache_slack=sim.cache_slack,
     )
     batch.contact_history = contact.history
     batch.contact_inputs = contact.inputs
@@ -79,7 +79,7 @@ def _bind_system(batch, body, joint, options) -> tuple[AssemblyAlgo, PCGAlgo]:
     )
     pcg = PCGAlgo(
         assembly.data, options.inner, pcg_radius=options.pcg_radius,
-        sections=world.model.rod_sections,
+        sections=world.model.rod_sections, scratch=world.scratch,
         pcg_neighbors=options.pcg_neighbors, budget=world.mesh_budget,
         residual_forwarding=options.residual_forwarding,
     )
@@ -98,7 +98,7 @@ def _bind_solver(batch, local, plane, contact, *, options, fb_kernels) -> DualSt
     world = batch.worlds[0]
     body, joint = _bind_bodies(batch, options)
     assembly, pcg = _bind_system(batch, body, joint, options)
-    assembly.bind(assembly.data.is_mpm, dynamic_pattern=contact.mesh_contacts)
+    assembly.bind(assembly.data.is_mpm, dynamic_pattern=contact.mesh_contacts or bool(world.model.fem_spares))
     pages = contact.search_pages
     pages.query_plans = [
         world.preparation.query_plan(batch, i, pages)
@@ -243,6 +243,89 @@ def _retain_rigid_geometry(cache, batches):
         batch.rigid_geometry_cache = cache
 
 
+def refresh_materials(sim: Simulation, changed):
+    """Repack rest data. Connectivity, contact rows and solver workspaces stay live."""
+    from collections import Counter
+    from copy import copy
+
+    from enjade.assembly.plan import CompactMaterialPlanAlgo
+    from enjade.model.mesh import equal, sum_value, tensor
+    from enjade.solver.galerkin_step import prepare_pd
+    from .assembly import AssemblyPlan
+
+    # Validate every replacement before publishing one. PD transforms elements
+    # but can still share the original scales and angles across worlds.
+    pending = []
+    for i in changed:
+        w = sim.worlds[i]
+        if not w.has_solid:
+            continue
+        owner = sim._solvers[i]
+        options = sim._execution.settings[w]
+        local = copy(owner.local.data)
+        local.plan = CompactMaterialPlanAlgo(sim.runtime_batches[i]).data
+        if options.pd_cloth:
+            prepare_pd(local, w)
+        coarse = owner.pcg.coarse
+        basis = coarse.prepare_basis(w, local, options.pd_cloth) if coarse is not None else None
+        reinforced = bool(local.plan.tri_count and sum_value(tensor(w.model.data.tri_materials)[:, 3:]) > 0)
+        pending.append((i, w, owner, local.plan, basis, reinforced))
+
+    users = Counter(id(b.local_data.plan.edge_angles) for b in sim.runtime_batches)
+    recapture = []
+    for i, w, owner, plan, basis, reinforced in pending:
+        local = owner.local.data
+        old = local.plan
+        assembly = owner.assembly
+        shared = users[id(old.edge_angles)] > 1
+        detach = shared and not (
+            equal(old.elements.view("int32"), plan.elements.view("int32"))
+            and equal(old.edge_angles, plan.edge_angles)
+            and (not hasattr(plan, "scales") or equal(old.scales, plan.scales))
+        )
+        if detach:
+            users[id(old.edge_angles)] -= 1
+            local.plan = plan
+        elif not shared:
+            old.elements.copy_(plan.elements)
+            old.edge_angles.copy_(plan.edge_angles)
+            if hasattr(plan, "scales"):
+                old.scales.copy_(plan.scales)
+        if hasattr(plan, "material_error"):
+            local.error.copy_(plan.material_error)
+        # Episode tables hold the addresses of these snapshots. Never replace
+        # the tensors or let a later reset restore the previous material.
+        for dst, initial in owner.plastic_reset:
+            if dst is not w.plastic_strain:
+                initial.copy_(dst)
+        if w.fem_topology is not None:
+            for dst, initial in w.fem_topology.initial:
+                if dst is old.elements:
+                    initial.copy_(dst)
+        new_basis = basis is not None and owner.pcg.coarse.basis.data_ptr() != basis.data_ptr()
+        if new_basis:
+            owner.pcg.coarse.set_basis(basis)
+        variant = reinforced != assembly.material.reinforced
+        if variant:
+            assembly.material = copy(assembly.material)
+            assembly.material.reinforced = reinforced
+            assembly.bind_material()
+            options = sim._execution.settings[w]
+            owner.assembly_plan = AssemblyPlan.bind(
+                owner, hybrid_dat=options.hybrid_dat_coordinates is not None and owner.grid_limits is None,
+                joint_dat=options.joint_dat and w.mpm is None)
+        if detach or variant:
+            assembly.bind_factors()
+            if owner.refinement is not None:
+                owner.refinement.bind_force()
+        if detach or variant or new_basis:
+            recapture.append(i)
+        local.material_revisions = (w.material_revision,)
+    sim.preparation.finish(sim.runtime_batches)
+    sim._assembled_revisions = sim._material_revisions()
+    return recapture
+
+
 def rebuild_solver(sim: Simulation, index=None):
     options = sim.pcg_options
     if options is None:
@@ -265,7 +348,7 @@ def rebuild_solver(sim: Simulation, index=None):
         batches = sim.runtime_batches.copy()
         solvers = sim._solvers.copy()
         indices = (index,)
-        execution = Execution(sim, options, previous=sim._execution)
+        execution = Execution(sim, options, previous=sim._execution, edited=index)
 
     fb_kernels = None
     if options.cloth_only_fb_offset:
@@ -299,7 +382,7 @@ def rebuild_solver(sim: Simulation, index=None):
         else:
             batches[i], solvers[i] = batch, owner
 
-    execution.bind_frames(sim, (solvers[i] if w.has_solid else None for i, w in enumerate(worlds)))
+    execution.bind_frames(sim, (solvers[i] if w.has_solid else None for i, w in enumerate(worlds)), index)
     sim.preparation.finish(batches)
     # MPM particles outlive their solver. Publish surface views together only
     # after all batches have succeeded, so a rejected build keeps the old views.

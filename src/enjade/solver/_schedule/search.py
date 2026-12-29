@@ -29,11 +29,6 @@ def _metadata(t, layout):
         if layout[Field.collision_vertex_mask]
         else np.ones(nv, bool)
     )
-    m = t.data.world.model.mpm
-    if m is not None and m.fracture is not None:
-        # Precompute candidates for the union. The device mask selects the
-        # active representation at admission and during history renewal.
-        masked[m.nodes:m.fem_offset] = True
     wide = t.Wide[0].numpy()
     tree = t.Tree[0].numpy()
     L = t.Dop.shape[1]
@@ -516,6 +511,7 @@ def prepare_tables(schedules):
             tuple(t.kind for t in trees) != (0, 1)
             or any(t.Dop.shape[1] < 2 for t in trees)
             or anchor.d.slack == 0
+            or anchor.d.world.model.fem_spares
             or schedule.budget.direct_search(anchor.d.world)
         ):
             schedule.reason = "traversal"
@@ -689,26 +685,22 @@ def _bind_group(group):
     return "guarded"
 
 
-def cell_queries(world, budget, tri, prev, now, control, head, links, counters, shape, spacing, margin, slots=None):
+def cell_queries(budget, bvh, tri, prev, now, control, head, links, counters, shape, spacing, margin, *, rows):
     """Build the shared Morton/hash frontier and publish per-cell face lists."""
     kernels = programs().solver._schedule.grid
-    tree, levels = world.preparation.tree(now, tri, 0)
+    tree, levels = bvh
     n = len(tri)
     bins, queries = budget.cell_frontier(n, shape)
-    bounds = gpu.empty((n, 6))
-    order = gpu.empty((n, 2), dtype=gpu.int32)
-    work = gpu.empty(_grid_words(n, bins), dtype=gpu.int32)
+    bounds = rows("cell_bounds", (n, 6))
+    order = rows("cell_order", (n, 2), gpu.int32)
+    work = rows("cell_work", (_grid_words(n, bins),), gpu.int32)
     if control is None:
         control = gpu.ones(1, dtype=gpu.int32)
     workers = budget.workers(n)
-    sample = membership = head[:0]
-    if slots is not None:
-        sample = slots
-        membership = world.integers[int(world.header[Field.collision_vertex_mask]):]
     yield gpu.BoundLaunch(
         kernels.swept, prev.cute_flat, now.cute_flat, tri.cute_flat, tree.cute_flat,
         levels[0].cute_flat, control.cute_flat, bounds.cute_flat, order.cute_flat,
-        sample.cute_flat, membership.cute_flat, *shape, spacing, margin, workers,
+        *shape, spacing, margin, workers,
     )
     if bins:
         yield work[:bins + 2].zero_

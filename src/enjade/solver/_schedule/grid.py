@@ -132,7 +132,6 @@ def _overlap(win, b):
 @cute.kernel
 def _swept(prev: cute.Tensor, now: cute.Tensor, tri: cute.Tensor, tree: cute.Tensor,
            leaf: cute.Tensor, control: cute.Tensor, bounds: cute.Tensor, order: cute.Tensor,
-           sample: cute.Tensor, membership: cute.Tensor,
            nx: c.Int32, ny: c.Int32, nz: c.Int32, h: c.Float32, margin: c.Float32, workers: c.Int32):
     # Inclusive MAC indices. Keep the same Morton leaf order as solid VT.
     tid = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
@@ -140,10 +139,8 @@ def _swept(prev: cute.Tensor, now: cute.Tensor, tri: cute.Tensor, tree: cute.Ten
         for i in range(tid, cute.size(leaf), workers * 128):
             prim = tree[4 * leaf[i] + 3]
             face = prim
-            if cute.size(sample) > 0:
-                slot = sample[prim]
-                if slot >= 0 and membership[slot] <= 0:
-                    face = c.Int32(-1)
+            if tri[3*prim+1] == tri[3*prim+2]:
+                face = c.Int32(-1)
             order[2 * i], order[2 * i + 1] = face, i
             for k in c.range_constexpr(3):
                 lo, hi = triangle_interval(prev, now, tri, prim, k)

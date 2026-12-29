@@ -62,36 +62,8 @@ class DATRefinementAlgo(DATRefinementData[gpu.Tensor], lifetime=Lifetime.SOLVER,
             self.body.curve = gpu.zeros((batch_worlds, 1, 5))
             contact.body = self.body
         self.search_data = contact.search_pages
-        if not self.search_data.capacity:
-            from enjade.model.scene import contact_capacity
-
-            if world.contact_dofs is None:
-                world.contact_dofs = world.model.contact_dofs
-            features = world.contact_dofs
-            # Mixed VT/EE search budgets the corners of the actual
-            # collision surfaces. A rigid body may have many long edges
-            # and only six solver DOFs.
-            if world.model.bodies and world.model.soft_vertex_count and contact.mesh_contacts:
-                triangles, edges = world.model.collision_surfaces()
-                features = max(features, 3 * len(triangles) + 2 * len(edges))
-            if world.model.fem_reference is not None and len(world.model.data.tet_indices):
-                # Fragmentation exposes triangles and edges even when most
-                # of their vertices already belonged to the boundary.
-                import numpy as np
-
-                ref = world.model.fem_reference
-                _, counts = np.unique(ref, axis=0, return_counts=True)
-                # A candidate spanning two newly split fans may occur for
-                # every pair of copies. Weight density by vertex incidence.
-                surface = world.contact_dofs // 3 + len(world.model.surface_triangles) + len(world.model.surface_edges)
-                features = max(features, int(surface * (counts @ counts) // len(ref)))
-            capacity = contact_capacity(features, 32768, 32)
-            if world.contact_cache is not None:
-                # Pure primitive BVH. shape_pair_eligible emits only a < b,
-                # and each pair contributes at most one DAT candidate.
-                shapes = sum(len(body.primitives) for body in world.model.bodies)
-                capacity = min(capacity, contact_capacity(shapes * (shapes - 1) // 2, 128, 1))
-            self.search_data.capacity = capacity
+        capacity = world.search_capacity(world.cache_capacity)
+        self.search_data.capacity = capacity
         # The final spatial search uses the curved layout even for straight point paths.
         curved_points = point_dat or spatial_points
         if not world.model.bodies:
@@ -111,7 +83,7 @@ class DATRefinementAlgo(DATRefinementData[gpu.Tensor], lifetime=Lifetime.SOLVER,
             )
             self.search_data.Sizes = gpu.zeros((batch_worlds, 2), dtype="int32")
         self.candidates = ContactCandidatesData.allocate(
-            batch_worlds, self.integration.integers, self.search_data.capacity
+            world.vertex_storage["integers"][:world.ni + 5 * capacity].view(batch_worlds, -1), capacity
         )
         self.iteration = DATIterationData()
         self.iteration.Previous = gpu.zeros((batch_worlds, world.n + len(world.model.bodies)))

@@ -54,21 +54,17 @@ class PlaneStoreAlgo:
         self.plane_input = batch.planes
         width = 12 if pdas else 8 if w.model.analytic_collision else 4
         for world in batch.worlds:
-            if world.plane_history is None:
-                world.plane_history = PlaneHistoryData()
-                world.plane_history.active = gpu.zeros((self.planes, w.n), dtype="int32")
-                world.plane_history.depth = gpu.zeros((self.planes, w.n), dtype="float32")
-                world.plane_history.previous_normals = gpu.zeros((self.planes, 3), dtype="float32")
-            old = getattr(world.plane_history, "state", None)
-            if old is None or old.shape[-1] != width:
-                history = PlaneHistoryData()
-                history.active = world.plane_history.active
-                history.depth = world.plane_history.depth
-                history.previous_normals = world.plane_history.previous_normals
-                history.state = gpu.zeros((self.planes, w.n, width))
-                if old is not None and self.planes:
-                    keep = min(width, old.shape[-1])
-                    history.state.view(-1, width)[:, :keep].copy_(old.view(-1, old.shape[-1])[:, :keep])
+            old = world.plane_history
+            if old is None or old.state.shape[-1] != width:
+                reserve = world.mesh_budget.topology_capacity(w.n)
+                world.plane_storage = gpu.zeros((width+2, self.planes, reserve))
+                normals = gpu.zeros((self.planes, 3)) if old is None else old.previous_normals
+                history = PlaneHistoryData.bind(world.plane_storage, w.n, normals)
+                if old is not None:
+                    history.active.copy_(old.active)
+                    history.depth.copy_(old.depth)
+                    keep = min(width, old.state.shape[-1])
+                    history.state.view(-1, width)[:, :keep].copy_(old.state.view(-1, old.state.shape[-1])[:, :keep])
                 world.plane_history = history
         if batch.size == 1:
             history = w.plane_history
@@ -155,8 +151,8 @@ class CompactLocalAlgo:
             if ne0 or ne1
             else gpu.zeros(1, dtype=gpu.int32)
         )
-        self.data.prior0 = gpu.empty((ne0, W, 4))
-        self.data.prior1 = gpu.empty((ne1, W, 2))
+        self.data.prior0 = w.scratch("triangle_prior", (ne0, W, 4))
+        self.data.prior1 = w.scratch("edge_prior", (ne1, W, 2))
         self.call_prior = None
         if ne0 or ne1:
             native = programs().assembly.local
