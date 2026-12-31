@@ -14,7 +14,7 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts"), str(ROOT / "experiment
 from grasp_input import load_input
 from state_snapshot import snapshot, restore
 from simulate_grasp import set_grasp_targets, trace_outer
-from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
+from enjade.api.simulation import Simulation, SimulationCfg, SolverSettings
 
 
 def incidence_order(solver, keys):
@@ -49,7 +49,7 @@ def main():
     )
     sim.enable_graph()
     graph = sim.graph
-    solver = sim._solvers[0]
+    solver = sim.execution.solvers[0]
     for frame in range(1, args.frame + 1):
         set_grasp_targets(sim, model.rest, motion, frame)
         if frame < args.frame:
@@ -70,7 +70,7 @@ def main():
             # stages in the observed world, and compare all completed worlds.
             worlds = sim.worlds if stage == "final" else sim.worlds[:1]
             for wi, world in enumerate(worlds):
-                state = sim._solvers[wi].integration
+                state = sim.execution.solvers[wi].integration
                 suffix = f"_w{wi}" if wi else ""
                 for name in ("anchor", "velocity", "trial"):
                     data[name + suffix] = getattr(state, name)[0].numpy()

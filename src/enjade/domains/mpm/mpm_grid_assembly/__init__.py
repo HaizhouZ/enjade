@@ -1,0 +1,1 @@
+"""MPM grid assembly operators."""

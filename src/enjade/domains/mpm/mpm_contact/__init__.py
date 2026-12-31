@@ -1,0 +1,1 @@
+"""Compact MPM contact assembly."""

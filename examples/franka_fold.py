@@ -37,9 +37,8 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 import franka_cloth as fixture
 from franka_fold_plan import fk, second_fold, smooth
-from enjade.model.materials import ShellMaterial
-from enjade.model.trajectory import RecordedJointTrajectory
-from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
+from enjade import ShellMaterial, Simulation, SimulationCfg, SolverSettings
+from enjade.execution.trajectory import RecordedJointTrajectory
 
 
 def main():
@@ -108,8 +107,8 @@ def main():
         source_hashes={
             s: hashlib.sha256((a.source / "enjade" / s).read_bytes()).hexdigest()
             for s in (
-                "common/math.py",
-                "solver/pcg.py",
+                "backend/math.py",
+                "solver/pcg/pcg.py",
                 "solver/dual_state_local_pcg.py",
             )
         },
@@ -124,8 +123,17 @@ def main():
         {k: meta[k] for k in ("material", "ik_max_error", "frames")},
         flush=True,
     )
-    sim = Simulation(m, cfg=SimulationCfg(dt=dt, sweeps=20, solver=SolverSettings(inner=5, residual_forwarding=True, coarse_modes=a.coarse_modes, pd_cloth=a.pd_cloth)), cache_slack=0.001,
-                     )
+    sim = Simulation(
+        m,
+        cfg=SimulationCfg(
+            dt=dt,
+            sweeps=20,
+            solver=SolverSettings(
+                inner=5, residual_forwarding=True, coarse_modes=a.coarse_modes, pd_cloth=a.pd_cloth
+            ),
+        ),
+        cache_slack=0.001,
+    )
     controller = RecordedJointTrajectory(reference, gravity_compensation=True)
     run = sim.capture_run(controller=controller, record=a.frames)
     n = m.soft_vertex_count

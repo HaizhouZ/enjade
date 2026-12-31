@@ -4,14 +4,31 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import TypedDict
 
 import numpy as np
+import numpy.typing as npt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from enjade.common.particle_diagnostics import components  # noqa: E402
+from enjade.core.particle_diagnostics import components
 
 
-def analyze(folder, ratio=1.65):
+class AnalysisStats(TypedDict, total=False):
+    front_m_s: float
+    wall_ms: float | None
+    wall_peak_mm: float
+    span_50ms_mm: float
+    crest_mm: float
+    crest_ms: float
+    peak_single: int
+    frames_with_fragments: int
+    peak_fragment_samples: int
+    link_ratio: float
+
+
+def analyze(
+    folder: Path, ratio: float = 1.65
+) -> tuple[AnalysisStats, npt.NDArray[np.float64], npt.NDArray[np.bool_]]:
     m = json.loads((folder / "run.json").read_text())
     q = np.load(folder / "samples.npz")["q"]
     box = np.asarray(m["box"])

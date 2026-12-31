@@ -2,17 +2,18 @@
 
 import sys
 from pathlib import Path
+from typing import TypedDict
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "examples")]
 import franka_cloth as fixture
 import numpy as np
+import numpy.typing as npt
 import trimesh
 from scipy.spatial.transform import Rotation
 
-from enjade.model.body_model import BodyModel, rotation
-from enjade.model.joints import JointModel
-from enjade.model.robot import load_urdf
+from enjade import BodyModel, JointModel, SceneCfg, URDFCfg
+from enjade.core.layout.body_model import rotation
 
 
 def quat(matrix):
@@ -110,15 +111,42 @@ def contained(q, pose, bodyid, com, r, h, th):
     )
 
 
+class PourMetadata(TypedDict):
+    case: str
+    motion: str
+    friction: float
+    particles: int
+    particle_spacing: float
+    receiver_neighbor_radius_m: float
+    initial_liquid_ml: float
+    inner: int
+    steps_per_frame: int
+    reference_input: str
+    source_body: int
+    receiver_body: int
+    source_com: list[float]
+    receiver_com: list[float]
+    source_dimensions: list[float]
+    receiver_dimensions: list[float]
+    grasp: str
+    rf: bool
+
+
 def make_scene(
-    frames=260,
-    steps_per_frame=4,
-    motion="kinematic",
+    frames: int = 260,
+    steps_per_frame: int = 4,
+    motion: str = "kinematic",
     *,
-    refine=1,
-    inner=5,
-    friction=None,
-):
+    refine: int = 1,
+    inner: int = 5,
+    friction: float | None = None,
+) -> tuple[
+    npt.NDArray[np.float32],
+    list[JointModel],
+    list[BodyModel],
+    npt.NDArray[np.float64],
+    PourMetadata,
+]:
     # Friction now applies only to solid contacts, including dynamic grasp contacts.
     if friction is None:
         friction = 0.3 if motion == "dynamic" else 0.1
@@ -129,12 +157,14 @@ def make_scene(
         raise ValueError(
             "The stored pour reference does not cover the requested frames"
         )
-    robot = load_urdf(
-        fixture.ASSET,
-        position=(-0.08, 0.475, 0.04),
-        joint_positions=dict(zip(fixture.JOINT_NAMES, refs[0])),
-        stiffness=1e7,
-    )
+    robot = SceneCfg(
+        robot=URDFCfg(
+            path=fixture.ASSET,
+            position=(-0.08, 0.475, 0.04),
+            joint_positions=dict(zip(fixture.JOINT_NAMES, refs[0])),
+            stiffness=1e7,
+        )
+    ).to_model()
     for i, j in enumerate(robot.joints):
         j.target = refs[0][i]
         j.kp, j.kd = (1200.0, 50.0) if i < 7 else (1000.0, 18.8)

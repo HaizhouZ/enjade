@@ -4,8 +4,7 @@ import json
 from types import SimpleNamespace
 import numpy as np
 
-from enjade.model.particles import MPMSettings
-from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
+from enjade import MPMSettings, SceneCfg, Simulation, SimulationCfg, SolverSettings
 
 
 def fill_sack(mesh, q, fill, shell, contact):
@@ -28,9 +27,9 @@ def fill_sack(mesh, q, fill, shell, contact):
 
 
 def make_mpm_scene(mpm, *, fem, bodies, contact, inner, joints=None):
-    model = fem.with_bodies(bodies, joints=joints)
-    model.contact = contact
-    model.add_mpm(mpm)
+    model = SceneCfg(
+        fem=fem, obstacles=bodies, joints=joints or (), contact=contact, mpm={"sand": mpm}
+    )
     cfg = mpm.settings
     simulation = Simulation(
         model,
@@ -42,6 +41,7 @@ def make_mpm_scene(mpm, *, fem, bodies, contact, inner, joints=None):
         ),
     )
     world = simulation.worlds[0]
+    mpm = simulation.mpm
     return SimpleNamespace(
         simulation=simulation,
         world=world,

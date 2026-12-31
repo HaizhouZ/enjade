@@ -5,7 +5,7 @@ import json
 import numpy as np
 from cuda.bindings import runtime as cu
 
-from enjade.common import runtime as gpu
+from enjade.backend import runtime as gpu
 
 
 def _checked(result):

@@ -10,13 +10,13 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
+from enjade.api.simulation import Simulation, SolverSettings, SimulationCfg
 from simulate_grasp import metrics, set_grasp_targets, trace_outer, volumes
 from grasp_input import DEFAULT_PROFILE, load_input, save_run_config, sha256
 from assess_dual_state_grasp import assess
 
 
-def parse_args(argv=None):
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(__doc__)
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
@@ -89,7 +89,7 @@ def main():
     if not args.no_graph:
         sim.enable_graph()
     w = sim.worlds[0]
-    p = sim._solvers[0]
+    p = sim.execution.solvers[0]
     q = [w.positions()]
     trial = [q[0]]
     rows, status = [], "complete"
@@ -107,7 +107,7 @@ def main():
                 graph, sim.graph = sim.graph, None
                 try:
                     with ExitStack() as stack:
-                        for solver in sim._solvers:
+                        for solver in sim.execution.solvers:
                             stack.enter_context(trace_outer(solver, partial(check_transition, solver)))
                         sim.step()
                 finally:
@@ -117,7 +117,7 @@ def main():
             q.append(w.positions())
             row = metrics(w, motion, rest_volume, frame, q=q[-1])
             gaps = []
-            for i, solver in enumerate(sim._solvers):
+            for i, solver in enumerate(sim.execution.solvers):
                 x = solver.integration.trial[0].numpy()
                 if i == 0:
                     trial.append(x)
@@ -132,7 +132,7 @@ def main():
                 print(json.dumps(row), flush=True)
     except Exception as exc:
         status = repr(exc)
-        for i, solver in enumerate(sim._solvers):
+        for i, solver in enumerate(sim.execution.solvers):
             search = solver.dat.search_data
             np.savez_compressed(
                 args.output / ("failure.npz" if i == 0 else f"failure-{i}.npz"),

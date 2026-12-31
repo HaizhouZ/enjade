@@ -6,7 +6,7 @@ workspace, the iteration budget and the bound operator. See the
 
 ## Assembled mesh systems
 
-The precompiled CuTe kernels in `solver/pcg.py` consume the assembled
+The precompiled CuTe kernels in `solver/pcg/pcg.py` consume the assembled
 block sparse row (BSR) operator, right-hand side and block-Jacobi inverse.
 
 1. Prepare material incidence and static block support from the model.
@@ -35,7 +35,7 @@ interface. Each contiguous BSR batch owns its mutable solver state.
 ## Compact grids and section coordinates
 
 [MPM coupling](mpm-fem-contact.md) and Cosserat sections bind the CuTe DSL
-kernel in `solver/resident.py` to the same solve entry point. A cooperative
+kernel in `solver/pcg/resident.py` to the same solve entry point. A cooperative
 launch owns the entire recurrence, including convergence checks, residual
 forwarding and reductions. MeshBudget shares a resident wave across worlds.
 Grid-stride passes visit every active row even when only one block is available.
@@ -55,7 +55,7 @@ resets history before the first Newton sweep.
 
 ## Pressure
 
-ST-FLIP uses a separate MAC pressure operator in `solver/pressure.py`.
+ST-FLIP uses a separate MAC pressure operator in `domains/fluid/pressure.py`.
 Jacobi and polynomial preconditioning both run within one cooperative
 pressure solve per fluid iteration. Two-way feedback occurs at the
 fluid-solid coupling boundary.

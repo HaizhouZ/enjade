@@ -3,9 +3,9 @@ import argparse
 import json
 from pathlib import Path
 import numpy as np
-from enjade.common import runtime as gpu
-from enjade.model.scene import Model, CONTACT_FORMS
-from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings, SolverComparison
+from enjade.backend import runtime as gpu
+from enjade.api.model import Model, CONTACT_FORMS
+from enjade.api.simulation import Simulation, SimulationCfg, SolverSettings, SolverComparison
 
 
 def wuji_squeeze(model, depth_mm, *, distal_only=False):
@@ -46,12 +46,12 @@ def wuji_metrics(q, cells, mass):
 
 def audit_wuji(sim, run, frames, out):
     """Replay outside the timed window and count force-bearing hand/ball pairs."""
-    from enjade.common.fields import Field
+    from enjade.core.fields.spec import Field
 
     run.reset()
     contacts = []
     trace = []
-    block = sim._solvers[0].final_accept.__self__.joint_acceptance
+    block = sim.execution.solvers[0].final_accept.__self__.joint_acceptance
     nq = block.row_shape[1]
     ns = block.soft_count
     surface = np.zeros(ns, dtype=bool)
@@ -120,7 +120,7 @@ def production_impact(args):
     """Exercise the public ABD solver without any archived DAT bindings."""
     from dataclasses import asdict
     import hashlib
-    from enjade.aot.dispatch import artifact_directory
+    from enjade.backend.aot.dispatch import artifact_directory
 
     out = args.output
     out.mkdir(parents=True, exist_ok=False)
@@ -143,7 +143,7 @@ def production_impact(args):
     if args.g1_hz is not None:
         dt = 1 / args.g1_hz
     if wuji:
-        from enjade.model.trajectory import RecordedJointTrajectory
+        from enjade.execution.trajectory import RecordedJointTrajectory
         assert (len(model.bodies), len(model.joints), model.soft_vertex_count) == (21, 21, 158)
         if args.wuji_squeeze_mm is None:
             commands = args.production_impact.with_name("trajectory.npz")
@@ -234,7 +234,7 @@ def production_impact(args):
         info.update(kp=20., kd=1., target=0.,
                     cache_capacity=sim.cache_capacity)
     if g1:
-        pcg = sim._solvers[0].pcg
+        pcg = sim.execution.solvers[0].pcg
         info["pcg"] = dict(blocks=pcg.blocks, cache=pcg.cache_blocks,
                            packed=pcg._packed_cache, static_work=pcg.assembly.static_work,
                            support_bound=pcg.assembly.support_bound)

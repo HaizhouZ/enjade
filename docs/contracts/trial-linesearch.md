@@ -20,7 +20,7 @@ The initial slope $-d^T b$ must be finite and negative. Select the largest finit
 
 ## Integral Option
 
-On mesh paths with `linesearch=True, linesearch_method="integral"`, 4/8-point Gauss quadrature is evaluated over the same nine candidate step sizes. Among candidates passing both the quadrature error check and the Armijo condition, the one with minimum estimated work is selected; if none passes, zero is returned. When historical normal force is zero and depth is non-positive across the entire trial segment, FB and min-map projected forces are zero (skipping the work integral while retaining assembled linear/quadratic terms). For full criteria, see [Timestep and Line Search](../math/runtime.md); implementation is in `accepts_work` and `_finish` in `solver/soft_linesearch.py`.
+On mesh paths with `linesearch=True, linesearch_method="integral"`, 4/8-point Gauss quadrature is evaluated over the same nine candidate step sizes. Among candidates passing both the quadrature error check and the Armijo condition, the one with minimum estimated work is selected; if none passes, zero is returned. When historical normal force is zero and depth is non-positive across the entire trial segment, FB and min-map projected forces are zero (skipping the work integral while retaining assembled linear/quadratic terms). For full criteria, see [Timestep and Line Search](../math/runtime.md); implementation is in `accepts_work` and `_finish` in `solver/linesearch/soft_linesearch.py`.
 
 ## Hybrid Rigid-Soft & ABD Scope
 

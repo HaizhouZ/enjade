@@ -240,9 +240,10 @@ replaying the solver. Treat all views as read-only and reacquire after rebuild.
    state = raw["state"].as_cute()
 
 For each row index below the device count, skip negative slots. Mesh keys,
-ids and weights use slot as the last index. Force, stiffness and normals
-use slot as the first index. Plane contacts use plane_active and plane_state
-indexed by plane and vertex. These are raw solver values. Apply area_weight
-or plane_area when reference-area scaling is enabled. The CUDA path omits
-host-derived params and slip. With forces_only disabled it also exposes
-mesh data and plane_depth.
+ids and weights use slot as the last index. Force and normals use slot
+as the first index. Plane contacts use plane_active and plane_state
+indexed by plane and vertex. Apply area_weight or plane_area when
+reference-area scaling is enabled. The CPU snapshot derives slip and
+params on demand. Column 3 of params is the nonnegative depth, and
+columns 0 and 6 are reserved. The CUDA snapshot exposes raw state and
+includes mesh data when forces_only is disabled.

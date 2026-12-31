@@ -1,38 +1,82 @@
 """Exercise the optional single-factor GPU preconditioner on real assembly."""
+
+from __future__ import annotations
+
+from copy import copy
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
 import numpy as np
 import pytest
+from solver_helpers import box, cloth, matrix, reference
 
-from solver_helpers import matrix, reference, box
-from enjade.model.primitive import Primitive
-from enjade.model.scene import cloth
-from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
+from enjade.api import _compile
+from enjade.api.simulation import Simulation, SimulationCfg, SolverSettings
+from enjade.backend import runtime as gpu
+from enjade.core.data import AssemblyData
+from enjade.core.layout.primitive import Primitive
+from enjade.solver.pcg.pcg_step import PCGAlgo
+from enjade.solver.preconditioner.multihop_step import Multihop
+
+if TYPE_CHECKING:
+    from enjade.execution.dual_state_step import LinearSolve
+
+
+def _pcg(solver: LinearSolve) -> PCGAlgo:
+    if not isinstance(solver, PCGAlgo):
+        raise TypeError("Expected mesh PCG")
+    return solver
+
+
+def _multihop(pcg: PCGAlgo) -> Multihop:
+    if pcg.multihop is None:
+        raise ValueError("Expected multihop preconditioner")
+    return pcg.multihop
+
+
+def _history(pcg: PCGAlgo) -> gpu.Tensor:
+    if pcg.history is None:
+        raise ValueError("Expected PCG history")
+    return pcg.history
+
+
+@dataclass(frozen=True)
+class _FactorInput:
+    nodes: int
+    assembly: AssemblyData[gpu.Tensor]
 
 
 @pytest.mark.parametrize("radius", [1, 2, 3])
 @pytest.mark.parametrize("neighbors", [6, 9])
-def test_multihop_factor(radius, neighbors):
+def test_multihop_factor(radius: int, neighbors: int):
     width = neighbors + 1
     model = cloth(11, height=0.022, pinned=True)
     obstacle = box(center=(0, 0, 0))
-    obstacle.primitives = [Primitive.sphere(0.02)]
-    model = model.with_bodies([obstacle])
+    obstacle.primitives = (Primitive.sphere(0.02),)
+    model = _compile.attach_bodies(model, [obstacle])
     model.contact.capacity = 2048
-    opts = SolverSettings(inner=4, pcg_radius=radius, pcg_neighbors=neighbors, affine_bodies=radius == 2)
+    opts = SolverSettings(
+        inner=4, pcg_radius=radius, pcg_neighbors=neighbors, affine_bodies=radius == 2
+    )
     sim = Simulation(model, cfg=SimulationCfg(dt=1 / 240, sweeps=2, solver=opts))
-    pcg = sim._solvers[0].pcg
+    pcg = _pcg(sim.execution.solvers[0].pcg)
     solve = pcg.solve
-    checked = []
+    checked: list[int] = []
 
-    def probe():
+    def probe() -> None:
         a, _, free = matrix(pcg)
-        h = pcg.history.numpy().ravel().astype(float)
+        h = _history(pcg).numpy().ravel().astype(float)
         b = pcg.assembly.rhs.numpy().astype(float)
         solve()
-        x = pcg.assembly.solution.numpy().ravel()
-        idx = pcg.multihop.index.numpy()
+        x = pcg.assembly.solution.numpy(expected=np.float32).ravel()
+        idx = _multihop(pcg).index.numpy(expected=np.int32)
         assert idx[0] == 0
         rows = idx[1:].reshape(-1, 66 + width)
-        weights = pcg.multihop.values.numpy()[:9 * width * pcg.nodes].reshape(-1, width, 3, 3)
+        weights = (
+            _multihop(pcg)
+            .values.numpy(expected=np.float32)[: 9 * width * pcg.nodes]
+            .reshape(-1, width, 3, 3)
+        )
         factor = np.zeros_like(a)
         graph = (a.reshape(pcg.nodes, 3, pcg.nodes, 3) != 0).any(axis=(1, 3))
         reachable = np.linalg.matrix_power(graph, radius)
@@ -42,7 +86,7 @@ def test_multihop_factor(radius, neighbors):
                 assert count == row[1] == 0
                 continue
             assert 1 <= count <= width
-            ids = row[2:2 + count]
+            ids = row[2 : 2 + count]
             assert len(set(ids)) == count and ids[-1] == i and max(ids) == i
             assert reachable[i, ids].all()
             cols = (3 * ids[:, None] + np.arange(3)).ravel()
@@ -51,9 +95,11 @@ def test_multihop_factor(radius, neighbors):
             expected = np.linalg.solve(np.linalg.cholesky(v[-3:]), v.T)
             actual = weights[i, :count].transpose(1, 0, 2).reshape(3, -1)
             np.testing.assert_allclose(actual, expected, rtol=1e-3, atol=3e-5)
-            factor[3 * i:3 * i + 3, cols] = actual
+            factor[3 * i : 3 * i + 3, cols] = actual
             for slot, col in enumerate(ids):
-                assert width * i + slot in rows[col, width + 2:width + 2 + rows[col, 1]]
+                assert (
+                    width * i + slot in rows[col, width + 2 : width + 2 + rows[col, 1]]
+                )
         assert not x[~free].any()
         expected, _ = reference(a, factor.T @ factor, b, h, 3, True)
         np.testing.assert_allclose(x, expected, rtol=2e-3, atol=2e-7)
@@ -65,27 +111,39 @@ def test_multihop_factor(radius, neighbors):
 
 
 @pytest.mark.parametrize("radius", [2, 3])
-def test_multihop_capture(radius):
-    sim = Simulation(cloth(11), cfg=SimulationCfg(sweeps=2, solver=SolverSettings(pcg_radius=radius)))
+def test_multihop_capture(radius: int):
+    sim = Simulation(
+        cloth(11), cfg=SimulationCfg(sweeps=2, solver=SolverSettings(pcg_radius=radius))
+    )
     run = sim.capture_run(record=3)
     run.launch(3)
     assert run.result()["error"] == 0
-    assert sim._solvers[0].pcg.multihop.index.numpy()[0] == 0
-    assert np.isfinite(run.records[0].positions.numpy()).all()
+    assert (
+        _multihop(_pcg(sim.execution.solvers[0].pcg)).index.numpy(expected=np.int32)[0]
+        == 0
+    )
+    assert np.isfinite(run.records[0].positions.numpy(expected=np.float32)).all()
 
 
 def test_multihop_failed_setup_uses_native():
     """A failed local pivot must discard the whole factor before iteration."""
-    sim = Simulation(cloth(7, pinned=False), cfg=SimulationCfg(
-        sweeps=2, solver=SolverSettings(pcg_radius=2)
-    ))
-    pcg = sim._solvers[0].pcg
-    hop = pcg.multihop
+    sim = Simulation(
+        cloth(7, pinned=False),
+        cfg=SimulationCfg(sweeps=2, solver=SolverSettings(pcg_radius=2)),
+    )
+    pcg = _pcg(sim.execution.solvers[0].pcg)
+    hop = _multihop(pcg)
+    native = PCGAlgo(
+        copy(pcg.assembly),
+        pcg.inner,
+        residual_forwarding=pcg.residual_forwarding,
+        budget=sim.execution.solvers[0].assembly.budget,
+    )
     build = hop.build
     solve = pcg.solve
-    checked = []
+    checked: list[int] = []
 
-    def bad_setup():
+    def bad_setup() -> None:
         # Only change the copy seen during setup. PCG sees the same SPD system.
         inverse = pcg.assembly.inverse
         modified = inverse.numpy()
@@ -96,19 +154,14 @@ def test_multihop_failed_setup_uses_native():
         finally:
             pcg.assembly.inverse = inverse
 
-    def probe():
-        history = pcg.history.clone()
+    def probe() -> None:
+        history = _history(pcg).clone()
         solve()
         assert hop.index.numpy()[0] & 2
         x = pcg.assembly.solution.numpy()
-        pcg.history.copy_(history)
-        previous = pcg._submit_solve
-        pcg.multihop = pcg._submit_solve = None
-        try:
-            solve()
-            np.testing.assert_array_equal(x, pcg.assembly.solution.numpy())
-        finally:
-            pcg.multihop, pcg._submit_solve = hop, previous
+        _history(native).copy_(history)
+        native.solve()
+        np.testing.assert_array_equal(x, pcg.assembly.solution.numpy())
         checked.append(1)
 
     hop.build = bad_setup
@@ -120,15 +173,23 @@ def test_multihop_failed_setup_uses_native():
 @pytest.mark.parametrize("radius", [2, 3])
 @pytest.mark.parametrize("nodes", [17, 18, 33, 34, 64, 65])
 @pytest.mark.parametrize("neighbors", [6, 9])
-def test_multihop_transpose_tail(nodes, neighbors, radius, monkeypatch):
+def test_multihop_transpose_tail(
+    nodes: int, neighbors: int, radius: int, monkeypatch: pytest.MonkeyPatch
+):
     """Star graph forces a single long transpose row across both cache boundaries."""
-    from enjade.aot.dispatch import programs
-    from enjade.common import runtime as gpu
-    from enjade.solver.data import AssemblyData
-    from enjade.solver.pcg_step import PCGAlgo
+    from enjade.backend import runtime as gpu
+    from enjade.backend.aot.dispatch import programs
+    from enjade.core.data import AssemblyData
+    from enjade.solver.pcg.pcg_step import PCGAlgo
 
-    a = AssemblyData(soft=nodes, solver_soft=nodes, body_dofs=6, geometry_n=nodes,
-                     static_work=2 * nodes, support_bound=2 * nodes)
+    a = AssemblyData[gpu.Tensor](
+        soft=nodes,
+        solver_soft=nodes,
+        body_dofs=6,
+        geometry_n=nodes,
+        static_work=2 * nodes,
+        support_bound=2 * nodes,
+    )
     a.rhs = gpu.tensor(np.linspace(-1, 2, 3 * nodes, dtype=np.float32))
     a.diagnostic = gpu.zeros((1, 3), dtype=gpu.int32)
     a.solution = gpu.empty((nodes, 3, 1))
@@ -144,37 +205,36 @@ def test_multihop_transpose_tail(nodes, neighbors, radius, monkeypatch):
     rows[1:, 0] = rows[:-1, 1]
     rows[:, 2] = rows[:, 1] - rows[:, 0]
     a.rows = gpu.tensor(rows.ravel())
-    from enjade.solver._schedule.policy import MeshBudget
+    from enjade.core.budget import MeshBudget
 
     monkeypatch.setattr(MeshBudget, "share", property(lambda self: 1))
     pcg = PCGAlgo(a, inner=3, pcg_radius=radius, pcg_neighbors=neighbors)
     pcg.solve()
-    index = pcg.multihop.index.numpy()
+    index = _multihop(pcg).index.numpy(expected=np.int32)
     if nodes > 64:
         assert index[0] == 4
         return
     assert index[0] == 0
     assert index[2] == nodes
     width = neighbors + 1
-    refs = index[width + 3:width + 3 + nodes]
+    refs = index[width + 3 : width + 3 + nodes]
     np.testing.assert_array_equal(refs // width, np.arange(nodes))
     cached = a.solution.numpy()
-    pcg.history.zero_()
-    stream = programs().solver.pcg.multihop(6, 0, width)
-    gpu.BoundLaunch.from_arguments(stream, pcg._solve_arguments)()
+    _history(pcg).zero_()
+    stream = programs().solver.pcg.sparse_solver.kernel.solver_pcg_multihop(6, 0, width)
+    gpu.BoundLaunch.from_arguments(stream, pcg.solve_arguments)()
     np.testing.assert_array_equal(cached, a.solution.numpy())
 
 
 @pytest.mark.parametrize("radius", [1, 2, 3])
-def test_multihop_chain(radius):
+def test_multihop_chain(radius: int):
     """The end vertex has just one direct neighbor. Expansion must still reach hop three."""
-    from types import SimpleNamespace
 
-    from enjade.common import runtime as gpu
-    from enjade.solver.data import AssemblyData
-    from enjade.solver.multihop_step import Multihop
+    from enjade.backend import runtime as gpu
+    from enjade.core.data import AssemblyData
+    from enjade.solver.preconditioner.multihop_step import Multihop
 
-    a = AssemblyData(soft=4, solver_soft=4, body_dofs=6)
+    a = AssemblyData[gpu.Tensor](soft=4, solver_soft=4, body_dofs=6)
     a.rhs = gpu.zeros(12)
     a.diagnostic = gpu.zeros((1, 3), dtype=gpu.int32)
     diag = np.eye(3, dtype=np.float32)
@@ -187,43 +247,50 @@ def test_multihop_chain(radius):
     rows[1:, 0] = rows[:-1, 1]
     rows[:, 2] = rows[:, 1] - rows[:, 0]
     a.rows = gpu.tensor(rows.ravel())
-    stage = Multihop(SimpleNamespace(nodes=4, assembly=a), radius)
+    stage = Multihop(_FactorInput(nodes=4, assembly=a), radius)
     stage.build()
-    idx = stage.index.numpy()
+    idx = stage.index.numpy(expected=np.int32)
     assert idx[0] == 0
     last = idx[1:].reshape(-1, 73)[-1]
     assert last[0] == radius + 1
-    np.testing.assert_array_equal(last[2:2 + last[0]], [2, 1, 0][:radius] + [3])
+    np.testing.assert_array_equal(last[2 : 2 + last[0]], [2, 1, 0][:radius] + [3])
 
 
 @pytest.mark.parametrize("neighbors", [6, 9])
 @pytest.mark.parametrize("joint", [False, True])
-def test_multihop_adaptive_capture(neighbors, joint):
+def test_multihop_adaptive_capture(neighbors: int, joint: bool):
     from contracts.scenes import make
 
-    sim = make(n=2, joint=joint, pcg_radius=3, pcg_neighbors=neighbors,
-               inner_rtol=1e-4, outer_speed=0.01)
+    sim = make(
+        n=2,
+        joint=joint,
+        pcg_radius=3,
+        pcg_neighbors=neighbors,
+        inner_rtol=1e-4,
+        outer_speed=0.01,
+    )
     run = sim.capture_run(record=8)
     run.launch(4).result()
     run.set_iteration_budget(outer=4, inner=7)
     status = run.launch(4).result()
     assert not status["error"] and status["completed"] == 8
     for report, rec in zip(sim.execution_report(), run.records, strict=True):
+        if "inner" not in report or "outer" not in report:
+            raise KeyError("Expected adaptive counters")
         assert report["inner"]["calls"] == report["outer"]["updates"]
         assert report["inner"]["updates"] <= 4 * 5 * 9 + 4 * 4 * 6
-        assert np.isfinite(rec.positions.numpy()).all()
+        assert np.isfinite(rec.positions.numpy(expected=np.float32)).all()
 
 
 def test_multihop_packed_boundary():
     """Moving a free chain across the packed vertex-ID limit preserves its factor."""
-    from types import SimpleNamespace
 
-    from enjade.common import runtime as gpu
-    from enjade.solver.data import AssemblyData
-    from enjade.solver.multihop_step import Multihop
+    from enjade.backend import runtime as gpu
+    from enjade.core.data import AssemblyData
+    from enjade.solver.preconditioner.multihop_step import Multihop
 
-    def tail(n):
-        a = AssemblyData(soft=n, solver_soft=n, body_dofs=6)
+    def tail(n: int):
+        a = AssemblyData[gpu.Tensor](soft=n, solver_soft=n, body_dofs=6)
         a.rhs = gpu.zeros(3 * n)
         a.diagnostic = gpu.zeros((1, 3), dtype=gpu.int32)
         diag = np.eye(3, dtype=np.float32)
@@ -238,13 +305,13 @@ def test_multihop_packed_boundary():
         rows[1:, 0] = rows[:-1, 1]
         rows[:, 2] = rows[:, 1] - rows[:, 0]
         a.rows = gpu.tensor(rows.ravel())
-        stage = Multihop(SimpleNamespace(nodes=n, assembly=a), 3)
+        stage = Multihop(_FactorInput(nodes=n, assembly=a), 3)
         stage.build()
-        idx = stage.index.numpy()
+        idx = stage.index.numpy(expected=np.int32)
         assert idx[0] == 0
         last = idx[1:].reshape(n, 73)[-1]
         assert last[0] == 4
         np.testing.assert_array_equal(last[2:6] - n, [-2, -3, -4, -1])
-        return stage.values.numpy()[63 * (n - 1):63 * (n - 1) + 36].copy()
+        return stage.values.numpy()[63 * (n - 1) : 63 * (n - 1) + 36].copy()
 
     np.testing.assert_array_equal(tail(32768), tail(32769))

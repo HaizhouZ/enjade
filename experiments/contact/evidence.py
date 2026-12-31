@@ -71,7 +71,7 @@ class ExperimentRecord:
         self.path = self.output / 'provenance.json'
         if self.path.exists():
             raise FileExistsError(self.path)
-        from enjade.aot.dispatch import artifact_directory, runtime_library
+        from enjade.backend.aot.dispatch import artifact_directory, runtime_library
         library = runtime_library()
         files = set((ROOT / 'src').rglob('*.py'))
         files.update(Path(__file__).parent.glob('*.py'))

@@ -1,8 +1,13 @@
 """Franka position targets with two independent vertical support measurements."""
+from __future__ import annotations
+
 import json
 
 import numpy as np
 from scipy.spatial.transform import Rotation
+
+
+Pose = tuple[np.ndarray, np.ndarray, np.ndarray]
 
 
 class TiltedGrasp:
@@ -35,7 +40,7 @@ class TiltedGrasp:
         self.first_fold_nominal = first_fold_nominal
         self.opening = None
 
-    def fk(self, angles):
+    def fk(self, angles: np.ndarray) -> Pose:
         angles = np.asarray(angles)
         R, t = self.base
         if angles.ndim > 1:
@@ -57,7 +62,7 @@ class TiltedGrasp:
         jac = np.concatenate((np.cross(axes, t[..., None, :] - origins), axes), axis=-1).swapaxes(-1, -2)
         return R,t,jac
 
-    def ik(self, nominal, desired_R, desired, initial=None):
+    def ik(self, nominal: np.ndarray, desired_R: np.ndarray, desired: np.ndarray, initial: Pose | None = None) -> np.ndarray:
         angles = nominal.copy()
         for iteration in range(8):
             R,t,J = initial if iteration == 0 and initial is not None else self.fk(angles)
@@ -71,7 +76,7 @@ class TiltedGrasp:
         raise ValueError('Hand IK failed to reach the requested pose')
 
     @staticmethod
-    def flush_ik(pending):
+    def flush_ik(pending: list[tuple[TiltedGrasp, int, np.ndarray, np.ndarray, np.ndarray, Pose]]) -> None:
         """Solve one feedback frame for independent worlds of the same arm."""
         if not pending:
             return

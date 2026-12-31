@@ -30,8 +30,8 @@ rejects the step.
 
 ## Scheduling and ownership
 
-[Solver construction](../../src/enjade/solver/_schedule/build.py) binds one
-[AssemblyPlan](../../src/enjade/solver/_schedule/assembly.py) per world.
+[Solver construction](../../src/enjade/api/bindings.py) binds one
+[AssemblyPlan](../../src/enjade/execution/scheduler/assembly.py) per world.
 With `hybrid_dat_coordinates="auto"`, each world selects its own contact
 route. Changing world order preserves the choice for each model. An explicit
 coordinate setting applies to the whole batch.
@@ -41,10 +41,10 @@ stages finish the matrix before PCG. Publication and material preparation may
 overlap because they read different states. Matrix references wait for the
 contact response masks, and both row writers finish before matrix publication.
 
-[OuterSchedule](../../src/enjade/solver/_schedule/outer.py) owns iteration
+[OuterSchedule](../../src/enjade/execution/scheduler/outer.py) owns iteration
 counts and graph branches. Fixed and adaptive capture share a device loop.
 All schedules call the same
-[direction solve and acceptance steps](../../src/enjade/solver/dual_state_step.py).
+[direction solve and acceptance steps](../../src/enjade/execution/dual_state_step.py).
 With outer early exit, the device tests the solved direction before line search
 and multiplier recovery. The terminal step consumes that direction once.
 Budgets of one or two use the fixed schedule. Refinement saves or restores
@@ -54,13 +54,13 @@ identical, the loop reuses the numeric assembly for every iteration. A
 different first search requires only the initial refresh outside the loop.
 The countdown schedules the next refresh only when another solve follows.
 
-[Device replay](../../src/enjade/solver/device_run.py) can recapture the graph
+[Device replay](../../src/enjade/api/device_run.py) can recapture the graph
 after a supported budget or acceptance change. Those changes keep the assembly
 plan and world state. Each solver owns its acceptance callbacks and matching
 diagnostics. A failed switch restores them together across all worlds.
 
 A selected episode reset keeps the solver generation and capture. The
-[reset plan](../../src/enjade/solver/episode.py) describes per-world
+[reset plan](../../src/enjade/execution/episode.py) describes per-world
 device writes. It clears the selected history, counters and independent
 clocks without changing the other worlds. A full reset keeps World handles and retires the captured run.
 
@@ -72,7 +72,7 @@ data acquires its own copy. Capture follows pointer or kernel changes.
 ## Runtime state contracts
 
 Every participant in a binding transaction satisfies
-[`ManagedState[Snapshot]`](../../src/enjade/common/state.py). The type checker
+[`ManagedState[Snapshot]`](../../src/enjade/core/state.py). The type checker
 requires `save_bindings()` to produce the type consumed by `restore_bindings()`
 and requires `validate_bindings()`. Implementations can use independent
 snapshot types. A single transaction shares a snapshot type.
@@ -86,7 +86,7 @@ particle embedding views bind after all worlds have built successfully.
 | Lifetime | Owner | Rebinding rule |
 |---|---|---|
 | World | World inputs and persistent history | Retain controls across settings edits. A full rebuild creates fresh inputs. Episode resets restore values in place. |
-| Solver | Per-world solver and its views | Rebuild for new settings. Reserve local topology capacity before stepping. |
+| Solver | Per-world solver and its views | Rebuild for new settings. Keep material connectivity fixed. |
 | Capture | Frame loops and recording buffers | Recapture after a supported live edit. Replacing the solver generation invalidates replay. |
 
 A storage record declares its lifetime and fields. Conditional fields belong

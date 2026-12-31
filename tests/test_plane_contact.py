@@ -1,16 +1,25 @@
 import numpy as np
+import numpy.typing as npt
 from cuda.bindings import driver as cuda
 
-from enjade.aot.dispatch import programs
-from enjade.common import runtime as gpu
-from enjade.common.fields import Field
-from enjade.model.data import TransitionPhase
-from enjade.model.particles import MPMAlgo, MPMClay, MPMSettings
-from enjade.model.scene import ContactSettings, Model
-from enjade.solver.runtime import Simulation, SimulationCfg
+from enjade.api import _compile
+from enjade.api.model import ContactSettings
+from enjade.api.simulation import Simulation, SimulationCfg
+from enjade.backend import runtime as gpu
+from enjade.backend.aot.dispatch import programs
+from enjade.core.fields.spec import Field
+from enjade.core.layout.data import TransitionPhase
+from enjade.domains.mpm.particles import MPMAlgo, MPMClay, MPMSettings
 
 
-def reference(g, s, f, mu, fb=True, frozen=False):
+def reference(
+    g: npt.NDArray[np.float64],
+    s: npt.NDArray[np.float64],
+    f: npt.NDArray[np.float64],
+    mu: float,
+    fb: bool = True,
+    frozen: bool = False,
+) -> tuple[npt.NDArray[np.float64], ...]:
     # Independent force-variable residual and frozen block, using float64.
     fn = max(f[0], 0.0)
     r = np.hypot(g[0], s[0] * fn)
@@ -54,7 +63,7 @@ def reference(g, s, f, mu, fb=True, frozen=False):
     return F, K, residual, D, W
 
 
-def _check_plane_blocks(form):
+def _check_plane_blocks(form: int) -> None:
     # Four geometric grid slots, two embedded samples and an independent FEM vertex.
     # Three grid rows are active. Row 2 is prescribed. The first sample repeats row 1.
     count, nodes = 7, 4
@@ -69,7 +78,11 @@ def _check_plane_blocks(form):
     areas = np.array([0.5, 1.5, 2], "float32")
     scalars[0, -3:] = areas
     q = np.zeros((1, count, 3), "float32")
-    q[0, 4:] = [[0.0002, 0.0003, -0.001], [-0.0003, 0.0001, -0.0005], [0.0001, -0.0002, -0.0008]]
+    q[0, 4:] = [
+        [0.0002, 0.0003, -0.001],
+        [-0.0003, 0.0001, -0.0005],
+        [0.0001, -0.0002, -0.0008],
+    ]
     mapped = np.array([[0, 1, 1, 2], [1, 2, -1, -1]], "int32")
     weights = np.array([[0.25, 0.2, 0.3, 0.25], [0.4, 0.6, 0, 0]], "float32")
     jacobian = np.array([[0.25, 0.5, 0, 0], [0, 0.4, 0, 0], [0, 0, 0, 1.0]])
@@ -106,8 +119,29 @@ def _check_plane_blocks(form):
     inverse = gpu.zeros((3 * nodes, 6))
     rhs = gpu.zeros(3 * nodes)
     diagnostic = gpu.zeros((1, 1), dtype="int32")
-    args = [a.as_cute() for a in (*inputs, coefficients, inverse, rhs, diagnostic)]
-    programs().model.mpm_solver.plane_blocks(*args, count, 1, cuda.CUstream(gpu.current_stream().cuda_stream))
+    programs().domains.mpm.mpm_state.kernel.plane_blocks(
+        inputs[0].as_cute(),
+        inputs[1].as_cute(),
+        inputs[2].as_cute(),
+        inputs[3].as_cute(),
+        inputs[4].as_cute(),
+        inputs[5].as_cute(),
+        inputs[6].as_cute(),
+        inputs[7].as_cute(),
+        inputs[8].as_cute(),
+        inputs[9].as_cute(),
+        inputs[10].as_cute(),
+        inputs[11].as_cute(),
+        inputs[12].as_cute(),
+        inputs[13].as_cute(),
+        count,
+        1,
+        coefficients.as_cute(),
+        inverse.as_cute(),
+        rhs.as_cute(),
+        diagnostic.as_cute(),
+        cuda.CUstream(gpu.current_stream().cuda_stream),
+    )
     np.testing.assert_array_equal(diagnostic.numpy(), 0)
 
     frame = np.array([[0, 0, 1], [0, 1, 0], [-1, 0, 0.0]])
@@ -119,42 +153,69 @@ def _check_plane_blocks(form):
             areas[i] * scales.astype(float),
             frame @ history[0, 4 + i, :3, 0],
             0.5,
-            fb=abs(form) == 2, frozen=form < 0,
+            fb=abs(form) == 2,
+            frozen=form < 0,
         )
         force += areas[i] * jac[:, None] * (frame.T @ f)
-        dense += areas[i] * np.einsum("i,ab,j->iajb", jac, frame.T @ np.diag(k) @ frame, jac)
-    blocks = coefficients.numpy().reshape(nodes, nodes, 3, 3)
-    pre = inverse.numpy().reshape(nodes, 3, 6)
-    np.testing.assert_allclose(rhs.numpy().reshape(nodes, 3), force, rtol=5e-5, atol=1e-6)
+        dense += areas[i] * np.einsum(
+            "i,ab,j->iajb", jac, frame.T @ np.diag(k) @ frame, jac
+        )
+    blocks = coefficients.numpy(expected=np.float32).reshape(nodes, nodes, 3, 3)
+    pre = inverse.numpy(expected=np.float32).reshape(nodes, 3, 6)
+    np.testing.assert_allclose(
+        rhs.numpy(expected=np.float32).reshape(nodes, 3), force, rtol=5e-5, atol=1e-6
+    )
     for i in range(nodes):
-        np.testing.assert_allclose(pre[i, :, 3:], dense[i, :, i, :], rtol=5e-5, atol=1e-6)
+        np.testing.assert_allclose(
+            pre[i, :, 3:], dense[i, :, i, :], rtol=5e-5, atol=1e-6
+        )
         for j in range(nodes):
-            np.testing.assert_allclose(blocks[i, j], dense[i, :, j, :] if j >= i else 0, rtol=5e-5, atol=1e-6)
+            np.testing.assert_allclose(
+                blocks[i, j], dense[i, :, j, :] if j >= i else 0, rtol=5e-5, atol=1e-6
+            )
 
 
-def test_plane_blocks():
+def test_plane_blocks() -> None:
     for form in (1, 2, -1, -2):
         _check_plane_blocks(form)
 
 
-def run(form, plane):
-    settings = MPMSettings(nodes=8, spacing=0.1, boundary=1, dt=1 / 240, gravity=(0, 0, 0), sweeps=8)
-    mpm = MPMAlgo([[0.35, 0.35, 0.301]], [0.001], [[0, 0, -0.5]], material=MPMClay(density=1000), settings=settings)
-    model = Model.mesh(
+def run(
+    form: str, plane: bool
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.number]]:
+    settings = MPMSettings(
+        nodes=8, spacing=0.1, boundary=1, dt=1 / 240, gravity=(0, 0, 0), sweeps=8
+    )
+    mpm = MPMAlgo(
+        [[0.35, 0.35, 0.301]],
+        [0.001],
+        [[0, 0, -0.5]],
+        material=MPMClay(density=1000),
+        settings=settings,
+    )
+    model = _compile.mesh(
         [],
         planes=[(0, 0, 1, 0.3)] if plane else [],
         contact=ContactSettings(normal_form=form, radius=0, margin=0.02, friction=0),
         mpm=mpm,
     )
     sim = Simulation(
-        model, cfg=SimulationCfg(dt=settings.dt, gravity=settings.gravity, sweeps=settings.sweeps)
+        model,
+        cfg=SimulationCfg(
+            dt=settings.dt, gravity=settings.gravity, sweeps=settings.sweeps
+        ),
     )
     sim.step()
-    forces = sim.worlds[0].contact_snapshot()["lam"]
-    return mpm.snapshot()["x"][0].copy(), forces
+    snapshot = sim.world.contact_snapshot()
+    forces = snapshot["lam"]
+    if plane:
+        depth = snapshot["params"][:, 5] - snapshot["position"][:, 2]
+        np.testing.assert_allclose(snapshot["params"][:, 3], np.maximum(0, depth))
+    assert sim.mpm is not None
+    return sim.mpm.snapshot()["x"][0].copy(), forces
 
 
-def test_plane_complementarity():
+def test_plane_complementarity() -> None:
     for form in ("fb", "minmap"):
         (free, _), (constrained, forces) = run(form, False), run(form, True)
         assert np.isfinite(constrained).all()
@@ -163,7 +224,13 @@ def test_plane_complementarity():
         assert constrained[2] >= 0.3 - 1e-5, (form, constrained)
 
 
-def _check_plane_dat(worlds, bodies, planes, rigid_disabled=False, thickness=0.0):
+def _check_plane_dat(
+    worlds: int,
+    bodies: int,
+    planes: int,
+    rigid_disabled: bool = False,
+    thickness: float = 0.0,
+) -> None:
     n, soft_n = 8, 6 if bodies else 8
     rng = np.random.default_rng(713)
     q = rng.uniform(0.01, 0.3, (worlds, n, 3)).astype(np.float32)
@@ -202,7 +269,9 @@ def _check_plane_dat(worlds, bodies, planes, rigid_disabled=False, thickness=0.0
             owner = v if v < soft_n else n
             for p in range(planes):
                 budget = float(
-                    table[w, p, :3].astype(float) @ q[w, v] - table[w, p, 7] - np.float32(thickness)
+                    table[w, p, :3].astype(float) @ q[w, v]
+                    - table[w, p, 7]
+                    - np.float32(thickness)
                 )
                 closing = float(-table[w, p, :3].astype(float) @ d[w, v])
                 fraction = 1.0
@@ -218,22 +287,22 @@ def _check_plane_dat(worlds, bodies, planes, rigid_disabled=False, thickness=0.0
     curve_data, plane_data = gpu.tensor(curve), gpu.tensor(table)
     body_anchor = gpu.zeros((worlds, bodies, 7))
     body_motion = gpu.zeros((worlds, bodies, 6))
-    factors_data = gpu.ones((worlds, n))
-    def generate(first):
-        programs().contact.dat_refine.planes(False)(
+
+    def generate(first: int) -> None:
+        programs().solver.hybrid_dat.refinement.kernel.planes(False)(
             body_anchor.as_cute(2),
             curve_data.as_cute(2),
             body_motion.as_cute(2),
             integers.as_cute(1),
             displacement.as_cute(2),
-            factors_data.as_cute(1),
             scalars.as_cute(1),
+            plane_data.as_cute(2),
             caps.as_cute(1),
             next_.as_cute(1),
-            plane_data.as_cute(2),
             planes,
             bodies,
             first,
+            n,
             cuda.CUstream(gpu.current_stream().cuda_stream),
         )
 
@@ -247,11 +316,15 @@ def _check_plane_dat(worlds, bodies, planes, rigid_disabled=False, thickness=0.0
         tail[:, :first] = 1
         if first == n:
             tail[:, n:] = 1
-        np.testing.assert_allclose(caps.numpy(), tail, atol=2e-7, rtol=3e-6)
-        np.testing.assert_array_equal(caps.numpy(), next_.numpy())
-    actual = caps.numpy()
+        np.testing.assert_allclose(
+            caps.numpy(expected=np.float32), tail, atol=2e-7, rtol=3e-6
+        )
+        np.testing.assert_array_equal(
+            caps.numpy(expected=np.float32), next_.numpy(expected=np.float32)
+        )
+    actual = caps.numpy(expected=np.float32)
     np.testing.assert_allclose(actual, expected, atol=2e-7, rtol=3e-6)
-    np.testing.assert_array_equal(actual, next_.numpy())
+    np.testing.assert_array_equal(actual, next_.numpy(expected=np.float32))
     if planes == 1:
         assert actual[:, 2].min() == 1  # Separating motion is not truncated.
     if bodies and rigid_disabled:
@@ -272,7 +345,9 @@ def _check_plane_dat(worlds, bodies, planes, rigid_disabled=False, thickness=0.0
     target = gpu.tensor(q)
     velocity = gpu.zeros((worlds, n, 3))
     diagnostic = gpu.zeros((worlds, 3), dtype=gpu.int32)
-    programs().solver.dual_state_local_pcg.dual_state(TransitionPhase.ANCHOR_ACCEPT.value, 128)(
+    programs().solver.vertex.state.kernel.solver_dual_state_dual_state(
+        TransitionPhase.ANCHOR_ACCEPT.value, 128
+    )(
         diagnostic.as_cute(1),
         aligned.as_cute(2),
         anchor.as_cute(2),
@@ -288,12 +363,20 @@ def _check_plane_dat(worlds, bodies, planes, rigid_disabled=False, thickness=0.0
         plane_data.as_cute(2),
         cuda.CUstream(gpu.current_stream().cuda_stream),
     )
-    np.testing.assert_allclose(anchor.numpy(), expected_anchor, atol=8e-7, rtol=3e-6)
-    np.testing.assert_array_equal(positions.numpy(), anchor.numpy())
+    np.testing.assert_allclose(
+        anchor.numpy(expected=np.float32), expected_anchor, atol=8e-7, rtol=3e-6
+    )
+    np.testing.assert_array_equal(positions.numpy(), anchor.numpy(expected=np.float32))
     np.testing.assert_array_equal(status.numpy(), 0)
 
 
-def test_plane_dat():
-    for config in ((1, 0, 1, False), (1, 0, 2, False), (8, 0, 2, False), (8, 1, 2, False), (8, 1, 2, True)):
+def test_plane_dat() -> None:
+    for config in (
+        (1, 0, 1, False),
+        (1, 0, 2, False),
+        (8, 0, 2, False),
+        (8, 1, 2, False),
+        (8, 1, 2, True),
+    ):
         _check_plane_dat(*config)
         _check_plane_dat(*config, thickness=0.001)

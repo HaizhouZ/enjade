@@ -79,7 +79,7 @@ $\max(0,L)$. These geometric bounds concern the actual shapes.
 The [motion fractions](dual-state-dat.md) used during acceptance live
 in a separate space from the twelve solve coordinates.
 
-**Implementation.** See `model/affine.py` (`orthogonality` and
-`orthogonality_correction`), `assembly/bsr/affine.py` (`_assemble_system`)
+**Implementation.** See `domains/rigid/affine.py` (`orthogonality` and
+`orthogonality_correction`), `solver/assembly/bsr/affine.py` (`_assemble_system`)
 and `tests/test_affine.py`. Background: Lan et al.,
 [Affine Body Dynamics](https://arxiv.org/abs/2201.10022).

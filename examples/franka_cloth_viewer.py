@@ -9,8 +9,8 @@ from pathlib import Path
 import numpy as np
 
 from enjade import ShellMaterial, Simulation, SimulationCfg, SolverSettings
-from enjade.common.viewer import Viewer, serve
-from enjade.model.body_model import BodyMode, rotation
+from enjade.api.viewer import Viewer, serve
+from enjade.core.layout.body_model import BodyMode, rotation
 
 from franka_cloth import ASSET, JOINT_NAMES, build, targets
 

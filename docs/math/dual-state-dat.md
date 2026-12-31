@@ -101,7 +101,7 @@ This follows by applying the tangent bound of the square root to the
 squared norm and using $\|\sum z_j v_j\|^2\le L\sum z_j\|v_j\|$.
 It gives a linear upper bound on the radius term of the support function.
 
-**Implementation.** See `contact/geometry.py` (`pair_fraction`),
-`contact/dat_refine.py`, `contact/dat_joint.py` and
-`solver/_hybrid_dat/analytic.py` (`pack_spatial`). Tests include
+**Implementation.** See `core/geometry/simplex/common.py` (`pair_fraction`),
+`solver/hybrid_dat/dat_refine.py`, `solver/hybrid_dat/dat_joint.py` and
+`solver/hybrid_dat/analytic.py` (`pack_spatial`). Tests include
 `tests/test_dat_component_rows.py` and `tests/test_dat_retain.py`.

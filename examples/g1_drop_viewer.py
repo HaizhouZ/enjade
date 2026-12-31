@@ -8,13 +8,13 @@ from pathlib import Path
 import numpy as np
 
 from enjade import Model, Simulation, SimulationCfg, SolverSettings
-from enjade.common.viewer import Viewer, serve
+from enjade.api.viewer import Viewer, serve
 
 
 def load_visual_meshes(path, model):
     """Read MJCF visual geoms into EnJade's body-local frames."""
     import mujoco
-    from enjade.model.body_model import rotation
+    from enjade.core.layout.body_model import rotation
 
     source = mujoco.MjModel.from_xml_path(str(path))
     # In the drop model each child joint origin is its link origin.

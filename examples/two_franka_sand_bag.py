@@ -17,9 +17,8 @@ from scipy.spatial.transform import Rotation
 import franka_cloth as fixture
 from franka_pour import fk, smooth, body_targets, quat
 from sealed_sand_bag import make_contents
-from enjade.model.robot import load_urdf
-from enjade.model.body_model import BodyModel, rotation
-from enjade.model.particles import MPMAlgo, MPMSand, MPMSettings
+from enjade import BodyModel, MPMCfg, MPMSand, MPMSettings, SceneCfg, URDFCfg
+from enjade.core.layout.body_model import rotation
 from mpm_scene import make_mpm_scene, save_scene_inputs
 
 
@@ -52,13 +51,15 @@ def plan(frames):
         )
         baseq = quat(yaw)
         seed = np.r_[fixture.GRASP, 0.035, 0.035]
-        robot = load_urdf(
-            fixture.ASSET,
-            position=base,
-            quaternion=baseq,
-            joint_positions=dict(zip(fixture.JOINT_NAMES, seed)),
-            stiffness=1e6,
-        )
+        robot = SceneCfg(
+            robot=URDFCfg(
+                path=fixture.ASSET,
+                position=base,
+                quaternion=baseq,
+                joint_positions=dict(zip(fixture.JOINT_NAMES, seed)),
+                stiffness=1e6,
+            )
+        ).to_model()
         # Build common tool orientation in the left robot's frame.
         rbase = yaw.T @ fk(robot, seed[:7])[0]
         pitch = (
@@ -109,13 +110,15 @@ def plan(frames):
             path.append(np.r_[angles, opening, opening])
         if max(errors) > 2e-5:
             raise RuntimeError(f"Unreachable two-arm trajectory {max(errors)}")
-        robot = load_urdf(
-            fixture.ASSET,
-            position=base,
-            quaternion=baseq,
-            joint_positions=dict(zip(fixture.JOINT_NAMES, path[0])),
-            stiffness=1e6,
-        )
+        robot = SceneCfg(
+            robot=URDFCfg(
+                path=fixture.ASSET,
+                position=base,
+                quaternion=baseq,
+                joint_positions=dict(zip(fixture.JOINT_NAMES, path[0])),
+                stiffness=1e6,
+            )
+        ).to_model()
         for i, j in enumerate(robot.joints):
             j.target = float(path[0][i])
             j.kp, j.kd = (2000, 70) if i < 7 else (1000, 18.8)
@@ -193,15 +196,16 @@ def main():
             box("shelf", [0.48, 0.30, 0.025], [0.3, 0.58, 0.2575]),
         ]
     )
-    sim = MPMAlgo(
-        q,
-        volumes,
+    sim = MPMCfg(
+        positions=q,
+        rest_volumes=volumes,
         material=MPMSand(),
         settings=MPMSettings(nodes=25, spacing=0.04, dt=1 / 240, sweeps=20, boundary=1),
     )
     bridge = make_mpm_scene(sim,
         fem=fem, bodies=bodies, joints=joints, contact=contact, inner=5
     )
+    sim = bridge.simulation.mpm
     meta = dict(
         case="two_franka_sealed_sack",
         settings=asdict(sim.settings),

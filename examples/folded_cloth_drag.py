@@ -10,18 +10,23 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from dataclasses import replace
 from enjade import (
+    BodyModel,
+    ClothCfg,
     ContactSettings,
+    JointModel,
+    PlaneCfg,
+    SceneCfg,
     ShellMaterial,
     Simulation,
     SimulationCfg,
     SolverSettings,
+    TriangleMeshCfg,
 )
-from enjade.aot.dispatch import artifact_directory
-from enjade.model.body_model import BodyModel
-from enjade.model.joints import JointModel
-from enjade.model.trajectory import RecordedJointTrajectory
-from enjade.solver.runtime import SolverComparison
+from enjade.backend.aot.dispatch import artifact_directory
+from enjade.execution.trajectory import RecordedJointTrajectory
+from enjade.api.simulation import SolverComparison
 
 
 def folded_sheet():
@@ -98,12 +103,12 @@ def run(hz, method, output, *, pcg_radius=0, pcg_neighbors=6):
         friction=1.6,
         plane_friction=0.7,
         rest_exclusion=0.001,
-        stiffness=1600,
-        beta=1000,
         capacity=32768,
     )
-    sheet = material.create_model(
-        rest, triangles, contact=contact, planes=[(0, 0, 1, 0)]
+    sheet = SceneCfg(
+        fem=ClothCfg(geometry=TriangleMeshCfg(vertices=rest, faces=triangles), material=material),
+        contact=contact,
+        planes={"floor": PlaneCfg()},
     )
     height = top + 0.001 + 0.015
     rotation = [2**-0.5, 0, 2**-0.5, 0]
@@ -121,10 +126,11 @@ def run(hz, method, output, *, pcg_radius=0, pcg_neighbors=6):
     press = JointModel(
         1, 2, "prismatic", parent_position=[0, 0, height - 0.13], name="press"
     )
-    model = sheet.with_bodies(
-        [box(0.22, fixed=True), box(0.13), box(height, plate=True)]
-    )
-    model = model.with_joints([slide, press])
+    model = replace(
+        sheet,
+        obstacles=[box(0.22, fixed=True), box(0.13), box(height, plate=True)],
+        joints=[slide, press],
+    ).to_model()
     solver = SolverSettings.mesh_hybrid(
         inner=10, record_dat_stats=True, pcg_radius=pcg_radius, pcg_neighbors=pcg_neighbors
     )

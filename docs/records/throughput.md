@@ -7,7 +7,7 @@ Simulation binds the mesh scheduler for Hybrid DAT and global CCD. Pure cloth an
 Rebuild the native runtime, CuTe and PCG exports together in the configured checkout. The normal install includes all three components.
 
 ```sh
-cmake --build build/cmake --target cute_kernels runtime_support hybrid_dat_kernels -j 3
+cmake --build build/cmake --target cute_kernels runtime_support -j 3
 ```
 
 Use [device windows](refill.md) for repeated steps. For synchronous callers, enable_graph() captures one frame and step() replays it. Uncaptured step() supports probes, uses the same mesh bindings and traverses the BVH directly where a device branch needs a graph. The outer speed test automatically enables graph capture for step().
@@ -28,7 +28,7 @@ The optional global CCD solver uses the same mesh anchor search and incremental 
 Build the optional libuipc module and the CuTe inventory in the same checkout. See [the supported contact commands](../../experiments/contact/README.md) for the controller and validation settings.
 
 ```sh
-cmake --build build/cmake --target enjade_libuipc_accd cute_kernels hybrid_dat_kernels -j 3
+cmake --build build/cmake --target enjade_libuipc_accd cute_kernels -j 3
 ```
 
 The narrow phase interleaves whole 64-thread VT and EE blocks in one launch. The two queues retain separate positive FP32 minima per world. Each candidate reads its own queue's incumbent atomically. A later decrease by another block only makes the old cutoff less selective. The libuipc step accumulator is monotone outside its tiny-step backtracking range. The cutoff stays above that range, and the first candidate still uses 1.1. The reported minimum is rounded down exactly as before. Plane sweeps use a grid sized to the vertex count and are skipped when there are no planes.
@@ -125,7 +125,7 @@ Jacobian across the normal and both tangent directions.
 
 The binding step selects one rigid schedule from topology, concurrent
 world count, contact capacity and solver settings. The policy lives in
-`solver/_schedule/policy.py`. The single-world, mixed, unsupported and
+`core/budget.py`. The single-world, mixed, unsupported and
 low-concurrency cases keep the general schedule. Mesh scheduling has
 its own coverage and audit requirements.
 
@@ -371,7 +371,7 @@ The graph binds only routes reachable under the row and column capacities. A wor
 
 The iterative working set can start only for 4,096 to 100,000 live rows. Its basis, prediction and selection buffers may use coefficient storage past the maximum live prefix for this route. The original row index map needs only 100,000 entries at most. PDHG weights, nomination keys and pair indices use the same storage in successive kernels. Full and direct solves do not bind the working-set cache. This lets a large full solve or fallback reclaim the entire coefficient buffer for its own live rows and spill area. Never keep working-set data across a fallback or a new admission.
 
-For small capacities the arena reserves two square simplex banks and a row table sized by the maximum input dimensions. The native limit and spill behavior remain in force for larger problems. Rebuild both hybrid_dat_kernels and cute_kernels together when changing the workspace layout or the AOT argument schema.
+For small capacities the arena reserves two square simplex banks and a row table sized by the maximum input dimensions. The native limit and spill behavior remain in force for larger problems. Rebuild cute_kernels when changing the workspace layout or the AOT argument schema.
 
 ## Local broad-phase reuse
 

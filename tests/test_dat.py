@@ -1,21 +1,33 @@
 from functools import partial
-from types import SimpleNamespace
 
-import cuda.bindings.driver as cuda
 import numpy as np
 import pytest
 
-from enjade.aot.dispatch import programs
-from enjade.assembly.data import PlaneStateData
-from enjade.common import runtime as gpu
-from enjade.common.fields import Field
-from enjade.contact.data import ContactCandidatesData, DATIterationData, SearchData
-from enjade.contact.runtime_dat import DATRefinementAlgo
-from enjade.model.rigid_data import RigidBodyStateData
-from enjade.solver.data import IntegrationData
+from enjade.api.world import World
+from enjade.backend import runtime as gpu
+from enjade.backend.aot.dispatch import programs
+from enjade.core.data import IntegrationData
+from enjade.core.fields.spec import Field
+from enjade.core.layout.assembly_data import PlaneStateData
+from enjade.core.layout.contact_data import (
+    ContactCandidatesData,
+    DATIterationData,
+    SearchData,
+)
+from enjade.core.layout.rigid_data import RigidBodyStateData
+from enjade.core.state import Lifetime
+from enjade.execution.runtime_dat import DATRefinementAlgo
 
 
-def _check_dat_prepare(worlds):
+def _host_numeric(
+    tensor: gpu.Tensor,
+) -> np.typing.NDArray[np.int32] | np.typing.NDArray[np.float32]:
+    if tensor.dtype == gpu.int32:
+        return tensor.numpy(expected=np.int32)
+    return tensor.numpy(expected=np.float32)
+
+
+def _check_dat_prepare(worlds: int):
     n, bodies, ni, original_ni, nf = 8, 1, 1364236, 53516, 69716
     integers = gpu.zeros((worlds, ni), dtype=gpu.int32)
     integers[:, Field.vertex_body] = 64
@@ -61,7 +73,7 @@ def _check_dat_prepare(worlds):
     state.plane_count = 1
     state.search_data = SearchData()
     state.search_data.Sizes = gpu.ones((worlds, 2), dtype=gpu.int32)
-    kernels = programs().contact.dat_refine
+    kernels = programs().solver.hybrid_dat.refinement.kernel
     initialize = partial(
         kernels.initialize_dat,
         state.candidates.ActiveCount.as_cute(),
@@ -71,7 +83,7 @@ def _check_dat_prepare(worlds):
         state.iteration.Next.as_cute(),
         state.iteration.Previous.as_cute(),
         state.search_data.Sizes.as_cute(),
-        cuda.CUstream(gpu.current_stream().cuda_stream),
+        gpu.current_stream().native_handle,
     )
     planes = partial(
         kernels.planes(False),
@@ -80,15 +92,15 @@ def _check_dat_prepare(worlds):
         state.body.motion.as_cute(),
         state.candidates.I.as_cute(),
         state.integration.displacement.as_cute(),
-        state.integration.factors.as_cute(),
         state.integration.scalars.as_cute(),
+        state.plane_data.table.as_cute(),
         state.iteration.Caps.as_cute(),
         state.iteration.Next.as_cute(),
-        state.plane_data.table.as_cute(),
         state.plane_count,
         bodies,
         0,
-        cuda.CUstream(gpu.current_stream().cuda_stream),
+        state.integration.factors.shape[1],
+        gpu.current_stream().native_handle,
     )
     publish = partial(
         kernels.publish,
@@ -96,7 +108,7 @@ def _check_dat_prepare(worlds):
         state.candidates.I.as_cute(),
         state.integration.factors.as_cute(),
         state.iteration.Next.as_cute(),
-        cuda.CUstream(gpu.current_stream().cuda_stream),
+        gpu.current_stream().native_handle,
     )
     prepare = partial(
         kernels.prepare(False),
@@ -120,7 +132,7 @@ def _check_dat_prepare(worlds):
         True,
         state.plane_count,
         bodies,
-        cuda.CUstream(gpu.current_stream().cuda_stream),
+        gpu.current_stream().native_handle,
     )
     outputs = (
         state.iteration.Previous,
@@ -142,8 +154,12 @@ def _check_dat_prepare(worlds):
         x.copy_(old)
     prepare()
     for x, expected in zip(outputs, reference):
-        np.testing.assert_allclose(x.numpy(), expected.numpy(), rtol=0, atol=0)
-    assert (state.body.factor.numpy() > 0).all() and (state.body.factor.numpy() < 1).all()
+        np.testing.assert_allclose(
+            _host_numeric(x), _host_numeric(expected), rtol=0, atol=0
+        )
+    assert (state.body.factor.numpy(expected=np.float32) > 0).all() and (
+        state.body.factor.numpy(expected=np.float32) < 1
+    ).all()
     if worlds > 1:
         assert np.unique(state.body.factor.numpy()).size == worlds
     integers[:, Field.rigid_dat_disabled] = 1
@@ -153,8 +169,8 @@ def _check_dat_prepare(worlds):
     integers[:, Field.soft_vertex_count] = n
     state.integration.displacement[:, :, 2] = -0.2
     prepare()
-    assert (state.integration.factors.numpy() > 0).all()
-    assert (state.integration.factors.numpy() < 1).all()
+    assert (state.integration.factors.numpy(expected=np.float32) > 0).all()
+    assert (state.integration.factors.numpy(expected=np.float32) < 1).all()
 
 
 def test_dat_prepare():
@@ -169,12 +185,13 @@ def test_dat_prefix_multiworld_replay():
         offsets = gpu.zeros((3, n + 1), dtype=gpu.int32)
         points = gpu.zeros((3, n))
         launch = gpu.BoundLaunch(
-            programs().contact.dat_refine.prefix,
-            counts.as_cute(1), offsets.as_cute(1), points.as_cute(1),
+            programs().solver.hybrid_dat.refinement.kernel.prefix,
+            counts.as_cute(1),
+            offsets.as_cute(1),
+            points.as_cute(1),
         )
         graph = gpu.Graph()
-        with graph.capture():
-            launch()
+        graph.capture(launch)
         rows = np.arange(3 * n, dtype=np.int32).reshape(3, n) % 17
         for values in (rows, np.zeros_like(rows), rows[::-1].copy()):
             counts.copy_(values)
@@ -189,7 +206,14 @@ def test_dat_empty_refinement_replay():
     # a limiting pair on the first active replay. Both have a plane cap.
     worlds, n = 2, 133
     state = DATRefinementAlgo.__new__(DATRefinementAlgo)
-    state.search_data = SimpleNamespace(world=SimpleNamespace(contact_grid=1))
+
+    class _SearchWorld(World[gpu.Tensor], lifetime=Lifetime.WORLD):
+        pass
+
+    world = _SearchWorld.__new__(_SearchWorld)
+    world.contact_grid = 1
+    state.search_data = SearchData()
+    state.search_data.world = world
     state.jobs, state.refinement_rounds = 1, 7
     state.integration = IntegrationData()
     state.integration.status = gpu.zeros((worlds, 3), dtype=gpu.int32)
@@ -199,7 +223,9 @@ def test_dat_empty_refinement_replay():
     integers = gpu.zeros((worlds, 512 + 5), dtype=gpu.int32)
     integers[:, Field.vertex_count] = n
     state.candidates = ContactCandidatesData.allocate(integers, 1)
-    state.candidates.I[:, 512:].copy_(np.tile(np.array([0, 0, 1, 2, 3], np.int32), (worlds, 1)))
+    state.candidates.I[:, 512:].copy_(
+        np.tile(np.array([0, 0, 1, 2, 3], np.int32), (worlds, 1))
+    )
     state.candidates.Active.zero_()
     pair = np.array([0.25, 0.25, 0.25, 0, -1, 0, 0, 0], np.float32)
     state.candidates.Coefficients.copy_(np.tile(pair, (worlds, 1, 1)))
@@ -209,8 +235,7 @@ def test_dat_empty_refinement_replay():
     state.iteration.Caps = gpu.ones((worlds, n))
     state.allocate_refinement_storage(gpu.empty)
     graph = gpu.Graph()
-    with graph.capture():
-        state._refine()
+    graph.capture(state.refine)
     initial = np.ones((worlds, n), np.float32)
     initial[:, -1] = 0.375
     state.iteration.Caps.copy_(initial)
@@ -221,13 +246,15 @@ def test_dat_empty_refinement_replay():
         expected[active > 0, 0] = 0.25
         offsets = np.zeros((worlds, n + 1), np.int32)
         offsets[:, 1:] = active[:, None]
-        for run in (state._refine, graph.replay):
+        for run in (state.refine, graph.replay):
             state.candidates.I[:, Field.candidate_count] = -1
             state.Offsets.fill_(-1)
             state.iteration.Next.copy_(initial)
             state.iteration.Previous.zero_()
             run()
-            np.testing.assert_array_equal(state.candidates.I.numpy()[:, Field.candidate_count], 1)
+            np.testing.assert_array_equal(
+                state.candidates.I.numpy()[:, Field.candidate_count], 1
+            )
             np.testing.assert_array_equal(state.Offsets.numpy(), offsets)
             np.testing.assert_array_equal(state.iteration.Next.numpy(), expected)
             np.testing.assert_array_equal(state.iteration.Previous.numpy(), expected)
@@ -235,9 +262,13 @@ def test_dat_empty_refinement_replay():
 
 def test_dat_gather():
     worlds, owners = 3, 13  # The last tile includes unused subgroups.
-    counts_row = np.array([0, 1, 31, 32, 33, 65, 0, 1, 31, 32, 33, 65, 1], dtype=np.int32)
+    counts_row = np.array(
+        [0, 1, 31, 32, 33, 65, 0, 1, 31, 32, 33, 65, 1], dtype=np.int32
+    )
     counts = np.tile(counts_row, (worlds, 1))
-    offsets = np.tile(np.r_[0, np.cumsum(counts_row[:-1])].astype(np.int32), (worlds, 1))
+    offsets = np.tile(
+        np.r_[0, np.cumsum(counts_row[:-1])].astype(np.int32), (worlds, 1)
+    )
     count_entries = int(counts_row.sum())
     rng = np.random.default_rng(314159)
     bounds = rng.uniform(0.02, 0.98, (worlds, 128, 4)).astype(np.float32)
@@ -253,30 +284,48 @@ def test_dat_gather():
                 start = offsets[world, owner]
                 ids = entries[world, start : start + counts[world, owner]]
                 values = bounds[world].reshape(-1)[ids]
-                expected_next[world, owner] = min(caps[world, owner], np.min(values, initial=np.float32(1)))
-    inputs = (bounds, counts, dirty, entries, offsets, caps, next_initial, previous_initial)
-    leading = (2, 1, 1, 1, 1, 1, 1, 1)
-    kernel = programs().contact.dat_refine.gather
-    results = []
+                expected_next[world, owner] = min(
+                    caps[world, owner], np.min(values, initial=np.float32(1))
+                )
+    inputs = (
+        bounds,
+        counts,
+        dirty,
+        entries,
+        offsets,
+        caps,
+        next_initial,
+        previous_initial,
+    )
+    kernel = programs().solver.hybrid_dat.refinement.kernel.gather
+    results: list[tuple[np.typing.NDArray[np.generic], ...]] = []
     for mode in ("direct", "graph"):
         tensors = [gpu.tensor(array) for array in inputs]
 
-        def launch():
+        def launch(tensors: list[gpu.Tensor] = tensors) -> None:
             kernel(
-                *(tensor.as_cute(dim) for tensor, dim in zip(tensors, leading)),
-                cuda.CUstream(gpu.current_stream().cuda_stream),
+                tensors[0].as_cute(2),
+                tensors[1].as_cute(1),
+                tensors[2].as_cute(1),
+                tensors[3].as_cute(1),
+                tensors[4].as_cute(1),
+                tensors[5].as_cute(1),
+                tensors[6].as_cute(1),
+                tensors[7].as_cute(1),
+                gpu.current_stream().native_handle,
             )
 
         if mode == "direct":
             launch()
         else:
             graph = gpu.Graph()
-            with graph.capture():
-                launch()
+            graph.capture(launch)
             graph.replay()
         gpu.synchronize()
         actual = tuple(tensors[i].numpy() for i in (6, 7, 2))
-        for value, expected in zip(actual, (expected_next, next_initial, np.zeros_like(dirty))):
+        for value, expected in zip(
+            actual, (expected_next, next_initial, np.zeros_like(dirty))
+        ):
             np.testing.assert_array_equal(value, expected, err_msg=mode)
         results.append(actual)
     for direct, graph_result in zip(*results):
@@ -284,7 +333,7 @@ def test_dat_gather():
 
 
 @pytest.mark.parametrize("analytic", [False, True])
-def test_dat_guard_coverage(analytic):
+def test_dat_guard_coverage(analytic: bool):
     worlds, n, groups = 4, 273, 259
     blocks, slack = (n + 255) // 256, 0.25
     header = max(v for v in vars(Field).values() if isinstance(v, int)) + 1
@@ -323,13 +372,16 @@ def test_dat_guard_coverage(analytic):
         arrays["integers"][:, Field.collision_vertices] = header + n
         arrays["integers"][:, Field.collision_vertex_count] = n
         arrays["integers"][3, Field.collision_vertex_count] = (n + 1) // 2
-        arrays["integers"][:, header + n:] = order
+        arrays["integers"][:, header + n :] = order
     expected = {key: value.copy() for key, value in arrays.items()}
     for w in range(worlds):
         forced = int(not np.array_equal(arrays["settings"][w], arrays["saved"][w]))
         for v in range(n):
             enabled = w != 3 or v % 2 == 0
-            changed = int(enabled and (forced or np.any(np.abs(arrays["positions"][w, v]) > slack)))
+            changed = int(
+                enabled
+                and (forced or np.any(np.abs(arrays["positions"][w, v]) > slack))
+            )
             expected["dirty"][w, v] = changed
             if enabled:
                 expected["motion"][w, v] = 0
@@ -338,7 +390,9 @@ def test_dat_guard_coverage(analytic):
                     expected["anchor"][w, v] = arrays["positions"][w, v]
         for block in range(blocks):
             expected["partial"][w, block] = [
-                expected["dirty"][w, order[w, block * 256 : (block + 1) * 256]].max(initial=0),
+                expected["dirty"][w, order[w, block * 256 : (block + 1) * 256]].max(
+                    initial=0
+                ),
                 forced,
             ]
         changed = int(expected["partial"][w, :, 0].max())
@@ -355,7 +409,10 @@ def test_dat_guard_coverage(analytic):
                 bits = 0
                 for lane in range(32):
                     bucket = 32 * word + lane
-                    lo, hi = (bucket * n + 1023) // 1024, ((bucket + 1) * n + 1023) // 1024
+                    lo, hi = (
+                        (bucket * n + 1023) // 1024,
+                        ((bucket + 1) * n + 1023) // 1024,
+                    )
                     if expected["dirty"][w, lo:hi].any():
                         bits |= 1 << lane
                 expected["mask"][w, word] = np.array(bits, np.uint32).view(np.int32)
@@ -366,40 +423,7 @@ def test_dat_guard_coverage(analytic):
 
     expected["point_motion"][:, :, :3] = arrays["positions"]
     expected["point_motion"][:, :, 3] = expected["motion"]
-    guard_names = (
-        "body_anchor",
-        "body_motion",
-        "anchor",
-        "cache_motion",
-        "control",
-        "coverage",
-        "partial",
-        "saved",
-        "delta",
-        "motion",
-        "point_motion",
-        "dirty",
-        "displacement",
-        "integers",
-        "positions",
-        "scalars",
-        "settings",
-    )
-    guard_dims = (2, 2, 2, 1, 1, 2, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 1)
-    publish_names = (
-        "counts",
-        "mask",
-        "control",
-        "partial",
-        "saved",
-        "dirty",
-        "history",
-        "integers",
-        "settings",
-        "status",
-    )
-    publish_dims = (1, 1, 1, 2, 1, 1, 1, 1, 1, 1)
-    kernels = programs().contact.dat_search
+    kernels = programs().solver.hybrid_dat.coverage.kernel
     outputs = (
         "anchor",
         "cache_motion",
@@ -420,22 +444,57 @@ def test_dat_guard_coverage(analytic):
     for mode in ("direct", "graph"):
         tensors = {name: gpu.tensor(value) for name, value in arrays.items()}
 
-        def calls():
-            stream = cuda.CUstream(gpu.current_stream().cuda_stream)
-            kernels.dat_guard_tiles(256, analytic, analytic)(
-                *(tensors[k].as_cute(d) for k, d in zip(guard_names, guard_dims)), slack, 0, 0, stream
+        def calls(tensors: dict[str, gpu.Tensor] = tensors) -> None:
+            stream = gpu.current_stream().native_handle
+            programs().solver.hybrid_dat.coverage.kernel.dat_guard_tiles(
+                analytic, analytic
+            )(
+                tensors["body_anchor"].as_cute(2),
+                tensors["body_motion"].as_cute(2),
+                tensors["anchor"].as_cute(2),
+                tensors["cache_motion"].as_cute(1),
+                tensors["control"].as_cute(1),
+                tensors["coverage"].as_cute(2),
+                tensors["partial"].as_cute(2),
+                tensors["saved"].as_cute(1),
+                tensors["delta"].as_cute(2),
+                tensors["motion"].as_cute(1),
+                tensors["point_motion"].as_cute(2),
+                tensors["dirty"].as_cute(1),
+                tensors["displacement"].as_cute(2),
+                tensors["integers"].as_cute(1),
+                tensors["positions"].as_cute(2),
+                tensors["scalars"].as_cute(1),
+                tensors["settings"].as_cute(1),
+                slack,
+                0,
+                0,
+                stream,
             )
             kernels.coverage_publish(
-                *(tensors[k].as_cute(d) for k, d in zip(publish_names, publish_dims)), 0, 1, stream
+                tensors["counts"].as_cute(1),
+                tensors["mask"].as_cute(1),
+                tensors["control"].as_cute(1),
+                tensors["partial"].as_cute(2),
+                tensors["saved"].as_cute(1),
+                tensors["dirty"].as_cute(1),
+                tensors["history"].as_cute(1),
+                tensors["integers"].as_cute(1),
+                tensors["settings"].as_cute(1),
+                tensors["status"].as_cute(1),
+                0,
+                1,
+                stream,
             )
 
         if mode == "direct":
             calls()
         else:
             graph = gpu.Graph()
-            with graph.capture():
-                calls()
+            graph.capture(calls)
             graph.replay()
         gpu.synchronize()
         for name in outputs:
-            np.testing.assert_array_equal(tensors[name].numpy(), expected[name], err_msg=f"{mode}: {name}")
+            np.testing.assert_array_equal(
+                tensors[name].numpy(), expected[name], err_msg=f"{mode}: {name}"
+            )

@@ -1,0 +1,1 @@
+"""Contact row retirement."""

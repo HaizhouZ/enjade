@@ -1,93 +1,48 @@
-"""EnJade public API. Load simulation modules on first use."""
+"""Public EnJade facade. SceneCfg is the only scene builder."""
 
-from importlib import import_module
 from typing import TYPE_CHECKING
 
+from enjade.api import __all__ as __all__
+from enjade.api import __dir__ as __dir__
+from enjade.api import __getattr__ as __getattr__
+
 if TYPE_CHECKING:
-    from .model.cohesion import BondedSheets as BondedSheets, CohesiveLaw as CohesiveLaw
-    from .model.cosserat import (
-        CosseratMaterial as CosseratMaterial,
-        CosseratRod as CosseratRod,
-    )
-    from .model.fiberic_fem import FibericFEM as FibericFEM, RodMaterial as RodMaterial
-    from .model.materials import (
-        Plasticity as Plasticity,
-        ShellMaterial as ShellMaterial,
-        SolidMaterial as SolidMaterial,
-    )
-    from .model.modeling import (
-        ClothCfg as ClothCfg,
-        ClothGridCfg as ClothGridCfg,
-        PlaneCfg as PlaneCfg,
-        SceneCfg as SceneCfg,
-        SolidCfg as SolidCfg,
-        RodCfg as RodCfg,
-        MPMCfg as MPMCfg,
-        STFLIPCfg as STFLIPCfg,
-        TriangleMeshCfg as TriangleMeshCfg,
-        URDFCfg as URDFCfg,
-    )
-    from .model.particles import (
-        MPMAlgo as MPMAlgo,
-        MPMClay as MPMClay,
-        MPMMaterial as MPMMaterial,
-        MPMSand as MPMSand,
-        MPMSettings as MPMSettings,
-        MPMSnow as MPMSnow,
-    )
-    from .model.scene import (
-        ContactSettings as ContactSettings,
-        Model as Model,
-        tetrahedron as tetrahedron,
-    )
-    from .model.topology import Topology as Topology
-    from .solver.stflip import STFLIPSettings as STFLIPSettings
-    from .solver.rod import CudaRod as CudaRod
-    from .solver.runtime import (
-        Simulation as Simulation,
-        SimulationCfg as SimulationCfg,
-        SolverSettings as SolverSettings,
-        World as World,
-    )
-
-_modules = {
-    "STFLIPSettings": ".solver.stflip",
-    "CudaRod": ".solver.rod",
-    **dict.fromkeys(
-        ("MPMAlgo", "MPMSettings", "MPMMaterial", "MPMSand", "MPMSnow", "MPMClay"),
-        ".model.particles",
-    ),
-    "Topology": ".model.topology",
-    **dict.fromkeys(("BondedSheets", "CohesiveLaw"), ".model.cohesion"),
-    **dict.fromkeys(("ContactSettings", "Model", "tetrahedron"), ".model.scene"),
-    **dict.fromkeys(("ShellMaterial", "SolidMaterial", "Plasticity"), ".model.materials"),
-    **dict.fromkeys(("RodMaterial", "FibericFEM"), ".model.fiberic_fem"),
-    **dict.fromkeys(("CosseratRod", "CosseratMaterial"), ".model.cosserat"),
-    **dict.fromkeys(
-        ("Simulation", "SimulationCfg", "SolverSettings", "World"), ".solver.runtime"
-    ),
-    **dict.fromkeys(
-        (
-            "ClothCfg",
-            "ClothGridCfg",
-            "PlaneCfg",
-            "SceneCfg", "SolidCfg", "RodCfg", "MPMCfg", "STFLIPCfg",
-            "TriangleMeshCfg",
-            "URDFCfg",
-        ),
-        ".model.modeling",
-    ),
-}
-__all__ = sorted(_modules)
-
-
-def __getattr__(name):
-    if name not in _modules:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    module = import_module(_modules[name], __name__)
-    globals()[name] = value = getattr(module, name)
-    return value
-
-
-def __dir__():
-    return sorted(set(globals()) | set(__all__))
+    from enjade.api import AffineMaterial as AffineMaterial
+    from enjade.api import BodyModel as BodyModel
+    from enjade.api import ClothCfg as ClothCfg
+    from enjade.api import ClothGridCfg as ClothGridCfg
+    from enjade.api import ContactModel as ContactModel
+    from enjade.api import ContactSettings as ContactSettings
+    from enjade.api import CosseratMaterial as CosseratMaterial
+    from enjade.api import FibericFEM as FibericFEM
+    from enjade.api import FiberRodCfg as FiberRodCfg
+    from enjade.api import JointModel as JointModel
+    from enjade.api import MeshCfg as MeshCfg
+    from enjade.api import MJCFCfg as MJCFCfg
+    from enjade.api import Model as Model
+    from enjade.api import MPMCfg as MPMCfg
+    from enjade.api import MPMClay as MPMClay
+    from enjade.api import MPMMaterial as MPMMaterial
+    from enjade.api import MPMPaper as MPMPaper
+    from enjade.api import MPMRod as MPMRod
+    from enjade.api import MPMSand as MPMSand
+    from enjade.api import MPMSettings as MPMSettings
+    from enjade.api import MPMSnow as MPMSnow
+    from enjade.api import PlaneCfg as PlaneCfg
+    from enjade.api import Plasticity as Plasticity
+    from enjade.api import Primitive as Primitive
+    from enjade.api import RodCfg as RodCfg
+    from enjade.api import RodMaterial as RodMaterial
+    from enjade.api import SceneCfg as SceneCfg
+    from enjade.api import ShellMaterial as ShellMaterial
+    from enjade.api import Simulation as Simulation
+    from enjade.api import SimulationCfg as SimulationCfg
+    from enjade.api import SolidCfg as SolidCfg
+    from enjade.api import SolidMaterial as SolidMaterial
+    from enjade.api import SolverSettings as SolverSettings
+    from enjade.api import STFLIPCfg as STFLIPCfg
+    from enjade.api import STFLIPSettings as STFLIPSettings
+    from enjade.api import Topology as Topology
+    from enjade.api import TriangleMeshCfg as TriangleMeshCfg
+    from enjade.api import URDFCfg as URDFCfg
+    from enjade.api import World as World

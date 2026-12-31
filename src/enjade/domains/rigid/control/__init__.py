@@ -1,0 +1,1 @@
+"""Rigid control device operators."""

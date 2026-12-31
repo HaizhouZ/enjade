@@ -1,0 +1,1 @@
+"""Shell velocity predictor."""

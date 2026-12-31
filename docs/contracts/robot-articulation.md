@@ -46,7 +46,7 @@ Accepts a pre-specified scalar joint reference sequence; linearly interpolates b
 
 Rigid state declarations and update helpers are owned centrally by the existing rigid lifecycle component, passing only fields consumed by callers. Removing dead host forwarding and unreachable completion branches does not alter device stages, synchronization, or physical state order.
 
-`load_urdf(..., self_collision=False)` disables pairs within that robot instance; contact with soft bodies and external objects remains enabled. The resulting model carries explicit excluded body pairs through cloning and save/load. This uses the same exclusion mechanism as non-colliding connected joints.
+`URDFCfg(path=path, self_collision=False)` disables pairs within that robot instance; contact with soft bodies and external objects remains enabled. The resulting model carries explicit excluded body pairs through cloning and save/load. This uses the same exclusion mechanism as non-colliding connected joints.
 
 `ContactSettings.rigid_dat=False` disables DAT acceptance constraints involving any rigid body, including rigid/plane constraints. Soft/soft and soft/plane DAT remain active. Detection, normal/friction response, and joints are unchanged. This setting deliberately relinquishes continuous non-penetration for interactions involving a rigid body; it does not claim that a soft endpoint remains certified against an untruncated rigid endpoint. Default is enabled.
 

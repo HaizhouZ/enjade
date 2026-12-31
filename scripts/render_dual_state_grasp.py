@@ -11,7 +11,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "src")]
-from enjade.model.scene import Model  # noqa: E402
+from enjade.api.model import Model  # noqa: E402
 import render_grasp_iterations as renderer  # noqa: E402
 from render_depth import fixed_camera  # noqa: E402
 from grasp_input import verify_saved_input  # noqa: E402

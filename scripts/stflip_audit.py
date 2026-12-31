@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from enjade.common.particle_diagnostics import ENERGY_STAGES, components  # noqa: E402
+from enjade.core.particle_diagnostics import ENERGY_STAGES, components  # noqa: E402
 
 
 def save(path, rows):

@@ -1,6 +1,22 @@
 """Dry-bed dam break and finite-duration round water jets in SI units."""
 
+from typing import NotRequired, TypedDict
+
 import numpy as np
+import numpy.typing as npt
+
+
+class WaterMetadata(TypedDict):
+    case: str
+    box: list[float]
+    dp: float
+    fps: int
+    frames: int
+    speed: float
+    level: float
+    outlet: float
+    n_pool: int
+    step_hz: NotRequired[int]
 
 
 def block(extents, dp):
@@ -8,7 +24,9 @@ def block(extents, dp):
     return (np.indices(counts).reshape(3, -1).T + 0.5) * dp
 
 
-def setup(case, fine=False):
+def setup(
+    case: str, fine: bool = False
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], WaterMetadata]:
     dam = case == "dam"
     if dam:
         dp = 0.01 if fine else 0.0125
@@ -70,7 +88,9 @@ def setup(case, fine=False):
     )
 
 
-def feed_distance(p, v, meta):
+def feed_distance(
+    p: npt.NDArray[np.float64], v: npt.NDArray[np.float64], meta: WaterMetadata
+) -> npt.NDArray[np.float64]:
     n = meta["n_pool"]
     if meta["case"] == "twin":
         # Axial distance upstream from each tilted exit plane.
@@ -82,7 +102,7 @@ def feed_distance(p, v, meta):
     return p[n:, 2] - meta["outlet"]
 
 
-def step_schedule(meta, step_hz):
+def step_schedule(meta: WaterMetadata, step_hz: int | None) -> int:
     """Keep the duration and original sample times when the step permits."""
     fps = meta["fps"]
     if step_hz is None:

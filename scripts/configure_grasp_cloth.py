@@ -9,18 +9,18 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from enjade.model.scene import Model  # noqa: E402
+from enjade.api.model import Model  # noqa: E402
 
 
 def configure(
-    source,
-    output,
-    membrane_modulus=4000.0,
-    poisson=0.25,
-    membrane_damping_time=0.0002,
-    bending_rigidity=7.111111111111113e-7,
-    bending_damping_time=0.0005,
-):
+    source: Path,
+    output: Path,
+    membrane_modulus: float = 4000.0,
+    poisson: float = 0.25,
+    membrane_damping_time: float = 0.0002,
+    bending_rigidity: float = 7.111111111111113e-7,
+    bending_damping_time: float = 0.0005,
+) -> None:
     values = np.array(
         [
             membrane_modulus,

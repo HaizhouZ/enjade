@@ -35,9 +35,7 @@ custom gravity and absolute speed tolerances in the new units. A relative
 linear tolerance is dimensionless. An attached material point system has
 its own grid and particle state, which `Model.clone` shares.
 
-**Implementation.** See `model/scene.py` (`to_length_unit` and
-`ContactSettings.packed`), `model/joints.py` (`rescale`) and
-`model/body_model.py`. The stored contact parameter `beta` scales by
-$1/s$. The [normal response](fb-physical-force.md) derives its local
-compliance from the assembled diagonal. The legacy `stiffness`
-field does not set the Fischer–Burmeister curvature.
+**Implementation.** See `api/model.py` (`to_length_unit` and
+`ContactSettings.packed`), `core/layout/joints.py` (`rescale`) and
+`core/layout/body_model.py`. The [normal response](fb-physical-force.md)
+derives its local compliance from the assembled diagonal.

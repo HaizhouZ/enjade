@@ -3,7 +3,7 @@
 ## 生产入口
 
 - `examples/solid_materials.py <新目录> <场景...>` 导出绳索、纸盒、FEM 和 MPM 固体的逐步状态。场景参数见[材料指南](../../docs/material-usage.md#rope-carton-and-plasticity)。
-- `tests/contracts/test_topology.py` 和 `tests/test_mpm_separation.py` 分别验证 多环境常驻存储与重置、MPM 粒子动量传递与分离。
+- `tests/contracts/test_resident_state.py` 和 `tests/test_mpm_separation.py` 分别验证 多环境常驻存储与重置、MPM 粒子动量传递与分离。
 - `tests/test_cosserat.py` 检查独立截面旋转、单轴解析解、刚体不变性、塑性历史和 Hybrid DAT 落地。见[杆模型说明](../../docs/math/cosserat.md)。
 
 - `tests/test_mpm_grid.py` 和 `tests/test_mpm_stable.py` 检查固体网格装配、翻转恢复及局部截断。见[固体 MPM 指南](../../docs/mpm-lite-usage.md)。
@@ -36,7 +36,7 @@
 ./benchmark --suite g1
 ```
 
-`--build` 在已配置的 `build/cmake` 上先增量编译。默认输出在 `results/benchmark-时间-随机后缀`。总表 `summary.csv` 含总环境帧率、计时口径、轨迹和诊断摘要。对照时 `change_pct` 以指定目录为基准，`matches` 检查所有轨迹数组和求解记录。发现差异后会保留结果，列出变化项并以非零状态退出。默认列出全部吞吐下降项，按降幅排序。`--max-regression 3` 会在任意一项吞吐下降超过 3% 时返回非零状态。阈值由调用者指定，单次超限应同卡复测。原始 17 项的历史对照在 `mesh/summary.csv`。`--suite mesh --compare` 也接受原 `throughput.py` 生成的完整目录。比较时保持同一张卡和相近的外部负载。
+`--build` 在已配置的 `build/cmake` 上先增量编译。默认输出在 `results/benchmark-时间-随机后缀`。总表 `summary.csv` 含总环境帧率、计时口径、轨迹和诊断摘要。对照时 `change_pct` 以指定目录为基准，`matches` 检查所有轨迹数组和求解记录。若旧诊断摘要与本次仅移除新增 `contact_models` 字段后的摘要完全一致，`schema_change` 记录 `+contact_models`，仍保存本次完整摘要。已有字段值变化、字段丢失或轨迹差异会保留结果，列出变化项并以非零状态退出。默认列出全部吞吐下降项，按降幅排序。`--max-regression 3` 会在任意一项吞吐下降超过 3% 时返回非零状态。阈值由调用者指定，单次超限应同卡复测。原始 17 项的历史对照在 `mesh/summary.csv`。`--suite mesh --compare` 也接受原 `throughput.py` 生成的完整目录。比较时保持同一张卡和相近的外部负载。
 
 G1 使用[固定自由跌落模型](fixtures/throughput/g1.npz)。每步 20 毫秒，FB、Hybrid DAT、解析运动界限，5×10 双早停，默认开启线搜索。使用 `./benchmark --suite g1 --no-g1-linesearch` 可复现关闭线搜索的对照。CUDA 事件计时包含记录，不含场景构建、图捕获和主机校验。逐环境检查初态及 100 帧的顶点位置、刚体姿态和迭代计数与单环境一致，只存第一份轨迹。末轮 DAT 记录取第一个环境。
 

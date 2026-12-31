@@ -32,7 +32,7 @@ def test_installed_wheel(monkeypatch):
 
     monkeypatch.setattr(cute, "compile", no_compilation)
     monkeypatch.setattr(subprocess, "Popen", no_compilation)
-    from enjade.aot.dispatch import runtime_library
+    from enjade.backend.aot.dispatch import runtime_library
     from enjade import ClothCfg, PlaneCfg, SceneCfg, ShellMaterial, Simulation, SimulationCfg
 
     package = Path(enjade.__file__).resolve()

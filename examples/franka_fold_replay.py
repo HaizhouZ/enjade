@@ -6,7 +6,7 @@ import numpy as np
 from viser.transforms import SO3
 
 from enjade import Model
-from enjade.common.viewer_replay import serve_recording
+from enjade.api.viewer_replay import serve_recording
 from franka_cloth_viewer import load_panda_visuals
 
 

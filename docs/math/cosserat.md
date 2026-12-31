@@ -1,6 +1,7 @@
 # Discrete Cosserat rod
 
-Install the `rod` extra for host geometry and diagnostics. `CudaRod` captures
+Install the `rod` extra for host geometry and diagnostics. Declare the rod in
+`SceneCfg.rods` using `RodCfg`. The simulation captures
 the precompiled CuTe DSL section kernels and Hybrid DAT contact in a CUDA
 graph. Use `RodMaterial` for a triangular shell with deformable sections.
 
@@ -62,7 +63,7 @@ the marker inertia from the mesh product and load before adding physical
 section inertia. Plastic rest measures change only after acceptance.
 
 Parallel cyclic reduction (PCR) solves the block tridiagonal section
-system inside [resident PCG](../contracts/pcg.md#compact-grids-and-section-coordinates).
+system inside [resident PCG](https://github.com/HaizhouZ/enjade/blob/main/docs/contracts/pcg.md#compact-grids-and-section-coordinates).
 For up to 128 sections, later preconditioner applications in the same
 Newton sweep reuse the first factorization. Longer chains alternate two
 banks of factors. A standalone free rod uses the same PCR levels directly
@@ -87,7 +88,7 @@ The LP has one fraction per section and limits the joint PCG direction.
 Linear interpolation of a large rotation can shrink a ring when
 $0<\alpha_i<1$. Monitor fit_error even with section grouping.
 
-See the [GPU strand example](../material-usage.md#cosserat-rod-with-independent-section-rotations) for loads,
+See the [GPU strand example](https://github.com/HaizhouZ/enjade/blob/main/docs/material-usage.md#cosserat-rod-with-independent-section-rotations) for loads,
 mixed scenes and plasticity.
 
 ## Checks

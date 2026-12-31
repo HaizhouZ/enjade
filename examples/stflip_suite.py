@@ -9,9 +9,21 @@ from pathlib import Path
 from time import perf_counter
 
 import numpy as np
+import numpy.typing as npt
 
-from enjade import Model, ShellMaterial, Simulation, SimulationCfg, SolverSettings
-from enjade.solver.stflip import STFLIP, STFLIPSettings
+from enjade import (
+    ClothCfg,
+    MeshCfg,
+    MPMCfg,
+    SceneCfg,
+    ShellMaterial,
+    Simulation,
+    SimulationCfg,
+    SolverSettings,
+    STFLIPCfg,
+    STFLIPSettings,
+    TriangleMeshCfg,
+)
 
 CASES = [
     "thin",
@@ -31,7 +43,7 @@ CASES = [
 
 
 def aot_hashes():
-    from enjade.aot.dispatch import artifact_directory, runtime_library
+    from enjade.backend.aot.dispatch import artifact_directory, runtime_library
 
     root = runtime_library().directory
     files = [
@@ -42,7 +54,10 @@ def aot_hashes():
         root / "solver_pressure.so",
         root / "solver_stflip_coupling.so",
     ]
-    return {f"{path.parent.name}/{path.name}": hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
+    return {
+        f"{path.parent.name}/{path.name}": hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in files
+    }
 
 
 def shell(size, origin, n, closed=False):
@@ -78,10 +93,8 @@ def cylinder():
     return q, tri
 
 
-def mixture(dt, local_dat=True):
-    from enjade import CosseratMaterial
-    from enjade.model.particles import MPMAlgo, MPMClay, MPMSettings
-    from enjade.solver.rod import CudaRod
+def mixture(dt: float, local_dat: bool = True) -> SceneCfg:
+    from enjade import CosseratMaterial, MPMClay, MPMSettings, RodCfg
 
     q = np.array(
         [
@@ -91,8 +104,12 @@ def mixture(dt, local_dat=True):
             [0.045, 0.075, 0.032],
         ]
     )
-    mesh = Model.mesh(
-        q, tets=[[0, 2, 1, 3]], mass=0.003, solid=(1.0e4, 0.3, 0), pinned=[0, 1]
+    mesh = MeshCfg(
+        positions=q,
+        tets=[[0, 2, 1, 3]],
+        mass=0.003,
+        solid=(10000.0, 0.3, 0),
+        pinned=[0, 1],
     )
     c = np.array([0.115, 0.07, 0.049])
     x = (np.indices((4, 4, 4)).reshape(3, -1).T - 1.5) * 0.006 + c
@@ -101,21 +118,22 @@ def mixture(dt, local_dat=True):
         spacing=0.012,
         dt=dt,
         boundary=1,
-        gravity=(0, 0, 0),
+        gravity=(0, 0, -9.81),
         sweeps=5,
         local_dat=local_dat,
     )
-    m = MPMAlgo(x, 0.006**3, settings=cfg, material=MPMClay())
-    skin = shell(np.full(3, 0.024), c - 0.012, 1, True)
-    strand = CosseratMaterial(radius=0.005).create_rod(
-        np.linspace([0.032, 0.038, 0.043], [0.125, 0.038, 0.043], 8), pinned=[0, 7]
+    m = MPMCfg(positions=x, rest_volumes=0.006**3, settings=cfg, material=MPMClay())
+    strand = RodCfg(
+        material=CosseratMaterial(radius=0.005),
+        centerline=np.linspace([0.032, 0.038, 0.043], [0.125, 0.038, 0.043], 8),
+        pinned=[0, 7],
     )
-    rod = CudaRod(strand, dt, mesh=mesh, mpm_skin=(m, *skin))
-    rod.set_load(gravity=0)
-    return rod
+    return SceneCfg(rods={"rod": strand}, fem=mesh, mpm={"clay": m})
 
 
-def setup(case, hz, dx, refine, legacy):
+def setup(
+    case: str, hz: float, dx: float, refine: bool | str, legacy: bool
+) -> tuple[Simulation, npt.NDArray[np.float64] | None, float]:
     dt = 1 / hz
     dp = dx / 2 if refine == "ppc" else 0.002 if refine else 0.003
     box = (0.12, 0.072, 0.12)
@@ -135,13 +153,16 @@ def setup(case, hz, dx, refine, legacy):
         "diagnostics": not refine,
     }
     duration = 1.6
-    model = sim = rod = target = None
+    model = target = None
+    scene = SceneCfg()
     if case == "wave":
         duration = 2.4
     if case in ("cylinder", "shake"):
         target, tri = cylinder()
-        model = ShellMaterial().create_model(
-            target, tri, pinned_vertices=range(len(target))
+        model = ClothCfg(
+            geometry=TriangleMeshCfg(vertices=target, faces=tri),
+            material=ShellMaterial(),
+            pinned_vertices=range(len(target)),
         )
         box = (0.12, 0.12, 0.12)
         shape = [0.09, 0.09, 0.018]
@@ -164,18 +185,19 @@ def setup(case, hz, dx, refine, legacy):
                 bending_damping_time=0.002,
             ).box(size, origin=xyz, divisions=7)
             # Support the fibre box on a fixed base.
-            mask = model.rest.numpy()[:, 2] < 0.055
-            flags = model.data.particle_flags.numpy()
-            flags[mask] = 0
-            model.data.particle_flags.copy_(flags)
+            model.pin_where = lambda x, y, z: z < 0.055
         else:
             q, tri = shell(size, xyz, 5, True)
-            model = ShellMaterial(
-                young=5e5,
-                thickness=0.0015,
-                membrane_damping_time=0.008,
-                bending_damping_time=0.008,
-            ).create_model(q, tri, pinned_vertices=np.nonzero(q[:, 2] > 0.125)[0])
+            model = ClothCfg(
+                geometry=TriangleMeshCfg(vertices=q, faces=tri),
+                material=ShellMaterial(
+                    young=500000.0,
+                    thickness=0.0015,
+                    membrane_damping_time=0.008,
+                    bending_damping_time=0.008,
+                ),
+                pinned_vertices=np.nonzero(q[:, 2] > 0.125)[0],
+            )
         shape = [0.09, 0.066, 0.018]
         origin = [0.027, 0.027, 0.056]
         opt.update(
@@ -191,14 +213,14 @@ def setup(case, hz, dx, refine, legacy):
         tet = np.array([[0, a, a + b, 7] for a, b, _ in permutations([1, 2, 4])])
         neg = np.linalg.det(q[tet[:, 1:]] - q[tet[:, 0:1]]) < 0
         tet[neg] = tet[neg][:, [0, 2, 1, 3]]
-        model = Model.mesh(
-            q, tets=tet, mass=0.024**3 * 620 / 8, solid=(2.0e4, 0.3, 0.002)
+        model = MeshCfg(
+            positions=q, tets=tet, mass=0.024**3 * 620 / 8, solid=(20000.0, 0.3, 0.002)
         )
         shape[2] = 0.036
         opt.update(coupling_iterations=10, relaxation=0.18, coupling_tolerance=0.01)
         duration = 0.8
     if case == "mixed":
-        rod = mixture(dt)
+        scene = mixture(dt)
         box = (0.168, 0.12, 0.132)
         shape = [0.108, 0.066, 0.021]
         origin = [0.027, 0.018, 0.067]
@@ -211,16 +233,7 @@ def setup(case, hz, dx, refine, legacy):
         box = (0.12, 0.12, 0.132)
         shape = [0.12, 0.12, 0.018]
     if model is not None:
-        sim = Simulation(
-            model,
-            cfg=SimulationCfg(
-                dt=dt,
-                sweeps=8,
-                solver=SolverSettings(
-                    hybrid_dat_coordinates="unit", inner=10, residual_forwarding=False
-                ),
-            ),
-        )
+        scene.fem = model
     x = (
         np.indices(np.rint(np.array(shape) / dp).astype(int)).reshape(3, -1).T + 0.5
     ) * dp + origin
@@ -256,13 +269,25 @@ def setup(case, hz, dx, refine, legacy):
             if k in {a.name for a in fields(STFLIPSettings)}
         }
     cfg = STFLIPSettings(box, dt, dx, dp, 0.37 * dp, **opt)
-    kw = {"rod": rod} if rod else {"simulation": sim}
-    return STFLIP(x, v, cfg, **kw), target, duration
+    scene.fluids = {"water": STFLIPCfg(positions=x, velocities=v, settings=cfg)}
+    sim = Simulation(
+        scene,
+        cfg=SimulationCfg(
+            dt=dt,
+            sweeps=5 if scene.mpm else 8,
+            gravity=cfg.gravity,
+            solver=SolverSettings(
+                hybrid_dat_coordinates="unit", inner=10, residual_forwarding=False
+            ),
+        ),
+    )
+    return sim, target, duration
 
 
 def run(dest, case, hz, dx, refine, legacy, seconds, record_hz=25):
     dest.mkdir()
-    f, target, duration = setup(case, hz, dx, refine, legacy)
+    sim, target, duration = setup(case, hz, dx, refine, legacy)
+    f = sim.flow
     cfg = f.settings
     n = round((seconds or duration) * hz)
     count = len(f.x)
@@ -276,7 +301,7 @@ def run(dest, case, hz, dx, refine, legacy, seconds, record_hz=25):
         "volume_ml": vol * 1.0e6,
         "settings": asdict(cfg),
     }
-    if f.world is not None:
+    if sim.world.model.has_solid:
         np.savez(dest / "mesh.npz", q=f.now.numpy(), tri=f.tri.numpy())
     if target is not None:
         np.save(dest / "targets.npy", target)
@@ -305,7 +330,7 @@ def run(dest, case, hz, dx, refine, legacy, seconds, record_hz=25):
             f.world.set_targets(target + [d, 0, 0])
         start = perf_counter()
         try:
-            f.step()
+            sim.step()
             stat = f.check()
         except RuntimeError as exc:
             problem = str(exc)
@@ -361,7 +386,7 @@ def run(dest, case, hz, dx, refine, legacy, seconds, record_hz=25):
             (x[:, 2] - x[:, 2].mean()) * np.cos(np.pi * x[:, 0] / cfg.box[0])
         )
         z = 0
-        if f.world is not None:
+        if sim.world.model.has_solid:
             q = f.now.numpy()
             if case == "mixed":
                 q = q[f.world.model.mpm.nodes :]

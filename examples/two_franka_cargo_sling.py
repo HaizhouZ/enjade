@@ -24,15 +24,19 @@ from scipy.spatial.transform import Rotation
 import franka_cloth as fixture
 from franka_pour import fk, quat, smooth
 from enjade import (
+    BodyModel,
+    ClothCfg,
     ContactSettings,
+    PlaneCfg,
+    SceneCfg,
     ShellMaterial,
     Simulation,
     SimulationCfg,
     SolverSettings,
+    TriangleMeshCfg,
+    URDFCfg,
 )
-from enjade.model.body_model import BodyModel
-from enjade.model.robot import load_urdf
-from enjade.model.trajectory import RecordedJointTrajectory
+from enjade.execution.trajectory import RecordedJointTrajectory
 
 
 def sling_ee_target(t: float, side: int):
@@ -71,14 +75,16 @@ def plan_dual_arms(steps: int, hz: int):
         base = np.array([-0.56 if side == 0 else 0.56, 0.0, 0.0], dtype=np.float64)
         baseq = quat(yaw)
         seed = np.r_[fixture.GRASP, 0.025, 0.025]
-        robot = load_urdf(
-            fixture.ASSET,
-            position=base,
-            quaternion=baseq,
-            joint_positions=dict(zip(fixture.JOINT_NAMES, seed)),
-            stiffness=1e6,
-            self_collision=False,
-        )
+        robot = SceneCfg(
+            robot=URDFCfg(
+                path=fixture.ASSET,
+                position=base,
+                quaternion=baseq,
+                joint_positions=dict(zip(fixture.JOINT_NAMES, seed)),
+                stiffness=1e6,
+                self_collision=False,
+            )
+        ).to_model()
         # Exact proven dual-Franka 45-deg vertical-pinch orientation from two_franka_sand_bag.py:
         # lower finger supports from below, upper finger clamps from above.
         rbase = yaw.T @ fk(robot, seed[:7])[0]
@@ -137,14 +143,16 @@ def plan_dual_arms(steps: int, hz: int):
             opening = 0.018 - 0.034 * close + 0.056 * release
             path.append(np.r_[angles, opening, opening])
 
-        robot = load_urdf(
-            fixture.ASSET,
-            position=base,
-            quaternion=baseq,
-            joint_positions=dict(zip(fixture.JOINT_NAMES, path[0])),
-            stiffness=1e6,
-            self_collision=False,
-        )
+        robot = SceneCfg(
+            robot=URDFCfg(
+                path=fixture.ASSET,
+                position=base,
+                quaternion=baseq,
+                joint_positions=dict(zip(fixture.JOINT_NAMES, path[0])),
+                stiffness=1e6,
+                self_collision=False,
+            )
+        ).to_model()
         for i, j in enumerate(robot.joints):
             j.target = float(path[0][i])
             j.kp, j.kd = (1600.0, 60.0) if i < 7 else (1200.0, 22.0)
@@ -170,19 +178,6 @@ def make_dynamic_box(extent, center, mass: float, *, name: str, yaw: float = 0.0
         mode="dynamic",
         translation=np.asarray(center, dtype=np.float64),
         quaternion=wxyz,
-        name=name,
-    )
-
-
-def make_static_box(extent, center, *, name: str):
-    mesh = trimesh.creation.box(extents=extent)
-    return BodyModel(
-        mesh.vertices.astype(np.float32),
-        mesh.faces.astype(np.int32),
-        20.0,
-        np.eye(3),
-        mode="static",
-        translation=np.asarray(center, dtype=np.float64),
         name=name,
     )
 
@@ -223,8 +218,10 @@ def build_scene(steps: int, hz: int):
         bending_modulus=5.0e-6,
     )
     contact = ContactSettings(friction=1.2, rest_exclusion=0.001)
-    cloth_model = material.create_model(
-        rest_verts, tris, contact=contact, planes=[(0, 0, 1, 0)]
+    cloth_model = SceneCfg(
+        fem=ClothCfg(geometry=TriangleMeshCfg(vertices=rest_verts, faces=tris), material=material),
+        contact=contact,
+        planes={"floor": PlaneCfg()},
     )
 
     bodies = []
@@ -283,7 +280,7 @@ def build_scene(steps: int, hz: int):
         )
     )
 
-    model = cloth_model.with_bodies(bodies).with_joints(joints)
+    model = replace(cloth_model, obstacles=bodies, joints=joints).to_model()
     model.validate()
     return model, verts, refs, cargo_start, len(cargo_specs), ik_err
 

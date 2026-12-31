@@ -91,7 +91,7 @@ available, a direction below the threshold triggers the terminal update.
 The first outer iteration precedes this decision. The final direction
 still goes through recovery and acceptance.
 
-**Implementation.** See `solver/pcg.py` (`_pcg`, `apply_factor`),
-`solver/multihop.py` (`unpack`, `factor`, `sort_reverse`),
-`solver/_schedule/outer.py` and `solver/_schedule/control.py` (`decide`). `Simulation.execution_report()`
+**Implementation.** See `solver/pcg/pcg.py` (`_pcg`, `apply_factor`),
+`solver/preconditioner/multihop.py` (`unpack`, `factor`, `sort_reverse`),
+`execution/scheduler/outer.py` and `execution/scheduler/control.py` (`decide`). `Simulation.execution_report()`
 reports the recorded update counts when early exits are enabled.

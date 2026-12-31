@@ -7,7 +7,7 @@ import numpy as np
 import trimesh
 from viser.transforms import SO3
 
-from enjade.common.viewer_replay import serve_recording
+from enjade.api.viewer_replay import serve_recording
 
 
 def main():

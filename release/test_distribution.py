@@ -25,7 +25,7 @@ class BuildContract(unittest.TestCase):
         wheel = max(wheels, key=lambda path: path.stat().st_mtime)
         with zipfile.ZipFile(wheel) as archive:
             for kind in ("artifacts", "pcg_artifacts"):
-                prefix = "enjade/aot/" + kind + "/"
+                prefix = "enjade/backend/aot/" + kind + "/"
                 manifest = json.loads(archive.read(prefix + "manifest.json"))
                 local = json.loads((NATIVE / kind / "manifest.json").read_text())
                 # An sdist rebuild has different build timings/cache provenance.
@@ -42,7 +42,6 @@ class BuildContract(unittest.TestCase):
                 entries = list(manifest["kernels"].values())
                 if kind == "artifacts":
                     entries.append(manifest["bindings"])
-                    expected.add(prefix + "hybrid_dat_manifest.json")
                 for entry in entries:
                     name = prefix + entry["file"]
                     expected.add(name)

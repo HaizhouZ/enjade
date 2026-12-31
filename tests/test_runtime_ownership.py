@@ -1,20 +1,31 @@
 """Runtime invariants across solver rebinds, live edits and CUDA streams."""
 
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
 import numpy as np
 import pytest
 from contracts.scenes import moving_box, pinned_strand
-from solver_helpers import box
+from solver_helpers import box, cloth
 
+import enjade as ej
 from enjade import Simulation, SimulationCfg, SolverSettings
-from enjade.common import runtime as gpu
-from enjade.model.body_model import rotation
-from enjade.model.joints import JointModel
-from enjade.model.scene import cloth
-from enjade.solver.runtime import SolverComparison
+from enjade.api import _compile
+from enjade.backend import runtime as gpu
+from enjade.core.layout.body_model import rotation
+from enjade.core.layout.cosserat import CosseratRod
+from enjade.core.layout.joints import JointModel
+from enjade.execution.settings import SolverComparison
+
+if TYPE_CHECKING:
+    from enjade.backend.runtime import Graph, Stream
+    from enjade.core.contracts import DATReport
 
 
 @pytest.mark.parametrize("affine", [False, True])
-def test_command_order_is_independent_of_solver_layout(affine):
+def test_command_order_is_independent_of_solver_layout(affine: bool):
     xyz = np.array([0.001, 0.0, 0.5], np.float32)
     quat = np.array([np.cos(0.015), 0, np.sin(0.015), 0], np.float32)
     sim = moving_box(not affine)
@@ -33,7 +44,9 @@ def test_command_order_is_independent_of_solver_layout(affine):
     control.world.body_force[0, 2] = 0.25
     for case in (sim, control):
         case.step()
-    np.testing.assert_array_equal(world.body_pose.numpy(), control.world.body_pose.numpy())
+    np.testing.assert_array_equal(
+        world.body_pose.numpy(), control.world.body_pose.numpy()
+    )
     assert float(world.body_pose[0, 0]) == pytest.approx(0.001)
     sim.reset()
     assert float(sim.world.body_target[0, 0]) == 0
@@ -43,14 +56,18 @@ def test_command_order_is_independent_of_solver_layout(affine):
 def test_contact_edits_use_build_validation_and_leave_no_partial_writes():
     body = box()
     body.soft_contact_width = 0.00035
-    model = cloth(5).with_bodies([body])
+    model = _compile.attach_bodies(cloth(5), [body])
     sim = Simulation(model)
     world = sim.world
     before = world.settings.numpy(), world.integers.numpy(), world.header.copy()
     with pytest.raises(ValueError, match="soft_contact_width"):
         world.update_contact(radius=0.0002, friction=0.2)
     assert world.model.contact == model.contact
-    for old, new in zip(before, (world.settings.numpy(), world.integers.numpy(), world.header), strict=True):
+    for old, new in zip(
+        before,
+        (world.settings.numpy(), world.integers.numpy(), world.header),
+        strict=True,
+    ):
         np.testing.assert_array_equal(new, old)
     world.update_contact(radius=body.soft_contact_width, friction=0.2)
     settings = world.settings.numpy()
@@ -61,27 +78,50 @@ def test_contact_edits_use_build_validation_and_leave_no_partial_writes():
         Simulation(model)
 
 
-def test_cross_stream_snapshot_joins_the_last_writer(monkeypatch):
+def test_cross_stream_snapshot_joins_the_last_writer(monkeypatch: pytest.MonkeyPatch):
     model = cloth(9, size=0.4, height=0.1)
     model.contact.capacity = 4096
-    cfg = SimulationCfg(dt=1/120, sweeps=5, solver=SolverSettings(
-        inner=10, linesearch=True, hybrid_dat_coordinates=None,
-        comparison=SolverComparison(global_ccd=True), record_dat_stats=True,
-    ))
+    cfg = SimulationCfg(
+        dt=1 / 120,
+        sweeps=5,
+        solver=SolverSettings(
+            inner=10,
+            linesearch=True,
+            hybrid_dat_coordinates=None,
+            comparison=SolverComparison(global_ccd=True),
+            record_dat_stats=True,
+        ),
+    )
     sim = Simulation(model, cfg=cfg, cache_capacity=8192)
     run = sim.capture_run()
     writer, reader = gpu.Stream(), gpu.Stream()
-    joins = []
+    joins: list[bool] = []
     wait = gpu.Stream.wait_stream
 
-    def track(self, other):
+    def track(self: Stream, other: Stream) -> None:
         if self is reader and other is writer:
             joins.append(True)
         wait(self, other)
 
     monkeypatch.setattr(gpu.Stream, "wait_stream", track)
-    for n, read in enumerate((sim.dat_report, sim.world.positions, sim.world.velocities,
-                              sim.world.contact_snapshot, sim.execution_report, sim.positions), 1):
+    dat_reads: list[DATReport] = []
+
+    def read_dat() -> DATReport:
+        report = sim.dat_report()
+        dat_reads.append(report)
+        return report
+
+    for n, read in enumerate(
+        (
+            read_dat,
+            sim.world.positions,
+            sim.world.velocities,
+            sim.world.contact_snapshot,
+            sim.execution_report,
+            sim.positions,
+        ),
+        1,
+    ):
         with gpu.stream(writer):
             run.launch(2)
         joins.clear()
@@ -89,14 +129,19 @@ def test_cross_stream_snapshot_joins_the_last_writer(monkeypatch):
             snapshot = read()
         assert joins, read
         assert not run.result()["error"]
-        if read == sim.dat_report:
-            assert snapshot["counts"][0]["calls"] == n * 2 * sim.sweeps
+        if read == read_dat:
+            report = dat_reads[-1]
+            if "counts" not in report:
+                raise KeyError("Expected CCD counters")
+            assert report["counts"][0]["calls"] == n * 2 * sim.sweeps
         elif read == sim.world.positions:
             np.testing.assert_array_equal(snapshot, sim.world.positions())
 
 
 def test_saved_graph_requires_same_generation_and_controls():
-    sim = Simulation(cloth(7), cfg=SimulationCfg(sweeps=4, solver=SolverSettings(coarse_modes=4)))
+    sim = Simulation(
+        cloth(7), cfg=SimulationCfg(sweeps=4, solver=SolverSettings(coarse_modes=4))
+    )
     sim.enable_graph()
     saved = sim.graph
     sim.graph = None
@@ -132,17 +177,31 @@ def test_static_contact_bindings_validate_before_mutation():
     sim.world.update_contact(radius=0.00025, friction=0.25)
     run.set_global_ccd(True)
     assert not run.launch(1).result()["error"]
-    model = cloth(7).with_bodies([box(center=(-0.04, 0, 0.5)), box(center=(0.04, 0, 0.5))])
-    model = model.with_joints([
-        JointModel(0, 1, "revolute", parent_position=[0.04, 0, 0], child_position=[-0.04, 0, 0])
-    ])
-    fb = Simulation(model, cfg=SimulationCfg(
-        solver=SolverSettings.mesh_hybrid(cloth_only_fb_offset=True)))
+    model = _compile.attach_bodies(
+        cloth(7), [box(center=(-0.04, 0, 0.5)), box(center=(0.04, 0, 0.5))]
+    )
+    model = _compile.attach_joints(
+        model,
+        [
+            JointModel(
+                0,
+                1,
+                "revolute",
+                parent_position=[0.04, 0, 0],
+                child_position=[-0.04, 0, 0],
+            )
+        ],
+    )
+    fb = Simulation(
+        model,
+        cfg=SimulationCfg(solver=SolverSettings.mesh_hybrid(cloth_only_fb_offset=True)),
+    )
     fb.world.update_contact(friction=0.25)
+
     def check_surface():
-        settings = fb._solvers[0].contact.force_settings[0].numpy()
-        assert settings[0] == 0 and settings[2] == 0.25
-        np.testing.assert_array_equal(settings[1:], fb.world.settings.numpy()[1:])
+        settings = fb.execution.solvers[0].contact.integration.settings[0]
+        assert settings.data_ptr() == fb.world.settings.data_ptr()
+        assert settings.numpy()[2] == 0.25
 
     check_surface()
     fb.solver_options.inner = 8
@@ -155,17 +214,17 @@ def test_static_contact_bindings_validate_before_mutation():
 
 
 @pytest.mark.parametrize("contact", [False, True])
-def test_rod_stream_order_across_reset(contact, monkeypatch):
-    from enjade.solver.rod import CudaRod
+def test_rod_stream_order_across_reset(contact: bool, monkeypatch: pytest.MonkeyPatch):
+    from enjade.api.rod import CudaRod
 
     strand = pinned_strand()
     rod = CudaRod(strand, 0.002, contact=contact)
     old = rod.graph
     writer, reader = gpu.Stream(), gpu.Stream()
-    joins = []
+    joins: list[tuple[Stream, Stream]] = []
     wait = gpu.Stream.wait_stream
 
-    def track(self, other):
+    def track(self: Stream, other: Stream) -> None:
         joins.append((self, other))
         return wait(self, other)
 
@@ -193,11 +252,13 @@ def test_rod_stream_order_across_reset(contact, monkeypatch):
 
 
 def test_rod_refuses_stale_contact_graph_after_configuration_change():
-    from enjade.solver.rod import CudaRod
+    from enjade.api.rod import CudaRod
 
     strand = pinned_strand()
     rod = CudaRod(strand, 0.002, contact=True)
     sim = rod.simulation
+    if sim is None:
+        raise ValueError("Expected contact simulation")
     original = sim.sweeps
     sim.sweeps += 1
     with pytest.raises(RuntimeError, match="bindings changed"):
@@ -211,12 +272,14 @@ def test_rod_refuses_stale_contact_graph_after_configuration_change():
 
 def test_rod_alternating_streams_match_serial():
     from enjade import CosseratMaterial
-    from enjade.solver.rod import CudaRod
+    from enjade.api.rod import CudaRod
 
-    def run(a, b):
+    def run(a: Stream, b: Stream):
         with gpu.stream(a):
             x = np.linspace([0, 0, 0.2], [0.2, 0, 0.2], 21)
-            rod = CudaRod(CosseratMaterial().create_rod(x, pinned=[0]), 0.002)
+            rod = CudaRod(
+                CosseratRod(x, material=CosseratMaterial(), pinned=[0]), 0.002
+            )
         for i in range(8):
             with gpu.stream(b):
                 rod.set_load(gravity=(0, i / 8, -9.81))
@@ -234,27 +297,36 @@ def test_rod_alternating_streams_match_serial():
 
 
 @pytest.mark.parametrize("rigid", [False, True])
-def test_retired_mesh_bindings_release_without_cyclic_gc(rigid):
+def test_retired_mesh_bindings_release_without_cyclic_gc(rigid: bool):
     """Both graph generations should retire once their last owner goes away."""
     import gc
     import weakref
 
-    from enjade import Model
-
     def trial():
         x = np.vstack((np.zeros(3), 0.1 * np.eye(3)))
-        bodies = [box("static", center=(.3, 0, 0))] if rigid else []
-        sim = Simulation(Model.mesh(x, tets=[[0, 1, 2, 3]], bodies=bodies))
+        bodies = [box("static", center=(0.3, 0, 0))] if rigid else []
+        sim = Simulation(
+            ej.SceneCfg(
+                fem=ej.MeshCfg(positions=x, tets=[[0, 1, 2, 3]]),
+                obstacles=tuple(bodies),
+            ).to_model()
+        )
         sim.enable_graph()
         sim.step()
-        tracked = {}
+        tracked: dict[str, weakref.ReferenceType[object]] = {}
 
-        def record(stage):
-            solver = sim._solvers[0]
+        def record(stage: str) -> None:
+            solver = sim.execution.solvers[0]
+            graph = sim.graph
+            if graph is None:
+                raise ValueError("Expected captured graph")
             for name, obj in (
-                ("solver", solver), ("world", sim.world), ("graph", sim.graph),
-                ("assembly", solver.assembly), ("active", solver.assembly.data.active._allocation),
-                ("status", sim._status._allocation),
+                ("solver", solver),
+                ("world", sim.world),
+                ("graph", graph),
+                ("assembly", solver.assembly),
+                ("active", solver.assembly.data.active.allocation),
+                ("status", sim.execution.batch_status.allocation),
             ):
                 tracked[f"{stage}.{name}"] = weakref.ref(obj)
 
@@ -283,7 +355,9 @@ def test_retired_mesh_bindings_release_without_cyclic_gc(rigid):
     "site, code",
     [("eager", 700), ("step", 719), ("saved", 700), ("launch", 719), ("result", 700)],
 )
-def test_cuda_execution_failure_is_sticky_across_owner_handles(monkeypatch, site, code):
+def test_cuda_execution_failure_is_sticky_across_owner_handles(
+    monkeypatch: pytest.MonkeyPatch, site: str, code: int
+):
     """Inject the runtime return code only. Do not damage the test CUDA context."""
     sim = moving_box()
     run = None
@@ -295,21 +369,23 @@ def test_cuda_execution_failure_is_sticky_across_owner_handles(monkeypatch, site
             sim.enable_graph()
         graph = sim.graph
     if site == "result":
+        if run is None:
+            raise ValueError("Expected captured run")
         run.launch(1)
-    reads = []
+    reads: list[str] = []
 
     def simulated_readback():
         return (gpu.cudart.cudaError_t(code),)
 
-    def failed_launch(*args):
+    def failed_launch(*args: object) -> None:
         reads.append("launch")
-        gpu._graph_check(code)
+        gpu.check_graph_result(code)
 
-    def failed_readback(tensor):
-        if tensor is (run.state if run is not None else sim._status):
+    def failed_readback(tensor: gpu.Tensor, **kwargs: object):
+        if tensor is (run.state if run is not None else sim.execution.batch_status):
             reads.append("readback")
-            gpu._cuda(simulated_readback)
-        return original(tensor)
+            gpu.cuda_call(simulated_readback)
+        return original(tensor, **kwargs)
 
     original = gpu.Tensor.numpy
     with monkeypatch.context() as patch:
@@ -319,15 +395,21 @@ def test_cuda_execution_failure_is_sticky_across_owner_handles(monkeypatch, site
             patch.setattr(gpu.Tensor, "numpy", failed_readback)
         with pytest.raises(RuntimeError, match=str(code)):
             if site == "saved":
+                if graph is None:
+                    raise ValueError("Expected captured graph")
                 graph.replay()
             elif site == "launch":
+                if run is None:
+                    raise ValueError("Expected captured run")
                 run.launch(1)
             elif site == "result":
+                if run is None:
+                    raise ValueError("Expected captured run")
                 run.result()
             else:
                 sim.step()
     assert len(reads) == 1 and sim.failed and sim.time == 0
-    actions = [sim.world.positions, sim.reset]
+    actions: list[Callable[[], object]] = [sim.world.positions, sim.reset]
     if graph is not None:
         actions.append(graph.replay)
     if run is not None:
@@ -340,11 +422,17 @@ def test_cuda_execution_failure_is_sticky_across_owner_handles(monkeypatch, site
     assert sim.failed and sim.time == 0
 
 
-def test_nonfatal_cuda_error_does_not_invalidate_binding(monkeypatch):
+def test_nonfatal_cuda_error_does_not_invalidate_binding(
+    monkeypatch: pytest.MonkeyPatch,
+):
     sim = moving_box()
     sim.enable_graph()
+
+    def fail_replay(graph: gpu.Graph) -> None:
+        gpu.check_graph_result(1)
+
     with monkeypatch.context() as patch:
-        patch.setattr(gpu.Graph, "replay", lambda _graph: gpu._graph_check(1))
+        patch.setattr(gpu.Graph, "replay", fail_replay)
         with pytest.raises(RuntimeError):
             sim.step()
     assert not sim.failed and sim.time == 0
@@ -353,7 +441,7 @@ def test_nonfatal_cuda_error_does_not_invalidate_binding(monkeypatch):
 
 
 @pytest.mark.parametrize("path", ["copy", "strided", "bound"])
-def test_graph_keeps_captured_storage_without_keeping_tensor(path):
+def test_graph_keeps_captured_storage_without_keeping_tensor(path: str):
     """Never submit a freed address, even when the source view has gone."""
     import weakref
 
@@ -361,20 +449,33 @@ def test_graph_keeps_captured_storage_without_keeping_tensor(path):
     graph = gpu.Graph()
     out = gpu.empty((4, 4))
 
-    def record(graph):
+    def record(graph: Graph):
         storage = gpu.tensor(values)
         src = storage[:, ::2] if path == "strided" else storage[:2].view(4, 4)
+        launch = None
         if path == "bound":
             launch = gpu.BoundLaunch(
-                gpu._storage_kernels()[values.dtype][0],
-                src.cute_pointer, out.cute_pointer, 4, 4, 4, 1, 4, 1,
+                gpu.storage_kernels()[values.itemsize][0],
+                src.cute_pointer,
+                out.cute_pointer,
+                4,
+                4,
+                4,
+                1,
+                4,
+                1,
             )
-        with graph.capture():
+
+        def record_commands():
             if path == "bound":
+                if launch is None:
+                    raise ValueError("Expected bound launch")
                 launch()
             else:
                 out.copy_(src)
-        return weakref.ref(storage), weakref.ref(src._allocation)
+
+        graph.capture(record_commands)
+        return weakref.ref(storage), weakref.ref(src.allocation)
 
     tensor, allocation = record(graph)
     assert tensor() is None
@@ -389,17 +490,23 @@ def test_graph_keeps_captured_storage_without_keeping_tensor(path):
 def test_capture_owns_bound_tensor_and_releases_on_abort():
     import weakref
 
-    from enjade.aot.dispatch import programs
+    from enjade.backend.aot.dispatch import programs
 
-    def capture(graph, abort):
+    def capture(graph: Graph, abort: bool):
         counters = gpu.zeros((1, 8), dtype="int64")
-        allocation = weakref.ref(counters._allocation)
-        kernel = gpu.BoundLaunch(programs().contact.global_ccd.begin, counters.as_cute())
+        allocation = weakref.ref(counters.allocation)
+        kernel = gpu.BoundLaunch(
+            programs().interactions.contact.global_ccd_ops.kernel.begin,
+            counters.as_cute(),
+        )
         try:
-            with graph.capture():
+
+            def record_commands():
                 kernel()
                 if abort:
                     raise ValueError("cancel")
+
+            graph.capture(record_commands)
         except ValueError as exc:
             assert str(exc) == "cancel"
         return allocation
@@ -414,47 +521,64 @@ def test_capture_owns_bound_tensor_and_releases_on_abort():
     assert storage() is None
 
 
-def test_native_scheduler_fault_propagates_to_simulation(monkeypatch):
+def test_native_scheduler_fault_propagates_to_simulation(
+    monkeypatch: pytest.MonkeyPatch,
+):
     import ctypes
 
-    from enjade.aot.dispatch import programs
+    from enjade.backend.aot.dispatch import programs
 
     sim = moving_box()
     buffer = gpu.zeros((8,), dtype="int32").cute_flat
-    control = gpu.BoundLaunch(programs().solver._schedule.control.clear, *([buffer] * 7), 1)
+    control = gpu.BoundLaunch(
+        programs().execution.scheduler.queues.kernel.clear, *([buffer] * 7), 1
+    )
     status = ctypes.c_int32()
 
-    def failed_launch(argv):
+    def failed_launch(argv: object) -> None:
         status.value = 719
 
-    monkeypatch.setattr(control, "_launch_args", lambda: (failed_launch, [None, None], status))
-    monkeypatch.setattr(Simulation, "_advance", lambda self: control())
-    with pytest.raises(gpu.CudaExecutionError, match="719.*AOT kernel launch") as failure:
+    monkeypatch.setattr(
+        control, "_launch_args", lambda: (failed_launch, [None, None], status)
+    )
+
+    def fail_advance(self: Simulation) -> None:
+        control()
+
+    monkeypatch.setattr(Simulation, "_advance", fail_advance)
+    with pytest.raises(
+        gpu.CudaExecutionError, match="719.*AOT kernel launch"
+    ) as failure:
         sim.step()
     assert failure.value.code == 719 and sim.failed
     with pytest.raises(RuntimeError, match="719.*AOT kernel launch.*Simulation.step"):
         sim.reset()
 
 
-def test_fault_during_rod_download_blocks_contact_replay(monkeypatch):
+def test_fault_during_rod_download_blocks_contact_replay(
+    monkeypatch: pytest.MonkeyPatch,
+):
     from enjade import CosseratMaterial
-    from enjade.solver.rod import CudaRod
+    from enjade.api.rod import CudaRod
 
     q = np.linspace([0, 0, 0.2], [0.2, 0, 0.2], 21)
-    rod = CudaRod(CosseratMaterial().create_rod(q), 0.002, contact=True)
+    rod = CudaRod(CosseratRod(q, material=CosseratMaterial()), 0.002, contact=True)
     original = gpu.Tensor.numpy
 
-    def read(t):
+    def read(t: gpu.Tensor, *, expected: type[np.generic] | None = None):
         if t is rod.nodes:
             gpu.raise_cuda_error("rod download", 700)
-        return original(t)
+        return original(t) if expected is None else original(t, expected=expected)
 
     with monkeypatch.context() as patch:
         patch.setattr(gpu.Tensor, "numpy", read)
         with pytest.raises(gpu.CudaExecutionError, match="700"):
             rod.download()
-    assert rod.simulation.failed
-    for action in (rod.step, rod.reset, rod.simulation.step):
+    simulation = rod.simulation
+    if simulation is None:
+        raise ValueError("Expected contact simulation")
+    assert simulation.failed
+    for action in (rod.step, rod.reset, simulation.step):
         with pytest.raises(RuntimeError, match="700.*CudaRod.download"):
             action()
 
@@ -462,33 +586,94 @@ def test_fault_during_rod_download_blocks_contact_replay(monkeypatch):
 @pytest.mark.parametrize(
     "code", [226, 700, 702, 710, 714, 715, 716, 717, 718, 719, 721, 810, 911]
 )
-def test_fatal_cuda_api_codes(code):
+def test_fatal_cuda_api_codes(code: int):
     """driver_types.h requires process restart after these execution failures."""
     with pytest.raises(gpu.CudaExecutionError, match=f"{code}.*cudaGraphLaunch"):
-        gpu._graph_check(code, "cudaGraphLaunch")
+        gpu.check_graph_result(code, "cudaGraphLaunch")
 
 
-def test_rod_graph_misalignment_invalidates_shared_owner(monkeypatch):
+def test_rod_graph_misalignment_invalidates_shared_owner(
+    monkeypatch: pytest.MonkeyPatch,
+):
     from enjade import CosseratMaterial
-    from enjade.solver.rod import CudaRod
+    from enjade.api.rod import CudaRod
 
     q = np.linspace([0, 0, 0.04], [0.2, 0, 0.04], 21)
-    rod = CudaRod(CosseratMaterial().create_rod(q), 0.002, ground=True)
+    rod = CudaRod(CosseratRod(q, material=CosseratMaterial()), 0.002, ground=True)
     graph = rod.graph
+
+    def fail_replay(self: gpu.Graph) -> None:
+        gpu.check_graph_result(716, "cudaGraphLaunch")
+
     with monkeypatch.context() as patch:
-        patch.setattr(
-            gpu.Graph, "replay", lambda self: gpu._graph_check(716, "cudaGraphLaunch")
-        )
+        patch.setattr(gpu.Graph, "replay", fail_replay)
         with pytest.raises(gpu.CudaExecutionError, match="716.*cudaGraphLaunch"):
             rod.step()
-    assert rod.frames == 0 and rod.simulation.failed
+    simulation = rod.simulation
+    if simulation is None:
+        raise ValueError("Expected contact simulation")
+    assert rod.frames == 0 and simulation.failed
     actions = (
         rod.step,
         graph.replay,
         rod.reset,
-        rod.simulation.step,
-        rod.simulation.world.positions,
+        simulation.step,
+        simulation.world.positions,
     )
     for action in actions:
         with pytest.raises(RuntimeError, match="716.*cudaGraphLaunch.*replay"):
             action()
+
+
+@pytest.mark.parametrize("affine", [False, True])
+def test_flow_rigid_rebind(affine: bool):
+    from contracts.scenes import fluid_scene, slider
+
+    scene = fluid_scene(None)
+    scene.obstacles = (slider()[0][1],)
+    water = scene.fluids["water"]
+    water.velocities = np.tile([0.0, 0.0, -3.0], (len(np.asarray(water.positions)), 1))
+
+    def options(affine: bool):
+        return (
+            SolverSettings.mesh_hybrid() if affine else SolverSettings(linesearch=False)
+        )
+
+    sim, control = [
+        Simulation(scene, cfg=SimulationCfg(dt=0.002, solver=options(a)))
+        for a in (not affine, affine)
+    ]
+    sim.graph = None
+    sim.solver_options = options(affine)
+    sim.enable_graph()
+    for case in (sim, control):
+        for _ in range(8):
+            case.step()
+    np.testing.assert_allclose(
+        np.asarray(sim.positions("water"), dtype=np.float32),
+        np.asarray(control.positions("water"), dtype=np.float32),
+        atol=2e-6,
+    )
+    np.testing.assert_allclose(
+        sim.world.body_pose.numpy(expected=np.float32),
+        control.world.body_pose.numpy(expected=np.float32),
+        atol=2e-6,
+    )
+
+
+def test_old_rod_cannot_change_reset_load():
+    from contracts.scenes import pinned_strand_cfg
+
+    from enjade import SceneCfg
+
+    sim = Simulation(SceneCfg(rods={"rod": pinned_strand_cfg()}))
+    old = sim.rod
+    if old is None:
+        raise ValueError("Expected rod")
+    sim.world.model.contact.capacity = sim.world.cap + 1024
+    sim.reset()
+    with pytest.raises(RuntimeError, match="bindings changed"):
+        old.set_load(gravity=(0, 0, 0))
+    sim.reset()
+    sim.step()
+    assert sim.positions("rod")[0, -1, 2] < 0.1999

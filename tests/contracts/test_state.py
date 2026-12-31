@@ -1,12 +1,16 @@
 """The structural state protocol also accepts implementations outside EnJade."""
-import pytest
-from hypothesis import example, given, strategies as st
 
-from enjade.common.state import Lifetime, StateRecord, binding_change, validate_layout
+from types import new_class
+
+import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
+
+from enjade.core.state import Lifetime, StateRecord, binding_change, validate_layout
 
 
 class Counter:
-    def __init__(self, value: int, restores):
+    def __init__(self, value: int, restores: list["Counter"]) -> None:
         self.restores = restores
         self.value = value
 
@@ -24,8 +28,8 @@ class Counter:
 
 @given(st.integers(1, 16), st.lists(st.integers(-1, 15), min_size=1, max_size=20))
 @example(2, [-1, 1, 0, -1])
-def test_structural_owner_and_atomic_validation(count, operations):
-    restores = []
+def test_structural_owner_and_atomic_validation(count: int, operations: list[int]):
+    restores: list[Counter] = []
     owners = [Counter(i, restores) for i in range(count)]
     commits = 0
     for failure in operations:
@@ -42,20 +46,22 @@ def test_structural_owner_and_atomic_validation(count, operations):
         else:
             assert failure < 0 and not restores
             commits += 1
-        assert [owner.value for owner in owners] == list(range(commits, commits + count))
+        assert [owner.value for owner in owners] == list(
+            range(commits, commits + count)
+        )
 
 
 def test_storage_needs_lifetime_and_complete_fields():
     with pytest.raises(TypeError):
-        class Unscoped(StateRecord):
-            value: int
+        new_class("Unscoped", (StateRecord,))
 
     class Buffers(StateRecord, lifetime=Lifetime.SOLVER):
         value: int
 
     with pytest.raises(TypeError):
-        class BadChild(Buffers, lifetime=Lifetime.WORLD, conditional="typo"):
-            pass
+        new_class(
+            "BadChild", (Buffers,), {"lifetime": Lifetime.WORLD, "conditional": "typo"}
+        )
 
     data = Buffers()
     with pytest.raises(TypeError, match="missing.*value"):
@@ -64,7 +70,9 @@ def test_storage_needs_lifetime_and_complete_fields():
     validate_layout(data, Lifetime.SOLVER)
     with pytest.raises(TypeError, match="WORLD"):
         validate_layout(data, Lifetime.WORLD)
-    with pytest.raises(TypeError, match="unclassified.*forgotten"):
-        with binding_change(data):
-            data.forgotten = 3
+    with (
+        pytest.raises(TypeError, match="unclassified.*forgotten"),
+        binding_change(data),
+    ):
+        vars(data)["forgotten"] = 3
     assert not hasattr(data, "forgotten")

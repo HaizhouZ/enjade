@@ -4,9 +4,8 @@ Known Issues
 FEM and rod fracture
 --------------------
 
-Automatic damage and fracture are disabled pending a redesign. Plastic
-deformation remains available. The internal topology storage does not
-trigger cuts or tears.
+FEM uses fixed connectivity. Connected Cosserat rods retain section storage and collision
+geometry bindings. Plastic deformation is supported. Fracture and interlayer damage are unavailable.
 
 MPM particle separation
 -----------------------
@@ -16,8 +15,13 @@ grid supports overlap. The method has no permanent crack history.
 A closed collision mesh retains its original triangles, even across
 a gap. Use particle contacts when the material needs to separate.
 
+Snow and sand share one velocity field. Other named MPM objects have
+independent fields. Swept point limits protect particle radii. Implicit
+pressure between samples allows finite intrusion and can miss fast tools. Folded lines and sheets can resolve two disjoint contributions
+at a node. Unresolved folds and bulk regions within a field can stick.
+
 ST-FLIP Partitioned Coupling Limitation
---------------------------------------
+---------------------------------------
 
 Fluid particles do not constrain the solid Hybrid DAT step directly.
 With the default ``coupling_iterations=1``, the solid moves first and

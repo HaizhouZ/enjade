@@ -7,8 +7,8 @@ import sys
 sys.path.insert(0, "src")
 import numpy as np
 
-from enjade.model.body_model import rotation
-from enjade.model.scene import Model
+from enjade.core.layout.body_model import rotation
+from enjade.api.model import Model
 
 
 def check(directory, reference=None):

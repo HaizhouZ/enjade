@@ -16,11 +16,18 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 from franka_pour import fk, smooth
 import franka_cloth as fixture
-from enjade.model.robot import load_urdf
-from enjade.model.body_model import BodyModel
-from enjade.model.materials import ShellMaterial
-from enjade.model.scene import ContactSettings
-from enjade.model.particles import MPMAlgo, MPMSand, MPMSettings
+from enjade import (
+    BodyModel,
+    ClothCfg,
+    ContactSettings,
+    MPMCfg,
+    MPMSand,
+    MPMSettings,
+    SceneCfg,
+    ShellMaterial,
+    TriangleMeshCfg,
+    URDFCfg,
+)
 from mpm_scene import fill_sack, make_mpm_scene, save_scene_inputs
 
 
@@ -87,19 +94,19 @@ def make_scene(frames):
         radius=0.0005,
         margin=0.004,
         friction=1.0,
-        stiffness=1e4,
-        beta=1e5,
         capacity=32768,
         damping=0,
     )
     shell = ShellMaterial(young=5e7, poisson=0.35, thickness=0.0001, density=920)
-    fem = shell.create_model(bag, faces, contact=contact, name="plastic_sand_bag")
+    fem = ClothCfg(geometry=TriangleMeshCfg(vertices=bag, faces=faces), material=shell)
     initial = np.r_[fixture.GRASP, 0.020, 0.020]
-    robot = load_urdf(
-        fixture.ASSET,
-        position=(-0.08, 0.475, 0.04),
-        joint_positions=dict(zip(fixture.JOINT_NAMES, initial)),
-    )
+    robot = SceneCfg(
+        robot=URDFCfg(
+            path=fixture.ASSET,
+            position=(-0.08, 0.475, 0.04),
+            joint_positions=dict(zip(fixture.JOINT_NAMES, initial)),
+        )
+    ).to_model()
     orientation = (
         Rotation.from_rotvec([0, -np.pi / 2, 0]).as_matrix() @ fk(robot, initial[:7])[0]
     )
@@ -148,17 +155,18 @@ def make_scene(frames):
         errors.append(float(np.linalg.norm(residual(angles))))
     if max(errors) > 2e-5:
         raise RuntimeError(f"Unreachable motion: {max(errors)}")
-    robot = load_urdf(
-        fixture.ASSET,
-        position=(-0.08, 0.475, 0.04),
-        joint_positions=dict(zip(fixture.JOINT_NAMES, refs[0])),
-        stiffness=1e6,
-    )
+    robot = SceneCfg(
+        robot=URDFCfg(
+            path=fixture.ASSET,
+            position=(-0.08, 0.475, 0.04),
+            joint_positions=dict(zip(fixture.JOINT_NAMES, refs[0])),
+            stiffness=1e6,
+        )
+    ).to_model()
     for i, joint in enumerate(robot.joints):
         joint.target = float(refs[0][i])
         joint.kp, joint.kd = (800.0, 40.0) if i < 7 else (1000.0, 18.8)
     assert all(b.mode == "dynamic" for b in robot.bodies[1:])
-    assert np.all(fem.data.particle_flags.numpy() == 1)
 
     def box(name, extent, center):
         mesh = trimesh.creation.box(extents=extent)
@@ -191,15 +199,16 @@ def make_scene(frames):
     q[:, :2] += [0.31, 0.30]
     fill = len(q) * dx**3
     q, volumes = fill_sack(mesh, q, fill, shell, contact)
-    sim = MPMAlgo(
-        q,
-        volumes,
+    sim = MPMCfg(
+        positions=q,
+        rest_volumes=volumes,
         material=MPMSand(),
         settings=MPMSettings(nodes=19, spacing=0.05, dt=1 / 240, sweeps=20, boundary=1),
     )
     bridge = make_mpm_scene(sim,
         fem=fem, bodies=bodies, joints=robot.joints, contact=contact, inner=5
     )
+    sim = bridge.simulation.mpm
     meta = dict(
         case="franka_sand_bag",
         motion="dynamic joint PD + gravity feedforward; contact/friction grasp; no bag pins or attachment",
@@ -234,7 +243,7 @@ def main():
     bridge.simulation.enable_graph()
     print("Graph captured", flush=True)
     cap = np.array([(rim[0], rim[k], rim[k + 1]) for k in range(1, len(rim) - 1)])
-    closed = np.concatenate([fem.surface_triangles.numpy(), cap])
+    closed = np.concatenate([np.asarray(fem.geometry.faces), cap])
     rows = []
     qs = []
     bags = []
@@ -304,11 +313,11 @@ def main():
         a.output / "trajectory.npz",
         q=qs,
         bag=bags,
-        bag_triangles=fem.surface_triangles.numpy(),
+        bag_triangles=np.asarray(fem.geometry.faces),
         body_pose=poses,
         references=refs,
         rim=rim,
-        bag_rest=fem.rest.numpy(),
+        bag_rest=np.asarray(fem.geometry.vertices),
         dt=1 / 60,
     )
     lifted = any(row["sand_com"][2] > 0.25 for row in rows)

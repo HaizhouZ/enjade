@@ -1,8 +1,28 @@
 Configure a scene
 =================
 
-Declare the objects in a ``SceneCfg``. The names you give the cloth
-objects also identify them when you read simulation state.
+Use ``SceneCfg`` for every new scene. Object names identify the same
+samples when reading positions and velocities from the simulation.
+
+===========================  =================================================================
+Scene field                  Input
+===========================  =================================================================
+``cloth``                    Named ``ClothCfg`` entries, including ``FibericFEM.box()``
+``solids``                   Named tetrahedral ``SolidCfg`` entries
+``fem``                      One ``MeshCfg``, ``FiberRodCfg``, ``ClothCfg`` or ``SolidCfg``
+``rods``                     Named Cosserat ``RodCfg`` entries
+``mpm``                      Named ``MPMCfg`` entries for bulk, particles, sheets or rods
+``fluids``                   Named ``STFLIPCfg`` entries
+``robot``                    One ``URDFCfg`` or ``MJCFCfg``
+``obstacles``, ``joints``    Tuples of ``BodyModel`` and ``JointModel`` entries
+``planes``                   Named ``PlaneCfg`` entries
+===========================  =================================================================
+
+Choose ``fem`` for one object named ``"fem"`` or use ``cloth`` and ``solids``
+to supply named meshes. The simulation owns the live material state.
+To reuse a scene, call ``scene.to_model().save(path)`` and pass
+``Model.load(path)`` to ``Simulation``. Rebuild archives with missing or
+inconsistent material layouts from the original scene.
 
 Drop a sheet onto the floor
 ---------------------------

@@ -11,7 +11,7 @@ import json
 import subprocess
 import numpy as np
 from PIL import ImageDraw
-from enjade.model.scene import Model
+from enjade.api.model import Model
 import render_grasp_iterations as renderer
 from render_depth import fixed_camera, render as render_depth
 

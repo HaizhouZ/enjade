@@ -71,6 +71,6 @@ the damping coefficient $\eta$ adds $-\eta u_n n$ to the force and
 $\eta nn^\top$ to the response. The row's activation factor multiplies
 both quantities. Area weighting applies to both as well.
 
-**Implementation.** `contact/response.py` defines the frame, compliance
-and history transport. `contact/contact_area.py` evaluates the rows.
-`contact/recovery.py` uses the same force and symmetric response for recovery.
+**Implementation.** `core/geometry/response.py` defines the frame, compliance
+and history transport. `interactions/contact/contact_area.py` evaluates the rows.
+`interactions/contact/recovery.py` uses the same force and symmetric response for recovery.

@@ -52,7 +52,7 @@ off-diagonal blocks consume the same factors. Finite differences of
 the energy test the force. For the projected tangent, compare its
 action to the split above.
 
-**Implementation.** `assembly/bsr/runtime.py` contains `membrane_factors`
+**Implementation.** `solver/assembly/bsr/runtime.py` contains `membrane_factors`
 and `membrane_tangent_coefficients`. The optional `pd_cloth` path uses
-`nh_membrane_projection` instead. `model/materials.py` converts the
+`nh_membrane_projection` instead. `api/materials.py` converts the
 shell parameters to membrane coefficients.

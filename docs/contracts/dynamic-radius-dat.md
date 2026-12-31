@@ -7,7 +7,7 @@ Swept candidate search serves the [dual-state PCG step](dual-state-local-pcg.md)
 3. Refresh physical contact geometry at accepted anchor using that same retained candidate queue and the [physical contact geometry and history](contact-storage.md); warmstart on first outer only. Bind trial before original contact preparation/LocalPCG. Force recovery and velocity commitment follow the dual-state step.
 4. Alias native batch buffers directly; no world replication/repacking or old PCG executor. Contact slots and material caches remain owned by current native runtime. The DAT owner registers its mutable retained-search buffers under dual-state storage for graph capture restoration.
 
-Refinement in `contact/dat_refine.py` owns acceptance buffers, refinement workspaces and direct propagation scheduling. SearchCache owns search buffers and alternate bounds, referencing the original native batch; no copied batch adapter is used.
+Refinement in `solver/hybrid_dat/dat_refine.py` owns acceptance buffers, refinement workspaces and direct propagation scheduling. SearchCache owns search buffers and alternate bounds, referencing the original native batch; no copied batch adapter is used.
 
 For small geometry layouts ($n \le 1024$), candidate row scheduling optimizations preserve the exact input ranges, formulas, and publication boundaries: cached commit/scatter/filter, pair filtering, candidate geometry, and DAT truncation use fixed task blocks sized by candidate capacity and world count (up to ~128 blocks/batch) without changing search margins, motion bounds, cache invalidation criteria, FEM scheduling, or zero-response handling. Queue order may vary, while identity-sorted physics and deterministic replay must hold. Larger layouts retain the original schedule.
 

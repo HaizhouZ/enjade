@@ -5,21 +5,28 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from enjade.model.scene import Model
-from experiments.contact.maximal_scalar.supported_grasp import TiltedGrasp
+from enjade.api.model import Model
+from experiments.contact.maximal_scalar.supported_grasp import Pose, TiltedGrasp
 
 
 class Target:
-    def copy_(self, value):
+    def copy_(self, value: np.ndarray) -> None:
         self.value = value.copy()
 
 
 def test_independent_batched_ik():
-    fixture = Path(__file__).resolve().parents[1] / "experiments/contact/fixtures/franka-combined-thickness"
+    fixture = (
+        Path(__file__).resolve().parents[1]
+        / "experiments/contact/fixtures/franka-combined-thickness"
+    )
     model = Model.load(fixture / "model.npz")
     with np.load(fixture / "motion.npz") as data:
         nominal = data["joint_targets"][125].astype(float)
-    pending, expected, actual = [], [], []
+    pending: list[
+        tuple[TiltedGrasp, int, np.ndarray, np.ndarray, np.ndarray, Pose]
+    ] = []
+    expected: list[np.ndarray] = []
+    actual: list[Target] = []
     rng = np.random.default_rng(147)
     for i in range(16):
         sink = Target()

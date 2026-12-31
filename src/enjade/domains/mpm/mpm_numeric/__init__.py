@@ -1,0 +1,1 @@
+"""Mixed material numeric assembly."""

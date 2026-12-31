@@ -8,9 +8,9 @@ import time
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from enjade import Model, Simulation, SimulationCfg, tetrahedron
-from enjade.model.scene import cloth
-from enjade.common.runtime import host_array
+from enjade import Model, Simulation, SimulationCfg
+from enjade import MeshCfg, PlaneCfg, SceneCfg
+from enjade.backend.runtime import host_array
 
 
 def main():
@@ -33,17 +33,29 @@ def main():
         p.error("steps and worlds must be positive")
     if args.model:
         model = Model.load(args.model)
-    elif args.scene == "tet":
-        model = tetrahedron()
     else:
-        model = cloth(args.resolution, pinned=args.scene == "cloth")
+        if args.scene == "tet":
+            mesh = MeshCfg(positions=[[0, 0, .15], [.06, 0, .15], [0, .06, .15], [0, 0, .21]],
+                           tets=[[0, 1, 2, 3]], mass=.005)
+        else:
+            from enjade.core.layout.mesh import grid
+
+            n = args.resolution
+            if n < 2:
+                p.error("resolution must be at least two")
+            q, tri = grid((-.12, -.12, .2), n, .24, alternating=False)
+            mesh = MeshCfg(positions=q, triangles=tri, mass=.02 / len(q), collision_thickness=.0005,
+                           pinned=[0, n - 1] if args.scene == "cloth" else [])
+        model = SceneCfg(fem=mesh, planes={"floor": PlaneCfg()}, name=args.scene).to_model()
     model = model.to_length_unit(args.length_unit)
     model.contact.capacity = args.capacity
     begin = time.perf_counter()
     sim = Simulation(
         model, cfg=SimulationCfg(dt=args.dt, sweeps=args.sweeps), num_envs=args.worlds,
     )
-    if not args.no_graph:
+    if args.no_graph:
+        sim.graph = None
+    elif sim.graph is None:
         sim.enable_graph()
     startup = time.perf_counter() - begin
     if args.viser:

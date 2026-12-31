@@ -7,8 +7,8 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
-from enjade.model.robot import load_urdf
-from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
+from enjade import SceneCfg, URDFCfg
+from enjade.api.simulation import Simulation, SimulationCfg, SolverSettings
 
 
 def main():
@@ -31,17 +31,16 @@ def main():
         or a.dt <= 0
     ):
         ap.error("Invalid budget/dt")
-    robot = load_urdf(a.urdf, fixed_base=not a.floating_base)
+    model = SceneCfg(robot=URDFCfg(path=a.urdf, fixed_base=not a.floating_base)).to_model()
     for text in a.target:
         name, value = text.split("=", 1)
-        if name not in robot.joint_ids:
+        if name not in model.joint_names:
             ap.error(f"Unknown actuated joint {name}")
-        j = robot.joints[robot.joint_ids[name]]
+        j = model.joints[model.joint_id(name)]
         j.target = float(value)
         j.kp = a.kp
         j.kd = a.kd
         j.validate()
-    model = robot.to_model()
     model.contact.capacity = 4096
     a.output.mkdir(parents=True, exist_ok=False)
     model.save(a.output / "model.npz")
@@ -49,8 +48,8 @@ def main():
         json.dumps(
             dict(
                 urdf=str(a.urdf.resolve()),
-                body_ids=robot.body_ids,
-                joint_ids=robot.joint_ids,
+                body_ids={n: model.body_id(n) for n in model.body_names},
+                joint_ids={n: model.joint_id(n) for n in model.joint_names},
                 dt=a.dt,
                 outer=a.outer,
                 inner=a.inner,

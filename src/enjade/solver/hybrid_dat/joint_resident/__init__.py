@@ -1,0 +1,1 @@
+"""Cooperative resident joint solve."""

@@ -20,16 +20,19 @@ import trimesh
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from dataclasses import replace
 from enjade import (
+    BodyModel,
     ContactSettings,
-    Model,
+    JointModel,
+    MeshCfg,
+    PlaneCfg,
+    SceneCfg,
     Simulation,
     SimulationCfg,
     SolverSettings,
 )
-from enjade.model.body_model import BodyModel
-from enjade.model.joints import JointModel
-from enjade.model.trajectory import RecordedJointTrajectory
+from enjade.execution.trajectory import RecordedJointTrajectory
 
 BUNNY_MSH = Path(__file__).with_name("assets") / "bunny" / "bunny_tet.msh"
 
@@ -70,14 +73,11 @@ def build_press_scene():
     density = 500.0
     mass = density * total_vol / len(verts)
 
-    soft = Model.mesh(
-        verts,
-        tets=tets,
-        mass=mass,
-        solid=(4.0e4, 0.30, 0.020),
-        planes=[(0, 0, 1, 0)],
-        contact=ContactSettings(rest_exclusion=0.002),
+    soft = SceneCfg(
+        fem=MeshCfg(positions=verts, tets=tets, mass=mass, solid=(40000.0, 0.3, 0.02)),
         name="bunny_press",
+        contact=ContactSettings(rest_exclusion=0.002),
+        planes={"floor": PlaneCfg()},
     )
 
     # Static guide frame above + dynamic heavy press plate driven by a prismatic Z joint.
@@ -117,7 +117,7 @@ def build_press_scene():
         kd=120.0,
         name="press_joint",
     )
-    model = soft.with_bodies([frame, plate]).with_joints([joint])
+    model = replace(soft, obstacles=[frame, plate], joints=[joint]).to_model()
     model.validate()
     return model, tets, top_z
 
@@ -138,15 +138,12 @@ def build_stack_scene():
     density = 500.0
     mass = density * (2.0 * vol1) / len(verts)
 
-    model = Model.mesh(
-        verts,
-        tets=tets,
-        mass=mass,
-        solid=(4.5e4, 0.30, 0.018),
-        planes=[(0, 0, 1, 0)],
-        contact=ContactSettings(rest_exclusion=0.002),
+    model = SceneCfg(
+        fem=MeshCfg(positions=verts, tets=tets, mass=mass, solid=(45000.0, 0.3, 0.018)),
         name="bunny_stack",
-    )
+        contact=ContactSettings(rest_exclusion=0.002),
+        planes={"floor": PlaneCfg()},
+    ).to_model()
     model.validate()
     return model, tets, float(verts[:, 2].max())
 

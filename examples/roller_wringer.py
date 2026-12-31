@@ -19,17 +19,22 @@ import trimesh
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from dataclasses import replace
 from enjade import (
+    BodyModel,
+    ClothCfg,
     ContactSettings,
-    Model,
+    JointModel,
+    MeshCfg,
+    PlaneCfg,
+    SceneCfg,
     ShellMaterial,
     Simulation,
     SimulationCfg,
     SolverSettings,
+    TriangleMeshCfg,
 )
-from enjade.model.body_model import BodyModel
-from enjade.model.joints import JointModel
-from enjade.model.trajectory import RecordedJointTrajectory
+from enjade.execution.trajectory import RecordedJointTrajectory
 
 
 def make_roller(radius: float, length: float, center, *, name: str, mass: float = 2.0):
@@ -147,32 +152,6 @@ def make_tet_sponge(x_range, y_range, z_range, dims=(12, 8, 4)):
     return verts, tets, total_vol
 
 
-def tet_surface_triangles(verts: np.ndarray, tets: np.ndarray) -> np.ndarray:
-    """Extract exact outward-oriented boundary triangles from a tetrahedral mesh."""
-    face_map = {}
-    for a, b, c, d in tets:
-        for f, opp in (
-            ((a, b, c), d),
-            ((a, b, d), c),
-            ((a, c, d), b),
-            ((b, c, d), a),
-        ):
-            key = tuple(sorted(f))
-            if key in face_map:
-                face_map[key] = None
-            else:
-                face_map[key] = (f, opp)
-    tris = []
-    for entry in face_map.values():
-        if entry is None:
-            continue
-        (i, j, k), opp = entry
-        n = np.cross(verts[j] - verts[i], verts[k] - verts[i])
-        if np.dot(n, verts[opp] - verts[i]) > 0:
-            j, k = k, j
-        tris.append((i, j, k))
-    return np.asarray(tris, dtype=np.int32)
-
 
 def build_scene(mode: str):
     radius = 0.036
@@ -193,8 +172,12 @@ def build_scene(mode: str):
             bending_modulus=7.11e-7,
         )
         contact = ContactSettings(friction=1.2, rest_exclusion=0.001, capacity=32768)
-        soft_model = material.create_model(
-            rest, triangles, contact=contact, planes=[(0, 0, 1, 0)]
+        soft_model = SceneCfg(
+            fem=ClothCfg(
+                geometry=TriangleMeshCfg(vertices=rest, faces=triangles), material=material
+            ),
+            contact=contact,
+            planes={"floor": PlaneCfg()},
         )
     elif mode == "sponge":
         gap = 0.014  # 14 mm nip smoothly compresses 24 mm sponge by 42%
@@ -208,14 +191,13 @@ def build_scene(mode: str):
         density = 400.0  # kg/m^3 viscoelastic foam
         per_vertex_mass = density * total_vol / len(verts)
         contact = ContactSettings(friction=1.2)
-        soft_model = Model.mesh(
-            verts,
-            tets=tets,
-            mass=per_vertex_mass,
-            solid=(6.0e4, 0.30, 0.030),
-            planes=[(0, 0, 1, 0)],
-            contact=contact,
+        soft_model = SceneCfg(
+            fem=MeshCfg(
+                positions=verts, tets=tets, mass=per_vertex_mass, solid=(60000.0, 0.3, 0.03)
+            ),
             name="roller_wringer_sponge",
+            contact=contact,
+            planes={"floor": PlaneCfg()},
         )
     else:
         raise ValueError(f"Unsupported mode: {mode}")
@@ -291,8 +273,11 @@ def build_scene(mode: str):
         name="pusher_joint",
     )
 
-    model = soft_model.with_bodies([feed_table, lower_roller, upper_roller, pusher])
-    model = model.with_joints([j_low, j_high, j_push])
+    model = replace(
+        soft_model,
+        obstacles=[feed_table, lower_roller, upper_roller, pusher],
+        joints=[j_low, j_high, j_push],
+    ).to_model()
     model.validate()
     return model, initial_soft, dict(radius=radius, gap=gap, z_low=z_low, z_high=z_high)
 

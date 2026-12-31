@@ -1,9 +1,25 @@
-# MPM Models and Particle-Grid Transfers
+# MPM models and particle-grid transfers
 
-The standalone grid VBD integrator has been removed and is no longer built or exposed as a fallback.
+MPM uses the [coupled resident solve](mpm-fem-contact.md). The grid owns
+one compact velocity array. Prediction writes it first. After DAT accepts
+the motion, the transfer overwrites it with the accepted grid velocities.
+The World mass array is authoritative throughout the solve.
 
-Material definitions, particle states, mass/momentum/stress transfers, and material history updates are retained without averaging deformation gradients, preserving central transfers and domain/determinant checks. Canonical positions for collision surfaces and particle-contact mode are defined by the material-specific four-node interpolation and DAT acceptance in `mpm-fem-contact.md`; particle-contact velocity equals accepted displacement divided by `dt`. Stable elastic interior particles advect by trilinear grid interpolation. Central gradients update material history.
+Cell slots 2 through 13 hold linear and affine momentum until nodal
+prediction finishes. After the solve, those slots hold mean velocity and
+its gradient. Mass, volume and constitutive moments remain available for
+assembly. Bulk particles update deformation from the cell gradients.
+Sheets and lines commit their frame and APIC gradient in the section
+kernel. The common gather updates their position and velocity only.
 
-MPM advances through the coupled PCG solver with the matrix-free solid grid operator specified in [MPM-FEM Contact](mpm-fem-contact.md). Math references: [MPM Lite](../math/mpm-lite.md), [Sand](../math/mpm-sand.md).
+Particle samples follow accepted DAT positions. Pressure-loaded fields and
+bulk particles in multi-field transfers gather APIC velocity. Other point
+velocities follow accepted displacement divided by the step duration.
 
-All MPM Lite derived quantities—initial particle state, masses, Lamé parameters, sand cone parameters, dependent-surface temporary masses, and diagnostic determinants—are computed on GPU. Material constants stay on GPU with no host round-trips. CUDA graph runs wrap unload, coupled solve, load, and sand history updates; GPU tracks step counts and failure latches while explicit snapshots compute and validate finiteness on device before export.
+Initialization computes masses, material parameters, transfer coefficients
+and occupied bins on the GPU. CUDA Graph execution keeps material history,
+failure flags and step counters on the device. Explicit snapshots check
+finite positions, velocities and frames on the GPU and compute determinants
+on demand for plastic materials.
+
+See [MPM Lite](../math/mpm-lite.md) and [Sand](../math/mpm-sand.md).

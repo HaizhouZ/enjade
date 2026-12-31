@@ -1,0 +1,1 @@
+"""Initial primitive overlap validation."""

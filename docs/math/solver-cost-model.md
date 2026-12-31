@@ -70,7 +70,7 @@ Compare zero offsets with shuffled offsets. This holds the per-world
 trajectory and number of restarts fixed while changing which steps
 execute together.
 
-**Implementation.** `solver/_schedule/execution.py` exposes iteration
+**Implementation.** `execution/scheduler/execution.py` exposes iteration
 counters through `Simulation.execution_report()`. In the repository,
 `experiments/contact/maximal_scalar/g1_reset.py` implements the random
 and matched G1 windows. The masks are prepared before timing. The GPU

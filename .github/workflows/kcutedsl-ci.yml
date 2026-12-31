@@ -1,0 +1,26 @@
+name: kCuteDSL Enforcement Gate
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  kcutedsl-gate:
+    name: kCuteDSL Static, Symbolic and GPU Gate
+    runs-on: [self-hosted, linux, gpu]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.13"
+      - name: Verify lockfile consistency
+        run: uv lock --check
+      - name: Install locked dependencies and build native kernels
+        run: uv sync --frozen --extra dev --extra test --extra mjcf --extra robot --extra viewer --extra render
+      - name: Run unified kCuteDSL gate
+        run: uv run --no-sync kcutedsl check --strict-ci src/enjade tests

@@ -23,15 +23,15 @@ def dry_run():
 class VerifyBuild(unittest.TestCase):
     def test_inlined_helper_dependency_and_incremental_reuse(self):
         self.assertIn("no work to do", dry_run(), "Complete the native build first")
-        source = ROOT / "src/enjade/contact/geometry.py"
+        source = ROOT / "src/enjade/core/geometry/distance/common.py"
         before = source.stat()
         # Only change freshness; never alter the user's source contents.
         try:
             os.utime(source, ns=(before.st_atime_ns, max(time.time_ns(), before.st_mtime_ns) + 1_000_000_000))
             changed = dry_run()
-            for module in ("contact.dat_refine", "contact.dat_search", "contact.contact_area"):
+            for module in ("solver.hybrid_dat.scan.kernel", "solver.hybrid_dat.coverage.kernel", "solver.hybrid_dat.traversal.kernel", "interactions.contact.evaluation_ops.kernel"):
                 self.assertIn("CuTe native AOT: " + module, changed)
-            self.assertNotIn("CuTe native AOT: common.storage_kernels", changed)
+            self.assertNotIn("CuTe native AOT: backend.storage.kernel", changed)
         finally:
             os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
         self.assertIn("no work to do", dry_run())

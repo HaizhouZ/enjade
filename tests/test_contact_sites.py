@@ -2,20 +2,25 @@
 
 import numpy as np
 import pytest
-
-from enjade.contact.data import ContactSites
-from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
 from test_rigid_geometry import scene_model
+
+from enjade.api.simulation import Simulation, SimulationCfg, SolverSettings
+from enjade.core.layout.contact_data import ContactSites
 
 
 @pytest.mark.parametrize("affine", [False, True])
-def test_contact_sites_match_full_replay(monkeypatch, affine):
+def test_contact_sites_match_full_replay(monkeypatch: pytest.MonkeyPatch, affine: bool):
     # Exercise both ordinary collision vertices and a shape proxy.
     model = scene_model(mixed=True)
-    cfg = SimulationCfg(dt=.01, sweeps=5, solver=SolverSettings(
-        affine_bodies=affine, joint_dat=False, inner=10, dat_max_passes=8))
+    cfg = SimulationCfg(
+        dt=0.01,
+        sweeps=5,
+        solver=SolverSettings(
+            affine_bodies=affine, joint_dat=False, inner=10, dat_max_passes=8
+        ),
+    )
 
-    def simulate(sparse):
+    def simulate(sparse: bool):
         sim = Simulation(model, num_envs=2, cfg=cfg)
         first, other = sim.worlds
         assert first.contact_grid is None  # Mixed mesh and analytic surface.
@@ -25,14 +30,27 @@ def test_contact_sites_match_full_replay(monkeypatch, affine):
             assert sites is not None
             assert 0 < len(sites.slots) < len(model.rest)
             np.testing.assert_array_equal(sites.ranges.numpy(), [0, 1, 6, 8])
-            assert set((model.bodies[0].slot_count + model.bodies[1].triangles[0]).tolist()) <= set(sites.vertices.numpy())
+            assert set(
+                (model.bodies[0].slot_count + model.bodies[1].triangles[0]).tolist()
+            ) <= set(sites.vertices.numpy())
         run = sim.capture_run(record=80)
         status = run.launch(80).result()
         assert not status["error"] and status["completed"] == 80
-        return [(r.positions.numpy(), r.poses.numpy(), r.reactions.numpy()) for r in run.records]
+        return [
+            (
+                r.positions.numpy(expected=np.float32),
+                r.poses.numpy(expected=np.float32),
+                r.reactions.numpy(expected=np.float32),
+            )
+            for r in run.records
+        ]
 
     actual = simulate(True)
-    monkeypatch.setattr(ContactSites, "build", lambda *args: None)
+
+    def no_sites(*args: object) -> None:
+        return None
+
+    monkeypatch.setattr(ContactSites, "build", no_sites)
     reference = simulate(False)
     for world, control in zip(actual, reference, strict=True):
         assert np.any(control[2][..., 4] > 0)
@@ -40,13 +58,14 @@ def test_contact_sites_match_full_replay(monkeypatch, affine):
             np.testing.assert_array_equal(a, b)
 
 
-def test_static_columns_match_repeated_rebuild(monkeypatch):
-    from enjade.assembly.bsr.step import AssemblyAlgo
-    from enjade.model.scene import cloth
+def test_static_columns_match_repeated_rebuild(monkeypatch: pytest.MonkeyPatch):
+    from solver_helpers import cloth
 
-    model = cloth(9, pinned=True, height=.015)
+    from enjade.solver.assembly.bsr.step import AssemblyAlgo
+
+    model = cloth(9, pinned=True, height=0.015)
     model.contact.self_contact = False
-    cfg = SimulationCfg(dt=1/300, sweeps=5, solver=SolverSettings(inner=10))
+    cfg = SimulationCfg(dt=1 / 300, sweeps=5, solver=SolverSettings(inner=10))
 
     def simulate():
         sim = Simulation(model, cfg=cfg)
@@ -54,12 +73,16 @@ def test_static_columns_match_repeated_rebuild(monkeypatch):
         status = run.launch(36).result()
         assert not status["error"] and status["completed"] == 36
         record = run.records[0]
-        return record.positions.numpy(), record.plane_load.numpy()
+        return record.positions.numpy(expected=np.float32), record.plane_load.numpy(
+            expected=np.float32
+        )
 
     actual = simulate()
     original = AssemblyAlgo.bind
 
-    def rebuild(self, indices_only=False, *, dynamic_pattern=True):
+    def rebuild(
+        self: AssemblyAlgo, indices_only: bool = False, *, dynamic_pattern: bool = True
+    ) -> None:
         assert not dynamic_pattern
         original(self, indices_only, dynamic_pattern=True)
 

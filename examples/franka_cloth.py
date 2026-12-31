@@ -13,12 +13,20 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
-from enjade.model.scene import ContactSettings
-from enjade.model.cloth import rectangular_cloth_mesh
-from enjade.model.materials import ShellMaterial
-from enjade import ClothCfg, PlaneCfg, SceneCfg, TriangleMeshCfg, URDFCfg
-from enjade.model.body_model import rotation
-from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
+from enjade import (
+    ClothCfg,
+    ContactSettings,
+    PlaneCfg,
+    SceneCfg,
+    ShellMaterial,
+    Simulation,
+    SimulationCfg,
+    SolverSettings,
+    TriangleMeshCfg,
+    URDFCfg,
+)
+from enjade.domains.fem.cloth import rectangular_cloth_mesh
+from enjade.core.layout.body_model import rotation
 
 ASSET = Path(__file__).with_name("assets") / "panda" / "panda.urdf"
 MATERIAL_CONFIG = Path(__file__).resolve().parents[1] / "configs/franka/cloth.json"
@@ -84,7 +92,7 @@ def targets(time):
 
 def trajectory():
     """Upload seven keyframes once; interpolation and feedback run on device."""
-    from enjade.model.trajectory import JointTrajectory
+    from enjade.execution.trajectory import JointTrajectory
 
     times = [0.0, 0.2, 0.8, 1.2, 1.5, HOLD_BEGIN, DURATION]
     values = [
@@ -102,7 +110,7 @@ def trajectory():
     return JointTrajectory(times, values, gravity_compensation=True)
 
 
-from enjade.model.mesh import sum_value
+from enjade.core.layout.mesh import sum_value
 
 
 def build(grid=41, rest_exclusion=0.001, *, material=None, normal_form=None):
@@ -111,18 +119,21 @@ def build(grid=41, rest_exclusion=0.001, *, material=None, normal_form=None):
     if material is None:
         material = ShellMaterial(**json.loads(MATERIAL_CONFIG.read_text())["material"])
     model = SceneCfg(
-        robot=URDFCfg(path=ASSET, joint_positions=dict(zip(JOINT_NAMES, targets(0))), stiffness=1e6),
-        cloth={"cloth": ClothCfg(
-            geometry=TriangleMeshCfg(vertices=q, faces=tri), material=material,
-        )},
+        robot=URDFCfg(
+            path=ASSET, joint_positions=dict(zip(JOINT_NAMES, targets(0))), stiffness=1e6
+        ),
+        cloth={
+            "cloth": ClothCfg(
+                geometry=TriangleMeshCfg(vertices=q, faces=tri),
+                material=material,
+            )
+        },
         planes={"ground": PlaneCfg()},
         contact=ContactSettings(
             normal_form=normal_form if normal_form is not None else ContactSettings().normal_form,
             radius=0.0005,
             friction=1.6,
             plane_friction=0.7,
-            stiffness=1600,
-            beta=1000,
             damping=0,
             plane_damping=0,
             rest_exclusion=rest_exclusion,
@@ -254,13 +265,17 @@ def main():
     (out / "run.json").write_text(json.dumps(meta, indent=2) + "\n")
     sim = Simulation(
         m,
-        cfg=SimulationCfg(dt=a.dt, sweeps=a.outer, solver=SolverSettings(
-            inner=a.inner,
-            residual_forwarding=not a.no_rf,
-        )),
-    cache_capacity=a.cache_capacity,
+        cfg=SimulationCfg(
+            dt=a.dt,
+            sweeps=a.outer,
+            solver=SolverSettings(
+                inner=a.inner,
+                residual_forwarding=not a.no_rf,
+            ),
+        ),
+        cache_capacity=a.cache_capacity,
         cache_slack=a.cache_slack,
-        )
+    )
     run = sim.capture_run(controller=trajectory(), record=frames)
     run.launch(frames)
     status = run.result()

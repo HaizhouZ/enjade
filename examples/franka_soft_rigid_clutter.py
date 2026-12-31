@@ -23,16 +23,19 @@ from scipy.spatial.transform import Rotation
 import franka_cloth as fixture
 from franka_pour import fk, smooth
 from roller_wringer import make_tet_sponge
+from dataclasses import replace
 from enjade import (
+    BodyModel,
     ContactSettings,
-    Model,
+    MeshCfg,
+    PlaneCfg,
+    SceneCfg,
     Simulation,
     SimulationCfg,
     SolverSettings,
+    URDFCfg,
 )
-from enjade.model.body_model import BodyModel
-from enjade.model.robot import load_urdf
-from enjade.model.trajectory import RecordedJointTrajectory
+from enjade.execution.trajectory import RecordedJointTrajectory
 
 
 def make_dynamic_box(extent, center, mass: float, *, name: str, yaw: float = 0.0):
@@ -115,12 +118,14 @@ def ee_target(t: float):
 
 def plan_arm(steps: int, hz: int):
     seed = np.r_[fixture.GRASP, 0.04, 0.04]
-    robot = load_urdf(
-        fixture.ASSET,
-        joint_positions=dict(zip(fixture.JOINT_NAMES, seed)),
-        stiffness=1e6,
-        self_collision=False,
-    )
+    robot = SceneCfg(
+        robot=URDFCfg(
+            path=fixture.ASSET,
+            joint_positions=dict(zip(fixture.JOINT_NAMES, seed)),
+            stiffness=1e6,
+            self_collision=False,
+        )
+    ).to_model()
     # Tool pointing straight down (-Z), fingers opening along Y.
     orient = np.diag([1.0, -1.0, -1.0])
     tip_offset = orient @ np.array([0.0, 0.0, 0.103], dtype=np.float64)
@@ -169,12 +174,14 @@ def plan_arm(steps: int, hz: int):
     if max_err > 1e-3:
         raise RuntimeError(f"Franka clutter IK max residual too high: {max_err}")
 
-    robot = load_urdf(
-        fixture.ASSET,
-        joint_positions=dict(zip(fixture.JOINT_NAMES, path[0])),
-        stiffness=1e6,
-        self_collision=False,
-    )
+    robot = SceneCfg(
+        robot=URDFCfg(
+            path=fixture.ASSET,
+            joint_positions=dict(zip(fixture.JOINT_NAMES, path[0])),
+            stiffness=1e6,
+            self_collision=False,
+        )
+    ).to_model()
     for i, j in enumerate(robot.joints):
         j.target = float(path[0][i])
         j.kp, j.kd = (1400.0, 55.0) if i < 7 else (1000.0, 20.0)
@@ -186,14 +193,11 @@ def build_scene(steps: int, hz: int):
     verts, tets, masses, hero_slice = build_soft_clutter()
 
     contact = ContactSettings(friction=1.2)
-    soft_model = Model.mesh(
-        verts,
-        tets=tets,
-        mass=masses,
-        solid=(3.0e4, 0.35, 0.004),
-        planes=[(0, 0, 1, 0)],
-        contact=contact,
+    soft_model = SceneCfg(
+        fem=MeshCfg(positions=verts, tets=tets, mass=masses, solid=(30000.0, 0.35, 0.004)),
         name="franka_soft_rigid_clutter",
+        contact=contact,
+        planes={"floor": PlaneCfg()},
     )
 
     bodies = list(robot.bodies)
@@ -224,7 +228,7 @@ def build_scene(steps: int, hz: int):
         ]
     )
 
-    model = soft_model.with_bodies(bodies).with_joints(joints)
+    model = replace(soft_model, obstacles=bodies, joints=joints).to_model()
     model.validate()
     return model, refs, hero_slice, ik_err
 

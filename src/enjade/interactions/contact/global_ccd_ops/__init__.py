@@ -1,0 +1,1 @@
+"""Global CCD reduction kernels."""

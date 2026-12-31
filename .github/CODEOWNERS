@@ -1,0 +1,10 @@
+# Owner of the architecture, dependency and verification rules.
+
+pyproject.toml          @HaizhouZ
+uv.lock                 @HaizhouZ
+tach.toml               @HaizhouZ
+AGENTS.md               @HaizhouZ
+sgconfig.yml            @HaizhouZ
+.github/workflows/      @HaizhouZ
+.github/CODEOWNERS      @HaizhouZ
+rules/                  @HaizhouZ

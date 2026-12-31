@@ -121,5 +121,5 @@ uses the actual chosen trial increment. When the load decreases, a
 projection based on the incoming load can exceed the disk for the new load.
 
 **Implementation.** See `normal_complementarity`, `normal_response`,
-`tangent_from_frame` and `project_recovered_force` in `contact/response.py`.
+`tangent_from_frame` and `project_recovered_force` in `core/geometry/response.py`.
 The corresponding numerical checks are in `tests/test_contact_compliance.py`.

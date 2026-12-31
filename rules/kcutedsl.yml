@@ -1,0 +1,435 @@
+id: KC302
+language: python
+severity: error
+message: "Bare range() inside @cute.kernel is forbidden; use cutlass.range() or cutlass.range_constexpr()."
+rule:
+  pattern: range($$$ARGS)
+  inside:
+    kind: decorated_definition
+    stopBy: end
+    has:
+      kind: decorator
+      regex: "@(cutlass\\.)?cute\\.kernel"
+---
+id: KC303-dynamic
+language: python
+severity: error
+message: "Dynamic construct (eval/exec/globals/locals) is forbidden inside @cute.kernel / @cute.jit."
+rule:
+  any:
+    - pattern: eval($$$)
+    - pattern: exec($$$)
+    - pattern: globals()
+    - pattern: locals()
+    - pattern: __import__($$$)
+    - kind: global_statement
+    - kind: nonlocal_statement
+  inside:
+    kind: decorated_definition
+    stopBy: end
+    has:
+      kind: decorator
+      regex: "@(cutlass\\.)?cute\\.(kernel|jit)"
+---
+id: KC303-dbc
+language: python
+severity: error
+message: "Runtime DbC/type decorator (@icontract/@beartype/@host_contract) is forbidden on @cute.kernel / @cute.jit."
+rule:
+  kind: decorated_definition
+  all:
+    - has:
+        kind: decorator
+        regex: "@(cutlass\\.)?cute\\.(kernel|jit)"
+    - has:
+        kind: decorator
+        regex: "@(icontract\\.)?(require|ensure|invariant|snapshot|beartype|host_contract)"
+---
+id: KC303-dbc-class
+language: python
+severity: error
+message: "Runtime DbC/type decorator (@beartype/@host_contract/@dbc_class/@invariant) is forbidden on device classes."
+rule:
+  kind: decorated_definition
+  all:
+    - has:
+        kind: decorator
+        regex: "@(icontract\\.)?(beartype|host_contract|dbc_class|invariant)"
+    - has:
+        kind: class_definition
+        has:
+          kind: argument_list
+          regex: "(CuteKernel|KernelComponent)"
+---
+id: KC102
+language: python
+severity: error
+message: "Mutating self.* inside @cute.kernel / @cute.jit is forbidden."
+rule:
+  any:
+    - pattern: self.$ATTR = $VAL
+    - pattern: self.$ATTR += $VAL
+    - pattern: self.$ATTR[$IDX] = $VAL
+    - pattern: self.$ATTR.append($$$)
+    - pattern: self.$ATTR.extend($$$)
+    - pattern: self.$ATTR.pop($$$)
+    - pattern: self.$ATTR.clear()
+    - pattern: self.$ATTR.update($$$)
+  inside:
+    kind: decorated_definition
+    stopBy: end
+    has:
+      kind: decorator
+      regex: "@(cutlass\\.)?cute\\.(kernel|jit)"
+---
+id: KC103
+language: python
+severity: error
+message: "Raw cute.Tensor parameter is forbidden at @cute.kernel boundary; use typed capability views."
+rule:
+  kind: typed_parameter
+  has:
+    kind: type
+    regex: "^(cutlass\\.)?cute\\.Tensor$"
+  inside:
+    kind: decorated_definition
+    stopBy: end
+    has:
+      kind: decorator
+      regex: "@(cutlass\\.)?cute\\.kernel"
+---
+id: KC401
+language: python
+severity: error
+message: "Host-device communication or sync (.synchronize/.item/.tolist/.cpu/.numpy/.cuda/.to/cudaMemcpy) is forbidden on GPU/launch paths unless exempted with @allow_host_comm(reason=\"...\")."
+rule:
+  any:
+    - pattern: synchronize($$$)
+    - pattern: $OBJ.synchronize($$$)
+    - pattern: cudaDeviceSynchronize($$$)
+    - pattern: cudaStreamSynchronize($$$)
+    - pattern: cudaMemcpy($$$)
+    - pattern: cudaMemcpyAsync($$$)
+    - pattern: cuMemcpyDtoH($$$)
+    - pattern: cuMemcpyHtoD($$$)
+    - pattern: $OBJ.item()
+    - pattern: $OBJ.tolist()
+    - pattern: $OBJ.cpu()
+    - pattern: $OBJ.numpy()
+    - pattern: $OBJ.cuda($$$)
+    - pattern: $OBJ.to("cpu")
+    - pattern: $OBJ.to("cuda")
+    - pattern: $OBJ.to(device="cpu")
+    - pattern: $OBJ.to(device="cuda")
+    - pattern: $OBJ.__dlpack__($$$)
+    - pattern: $OBJ.__dlpack_device__()
+    - pattern: print($$$)
+    - pattern: bool($$$)
+    - pattern: str($$$)
+    - pattern: repr($$$)
+  all:
+    - any:
+        - inside:
+            kind: function_definition
+            stopBy: end
+            has:
+              field: name
+              regex: "^launch(_|$)"
+        - inside:
+            kind: decorated_definition
+            stopBy: end
+            has:
+              kind: decorator
+              regex: "@(cutlass\\.)?cute\\.(kernel|jit)"
+        - inside:
+            kind: class_definition
+            stopBy: end
+            has:
+              kind: argument_list
+              regex: "(CuteKernel|KernelComponent|KernelWorkspace|SmemWorkspace)"
+    - not:
+        any:
+          - inside:
+              kind: decorated_definition
+              stopBy: end
+              has:
+                kind: decorator
+                regex: "@([A-Za-z0-9_.]+\\.)?allow_host_comm\\("
+          - inside:
+              kind: with_statement
+              stopBy: end
+              has:
+                kind: with_clause
+                regex: "allow_host_comm\\("
+---
+id: KC401-no-exempt-in-gpu
+language: python
+severity: error
+message: "allow_host_comm() is forbidden inside launch() / @cute.jit / @cute.kernel (CUDA Graph capture path)."
+rule:
+  pattern: allow_host_comm($$$)
+  any:
+    - inside:
+        kind: function_definition
+        stopBy: end
+        has:
+          field: name
+          regex: "^launch(_|$)"
+    - inside:
+        kind: decorated_definition
+        stopBy: end
+        has:
+          kind: decorator
+          regex: "@(cutlass\\.)?cute\\.(kernel|jit)"
+---
+id: KC506
+language: python
+severity: error
+message: "Do not call cute.compile() directly inside launch(); use AotCompiler."
+rule:
+  any:
+    - pattern: cute.compile($$$)
+    - pattern: cutlass.cute.compile($$$)
+  inside:
+    kind: function_definition
+    stopBy: end
+    has:
+      field: name
+      regex: "^launch(_|$)"
+---
+id: KC504-weak-view
+language: python
+severity: error
+message: "Weak capability view with [Any] is forbidden; use concrete kCuteDSL.types markers (e.g. GMemRead[F32])."
+rule:
+  any:
+    - kind: generic_type
+    - kind: subscript
+  regex: "^(GMemRead|GMemWrite|GMemReadWrite|GMemAtomicWrite|SMemProducer|SMemConsumer|SMemReadView|RMemAccum)\\[Any\\]$"
+---
+id: KC504-weak-param
+language: python
+severity: error
+message: "Parameter typed ': Any' inside launch/@cute.jit/@cute.kernel is forbidden; use CuteTensorLike, CuteStreamLike, or typed capability views."
+rule:
+  kind: typed_parameter
+  all:
+    - regex: ":\\s*Any$"
+    - not:
+        regex: "^\\*"
+  any:
+    - inside:
+        kind: function_definition
+        stopBy: end
+        has:
+          field: name
+          regex: "^launch(_|$)"
+    - inside:
+        kind: decorated_definition
+        stopBy: end
+        has:
+          kind: decorator
+          regex: "@(cutlass\\.)?cute\\.(kernel|jit)"
+    - regex: "^stream\\s*:\\s*Any$"
+---
+id: KA202-cast
+language: python
+severity: error
+message: "Type-system bypass via typing.cast(...) is forbidden."
+rule:
+  any:
+    - pattern: cast($T, $VAL)
+    - pattern: typing.cast($T, $VAL)
+---
+id: KC101
+language: python
+severity: error
+message: "Direct access to private backing field (._raw/._tensor/._ptr/._handle/._stages/._compiled_fn/._graph) outside owning class is forbidden."
+rule:
+  kind: attribute
+  all:
+    - has:
+        field: attribute
+        regex: "^(_raw|_tensor|_ptr|_handle|_stages|_compiled_fn|_graph)$"
+    - has:
+        field: object
+        not:
+          regex: "^(self|cls)$"
+---
+id: KC501
+language: python
+severity: error
+message: "Free-standing @cute.kernel / @cute.jit is forbidden unless explicitly declared with @common_kernel (or placed inside CuteKernel / KernelComponent)."
+rule:
+  kind: decorated_definition
+  all:
+    - has:
+        kind: decorator
+        regex: "@(cutlass\\.)?cute\\.(kernel|jit)"
+    - not:
+        has:
+          kind: decorator
+          regex: "@([A-Za-z0-9_.]+\\.)?common_kernel\\b"
+  inside:
+    kind: module
+---
+id: KC508
+language: python
+severity: error
+message: "Workspace methods must not contain compute loops; move compute to KernelComponent."
+rule:
+  any:
+    - kind: for_statement
+    - kind: while_statement
+  inside:
+    kind: function_definition
+    stopBy: end
+    has:
+      field: name
+      not:
+        regex: "^__.*__$"
+    inside:
+      kind: class_definition
+      stopBy: end
+      has:
+        field: name
+        regex: "Workspace$"
+        not:
+          regex: "^(Kernel|Smem)Workspace$"
+---
+id: KA202-bare-noqa
+language: python
+severity: error
+message: "Bare '# noqa' without specific rule code(s) is forbidden."
+rule:
+  kind: comment
+  all:
+    - regex: "#\\s*noqa\\b"
+    - not:
+        regex: "#\\s*noqa\\s*:\\s*[A-Za-z0-9_,\\s-]+"
+---
+id: KA202-bare-type-ignore
+language: python
+severity: error
+message: "Bare '# type: ignore' without specific [error-code] is forbidden."
+rule:
+  kind: comment
+  all:
+    - regex: "#\\s*type\\s*:\\s*ignore\\b"
+    - not:
+        regex: "#\\s*type\\s*:\\s*ignore\\s*\\[[^\\]]+\\]"
+---
+id: KA202-bare-pyright-ignore
+language: python
+severity: error
+message: "Bare '# pyright: ignore' without specific [rule-code] is forbidden."
+rule:
+  kind: comment
+  all:
+    - regex: "#\\s*pyright\\s*:\\s*ignore\\b"
+    - not:
+        regex: "#\\s*pyright\\s*:\\s*ignore\\s*\\[[^\\]]+\\]"
+---
+id: KA202-reflection
+language: python
+severity: error
+message: "Reflection mutation hack (object.__setattr__/setattr/delattr/__dict__) inside locked OOP class is forbidden."
+rule:
+  any:
+    - pattern: object.__setattr__($$$)
+    - pattern: setattr($$$)
+    - pattern: delattr($$$)
+    - pattern: $OBJ.__dict__[$K] = $V
+  inside:
+    kind: function_definition
+    stopBy: end
+    has:
+      field: name
+      not:
+        regex: "^__setattr__$"
+    inside:
+      kind: class_definition
+      stopBy: end
+      has:
+        kind: argument_list
+        regex: "(CuteKernel|KernelWorkspace|SmemWorkspace|KernelComponent|KernelSpec)"
+---
+id: KA102-health
+language: python
+severity: error
+message: "Hypothesis suppress_health_check hides generator issues."
+rule:
+  kind: keyword_argument
+  has:
+    field: name
+    regex: "^suppress_health_check$"
+  inside:
+    kind: call
+    stopBy: end
+    has:
+      field: function
+      regex: "(^|\\.)settings$"
+---
+id: KA104-skip
+language: python
+severity: error
+message: "Direct pytest.skip() or @pytest.mark.skip/@pytest.mark.xfail bypasses test verification."
+rule:
+  any:
+    - pattern: pytest.skip($$$)
+    - kind: decorator
+      regex: "@pytest\\.mark\\.(skip|xfail)\\b"
+---
+id: KA105-import-pass
+language: python
+severity: error
+message: "Silent 'except ImportError: pass' fallback is forbidden; fail closed with an explicit error."
+rule:
+  kind: except_clause
+  all:
+    - has:
+        kind: identifier
+        regex: "^(ImportError|ModuleNotFoundError)$"
+    - has:
+        kind: block
+        has:
+          kind: pass_statement
+---
+id: KA405-host-comm
+language: python
+severity: error
+ignores:
+  - "**/tests/**"
+  - "**/test_*.py"
+message: "Host-device communication (.cpu/.numpy/.item/.tolist/.synchronize/cudaMemcpy) is forbidden in sealed/GPU modules unless explicitly scoped with allow_host_comm(reason=\"...\")."
+rule:
+  any:
+    - pattern: $OBJ.cpu()
+    - pattern: $OBJ.numpy()
+    - pattern: $OBJ.item()
+    - pattern: $OBJ.tolist()
+    - pattern: $OBJ.synchronize($$$)
+    - pattern: cudaDeviceSynchronize($$$)
+    - pattern: cudaStreamSynchronize($$$)
+    - pattern: cudaMemcpy($$$)
+    - pattern: cudaMemcpyAsync($$$)
+    - pattern: cuMemcpyDtoH($$$)
+    - pattern: cuMemcpyHtoD($$$)
+    - pattern: $OBJ.to("cpu")
+    - pattern: $OBJ.to("cuda")
+    - pattern: $OBJ.to(device="cpu")
+    - pattern: $OBJ.to(device="cuda")
+  not:
+    any:
+      - inside:
+          kind: decorated_definition
+          stopBy: end
+          has:
+            kind: decorator
+            regex: "@([A-Za-z0-9_.]+\\.)?allow_host_comm\\("
+      - inside:
+          kind: with_statement
+          stopBy: end
+          has:
+            kind: with_clause
+            regex: "allow_host_comm\\("

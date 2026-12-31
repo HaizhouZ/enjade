@@ -3,11 +3,14 @@ from pathlib import Path
 
 import cuda.bindings.driver as cuda
 import numpy as np
+import numpy.typing as npt
+import pytest
 
-from enjade.aot.dispatch import programs
-from enjade.common import runtime as gpu
-from enjade.common.fields import Field
-from enjade.contact.global_ccd import bind_sweeps
+import enjade as ej
+from enjade.backend import runtime as gpu
+from enjade.backend.aot.dispatch import programs
+from enjade.core.fields.spec import Field
+from enjade.interactions.contact.global_ccd import bind_sweeps
 
 
 def _check_global_ccd():
@@ -149,10 +152,46 @@ def _check_global_ccd():
     factors = gpu.ones((worlds, 4))
     bodies = gpu.ones((worlds, 1))
     counts = gpu.zeros((worlds, 8), dtype="int64")
-    bind_sweeps(*inputs, alpha, factors, bodies, counts, 0.0005)()
-    expected = np.array([0.4995, 0.4995, 0.4995, 1.0, 1.0, 0.4995, 0.3996, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0])
-    np.testing.assert_allclose(factors.numpy(), np.tile(expected[:, None], (1, 4)), atol=2e-7)
-    np.testing.assert_allclose(bodies.numpy()[:, 0], expected, atol=2e-7)
+    bind_sweeps(
+        inputs[0],
+        inputs[1],
+        inputs[2],
+        inputs[3],
+        inputs[4],
+        inputs[5],
+        inputs[6],
+        alpha,
+        factors,
+        bodies,
+        counts,
+        0.0005,
+    )()
+    expected = np.array(
+        [
+            0.4995,
+            0.4995,
+            0.4995,
+            1.0,
+            1.0,
+            0.4995,
+            0.3996,
+            1.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+        ]
+    )
+    np.testing.assert_allclose(
+        factors.numpy(expected=np.float32),
+        np.tile(expected[:, None], (1, 4)),
+        atol=2e-7,
+    )
+    np.testing.assert_allclose(
+        bodies.numpy(expected=np.float32)[:, 0], expected, atol=2e-7
+    )
 
 
 def test_global_ccd():
@@ -161,20 +200,18 @@ def test_global_ccd():
 
 def test_separating_plane():
     cases = json.loads(
-        (Path(__file__).parents[1] / "experiments/body/fixtures/dat-lock-primitives.json").read_text()
+        (
+            Path(__file__).parents[1]
+            / "experiments/body/fixtures/dat-lock-primitives.json"
+        ).read_text()
     )["cases"]
-    data = dict(
-        positions=np.array([c["points"] for c in cases], np.float32).reshape(-1, 3),
-        pairs=np.column_stack(
-            [
-                np.array([c["kind"] for c in cases]),
-                np.arange(4 * len(cases)).reshape(-1, 4),
-            ]
-        ).astype(np.int32),
-        geom=np.array([c["old_normal"] for c in cases], np.float32),
-    )
-    count = len(data["pairs"])
-    n = len(data["positions"])
+    data_positions = np.array([c["points"] for c in cases], np.float32).reshape(-1, 3)
+    data_pairs = np.column_stack(
+        [np.array([c["kind"] for c in cases]), np.arange(4 * len(cases)).reshape(-1, 4)]
+    ).astype(np.int32)
+    data_geom = np.array([c["old_normal"] for c in cases], np.float32)
+    count = len(data_pairs)
+    n = len(data_positions)
     tri_start = 128
     edge_start = tri_start + 3 * count
     body_start = edge_start + 8 * count
@@ -192,24 +229,37 @@ def test_separating_plane():
     I[Field.dat_gamma] = 4 * n
     I[Field.length_scale] = 4 * n + 1
     I[Field.dat_eps] = 4 * n + 2
-    queue_items = []
-    for row, (kind, a, b, c, d) in enumerate(data["pairs"]):
+    queue_items: list[tuple[int, int, int]] = []
+    for row, pair in enumerate(data_pairs):
+        kind, a, b, c, d = (int(value) for value in pair)
         if kind == 0:
             I[tri_start + 3 * row : tri_start + 3 * row + 3] = (b, c, d)
             queue_items.append((int(kind), int(a), row))
         else:
-            I[edge_start + 8 * row : edge_start + 8 * row + 8] = (-1, -1, a, b, -1, -1, c, d)
+            I[edge_start + 8 * row : edge_start + 8 * row + 8] = (
+                -1,
+                -1,
+                a,
+                b,
+                -1,
+                -1,
+                c,
+                d,
+            )
             queue_items.append((int(kind), 2 * row, 2 * row + 1))
     F = np.r_[
-        data["positions"].ravel(), np.zeros(n, np.float32), np.float32(0.85), np.float32(1), np.float32(1e-6)
+        data_positions.ravel(),
+        np.zeros(n, np.float32),
+        np.float32(0.85),
+        np.float32(1),
+        np.float32(1e-6),
     ].astype(np.float32)
     integers, scalars = gpu.tensor(I[None]), gpu.tensor(F[None])
-    positions = gpu.tensor(data["positions"][None])
+    positions = gpu.tensor(data_positions[None])
     anchor = gpu.zeros((1, n, 12))
     curve = gpu.zeros((1, n, 5))
     motion = gpu.zeros((1, n, 12))
     displacement = gpu.zeros((1, n, 3))
-    factors = gpu.ones((1, n))
     settings = gpu.zeros((1, 2))
     settings[:, 1] = 1e3
     geometry = gpu.zeros((1, count, 10))
@@ -221,7 +271,7 @@ def test_separating_plane():
     queue = gpu.zeros((1, 1, 2), dtype="int32")
     sizes = gpu.zeros((1, 2), dtype="int32")
     search_motion = gpu.zeros((1, n))
-    scan = programs().contact.dat_refine.scan_geometry
+    scan = programs().solver.hybrid_dat.scan.kernel.scan_geometry
     for kind, left, right in queue_items:
         sizes.zero_()
         sizes[:, kind] = 1
@@ -231,21 +281,20 @@ def test_separating_plane():
             curve.as_cute(),
             motion.as_cute(),
             active.as_cute(),
-            active_count.as_cute(),
             coefficients.as_cute(),
             geometry.as_cute(),
             integers.as_cute(),
             displacement.as_cute(),
-            factors.as_cute(),
             positions.as_cute(),
             scalars.as_cute(),
             settings.as_cute(),
-            status.as_cute(),
-            next_.as_cute(),
             previous.as_cute(),
             queue.as_cute(),
             sizes.as_cute(),
             search_motion.as_cute(),
+            active_count.as_cute(),
+            status.as_cute(),
+            next_.as_cute(),
             0,  # predict
             0,  # compact
             1,  # one warp scans the single queued pair
@@ -253,24 +302,26 @@ def test_separating_plane():
         )
     assert not status.numpy()[:, 2].any(), status.numpy()
     assert status.numpy()[0, 0] == count
-    geom = geometry.numpy()[0]
+    geom = np.take(geometry.numpy(expected=np.float32), 0, axis=0)
     positions = np.array([c["points"] for c in cases], np.float32).reshape(-1, 3)
     pair_indices = np.column_stack(
         (np.array([c["kind"] for c in cases]), np.arange(4 * count).reshape(-1, 4))
     ).astype(np.int32)
-    xyz = positions[pair_indices[:, 1:]].astype(float)
+    xyz = positions[pair_indices[:, 1:]].astype(np.float64)
     front = np.where(
-        data["pairs"][:, 0, None] == 0,
+        data_pairs[:, 0, None] == 0,
         np.arange(4)[None, :] == 0,
         np.arange(4)[None, :] < 2,
     )
 
-    def gap(normals):
+    def gap(normals: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
         p = np.sum(normals[:, None, :] * xyz, axis=2)
-        return np.min(np.where(front, p, np.inf), axis=1) - np.max(np.where(~front, p, -np.inf), axis=1)
+        return np.min(np.where(front, p, np.inf), axis=1) - np.max(
+            np.where(~front, p, -np.inf), axis=1
+        )
 
-    old = gap(data["geom"][:, :3].astype(float))
-    new = gap(geom[:, :3].astype(float))
+    old = gap(data_geom[:, :3].astype(np.float64))
+    new = gap(geom[:, :3].astype(np.float64))
     assert np.sum(old < -1e-7) > 0
     assert np.all(new[geom[:, 9] == 0] >= 0), new.min()
 
@@ -284,10 +335,22 @@ def test_global_ccd_interleaved_queues():
     layout[:, Field.surface_tri_indices] = header
     layout[:, Field.surface_edge_indices] = header + 3
     layout[:, header:] = [1, 2, 3, 0, 0, 4, 5, 0, 0, 6, 7]
-    pos = np.tile(np.array([
-        [0, 0, 1], [-1, -1, 0], [1, -1, 0], [0, 1, 0],
-        [-1, 0, 1], [1, 0, 1], [0, -1, 0], [0, 1, 0],
-    ], np.float32), (2, 1, 1))
+    pos = np.tile(
+        np.array(
+            [
+                [0, 0, 1],
+                [-1, -1, 0],
+                [1, -1, 0],
+                [0, 1, 0],
+                [-1, 0, 1],
+                [1, 0, 1],
+                [0, -1, 0],
+                [0, 1, 0],
+            ],
+            np.float32,
+        ),
+        (2, 1, 1),
+    )
     delta = np.zeros_like(pos)
     delta[:, 0, 2] = [-4, -2]
     delta[:, 4:6, 2] = [[-2], [-4]]
@@ -296,78 +359,142 @@ def test_global_ccd_interleaved_queues():
     queue[:, count - 1] = [0, 0]
     queue[:, count] = [0, 1]
     sizes = np.full((2, 2), count, np.int32)
-    args = [gpu.tensor(a) for a in (layout, np.zeros((2, 8), np.float32), pos, delta, queue, sizes)]
+    args = [
+        gpu.tensor(a)
+        for a in (layout, np.zeros((2, 8), np.float32), pos, delta, queue, sizes)
+    ]
     alpha, factors, bodies = gpu.ones((2, 3)), gpu.ones((2, 8)), gpu.ones((2, 1))
     counters = gpu.zeros((2, 8), dtype="int64")
-    sweep = bind_sweeps(*args, gpu.zeros((2, 0, 8)), alpha, factors, bodies, counters, 0.0005)
+    sweep = bind_sweeps(
+        args[0],
+        args[1],
+        args[2],
+        args[3],
+        args[4],
+        args[5],
+        gpu.zeros((2, 0, 8)),
+        alpha,
+        factors,
+        bodies,
+        counters,
+        0.0005,
+    )
     sweep()
-    np.testing.assert_allclose(alpha.numpy(), [[0.24975, 0.4995, 1], [0.4995, 0.24975, 1]], atol=2e-7)
-    np.testing.assert_allclose(factors.numpy(), 0.24975, atol=2e-7)
+    np.testing.assert_allclose(
+        alpha.numpy(expected=np.float32),
+        [[0.24975, 0.4995, 1], [0.4995, 0.24975, 1]],
+        atol=2e-7,
+    )
+    np.testing.assert_allclose(factors.numpy(expected=np.float32), 0.24975, atol=2e-7)
     np.testing.assert_array_equal(counters.numpy()[:, 3:6], [[1, 0, 0], [0, 1, 0]])
 
 
-def test_global_ccd_captured_mesh_search(tmp_path, monkeypatch):
+def test_global_ccd_captured_mesh_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from solver_helpers import cloth
+
     from enjade import Simulation, SimulationCfg, SolverSettings
-    from enjade.model.scene import cloth
-    from enjade.solver.runtime import SolverComparison
-    from enjade.aot.dispatch import artifact_directory, runtime_library
-    from enjade.contact.global_ccd import _accd_entry
+    from enjade.backend.aot.dispatch import artifact_directory, runtime_library
+    from enjade.execution.settings import SolverComparison
+    from enjade.interactions.contact.global_ccd import accd_entry
 
     # Only the native ACCD entry is installed here. The two CuTe kernels
     # must use the same selected library as the rest of the solver.
     support = tmp_path / "artifacts"
     support.mkdir()
-    (support / "libuipc_accd.so").symlink_to(artifact_directory().resolve() / "libuipc_accd.so")
-    (tmp_path / "pcg_artifacts").symlink_to(artifact_directory("pcg_artifacts").resolve())
+    (support / "libuipc_accd.so").symlink_to(
+        artifact_directory().resolve() / "libuipc_accd.so"
+    )
+    (tmp_path / "pcg_artifacts").symlink_to(
+        artifact_directory("pcg_artifacts").resolve()
+    )
     monkeypatch.setenv("VERTEX_KERNEL_LIBRARY", str(runtime_library().directory))
     monkeypatch.setenv("VERTEX_NATIVE_DIR", str(tmp_path))
-    _accd_entry.cache_clear()
+    accd_entry.cache_clear()
     model = cloth(9, size=0.4, height=0.1)
     model.contact.capacity = 4096
-    solver = SolverSettings(inner=10, linesearch=True, hybrid_dat_coordinates=None,
-                            comparison=SolverComparison(global_ccd=True),
-                            record_dat_stats=True, audit_contact_queues=True)
-    sim = Simulation(model, num_envs=2, cache_capacity=8192, cache_slack=0.001,
-                     cfg=SimulationCfg(dt=1 / 120, sweeps=5, solver=solver))
+    solver = SolverSettings(
+        inner=10,
+        linesearch=True,
+        hybrid_dat_coordinates=None,
+        comparison=SolverComparison(global_ccd=True),
+        record_dat_stats=True,
+        audit_contact_queues=True,
+    )
+    sim = Simulation(
+        model,
+        num_envs=2,
+        cache_capacity=8192,
+        cache_slack=0.001,
+        cfg=SimulationCfg(dt=1 / 120, sweeps=5, solver=solver),
+    )
     run = sim.capture_run(record=4)
     run.launch([2, 0]).result()
     result = run.launch([2, 4]).result()
     assert not result["error"]
     for i, info in enumerate(sim.execution_report()):
+        if "anchor" not in info:
+            raise KeyError("Expected anchor counters")
         assert info["anchor"]["checks"] == 4
         assert "terminal" not in info
-        assert sim.dat_report(i)["counts"][0]["calls"] == 20
+        report = sim.dat_report(i)
+        if "counts" not in report:
+            raise KeyError("Expected CCD counters")
+        assert report["counts"][0]["calls"] == 20
     sim.reset()
-    assert _accd_entry.cache_info().misses == 1
+    assert accd_entry.cache_info().misses == 1
 
 
 def test_accd_linear_motion_grid_search():
     from enjade import Simulation, SimulationCfg, SolverSettings
-    from enjade.model.mesh import grid
-    from enjade.model.scene import Model
-    from enjade.solver.runtime import SolverComparison
+    from enjade.core.layout.mesh import grid
+    from enjade.execution.settings import SolverComparison
 
     # Move a small patch across a stationary sheet. The grid reads packed
     # (dx, dy, dz, bend) while native traversal uses the declared strides.
     a, fa = grid((-0.16, -0.16, 0.2), 33, 0.32, alternating=False)
     b, fb = grid((-0.014, -0.014, 0.2016), 4, 0.03, alternating=False)
     q = np.vstack((a.numpy(), b.numpy()))
-    model = Model.mesh(q, np.vstack((fa.numpy(), fb.numpy() + len(a))), collision_thickness=0.0005)
+    model = ej.SceneCfg(
+        fem=ej.MeshCfg(
+            positions=q,
+            triangles=np.vstack((fa.numpy(), fb.numpy() + len(a))),
+            collision_thickness=0.0005,
+        )
+    ).to_model()
     model.contact.capacity = 65536
-    solver = SolverSettings(inner=10, linesearch=True, hybrid_dat_coordinates=None,
-                            comparison=SolverComparison(global_ccd=True), audit_contact_queues=True)
-    sim = Simulation(model, cache_capacity=65536, cache_slack=0.0002,
-                     cfg=SimulationCfg(dt=1 / 120, sweeps=5, gravity=(0, 0, 0), solver=solver))
+    solver = SolverSettings(
+        inner=10,
+        linesearch=True,
+        hybrid_dat_coordinates=None,
+        comparison=SolverComparison(global_ccd=True),
+        audit_contact_queues=True,
+    )
+    sim = Simulation(
+        model,
+        cache_capacity=65536,
+        cache_slack=0.0002,
+        cfg=SimulationCfg(dt=1 / 120, sweeps=5, gravity=(0, 0, 0), solver=solver),
+    )
     sim.enable_graph()
     v = np.zeros_like(q)
-    v[len(a):, 0] = 0.1
-    v[len(a):, 2] = -0.04
+    v[len(a) :, 0] = 0.1
+    v[len(a) :, 2] = -0.04
     sim.world.set_kinematics(q, v)
     sim.step()
     (info,) = sim.execution_report()
+    if (
+        "route" not in info
+        or "anchor_keys" not in info
+        or "incremental_keys" not in info
+    ):
+        raise KeyError("Expected grid counters")
     assert info["route"] == "guarded-grid"
-    for key in ("anchor_keys", "incremental_keys"):
-        assert all(n == ref > 0 and errors == 0 for n, ref, errors in info[key])
+    for rows in (info["anchor_keys"], info["incremental_keys"]):
+        assert all(n == ref > 0 and errors == 0 for n, ref, errors in rows)
+    if sim.world.contact_schedule is None:
+        raise ValueError("Expected contact schedule")
     motion = sim.world.contact_schedule.stages["anchor"].d.search_delta.numpy()
     assert motion.shape == (1, len(q), 4)
     np.testing.assert_array_equal(motion[..., 3], 0.0)

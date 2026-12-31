@@ -10,10 +10,17 @@ import numpy as np
 from stflip_suite import aot_hashes
 import water_impact as impact
 
-from enjade import ContactSettings, Model, Simulation, SimulationCfg, SolverSettings
-from enjade.common import runtime as gpu
-from enjade.model.trajectory import KinematicJointTrajectory
-from enjade.solver.stflip import STFLIP, STFLIPSettings
+from enjade import (
+    ContactSettings,
+    STFLIPCfg,
+    STFLIPSettings,
+    SceneCfg,
+    Simulation,
+    SimulationCfg,
+    SolverSettings,
+)
+from enjade.backend import runtime as gpu
+from enjade.execution.trajectory import KinematicJointTrajectory
 
 
 def pour(out, dt):
@@ -26,22 +33,12 @@ def pour(out, dt):
     t = np.arange(frames + 1) * dt * 60
     keys = np.stack([np.interp(t, np.arange(len(refs)), a) for a in refs.T], axis=1)
     controller = KinematicJointTrajectory(keys, steps_per_key=1)
-    model = Model.mesh(
-        [],
-        bodies=bodies,
-        joints=bridge,
+    model = SceneCfg(
         contact=ContactSettings(
-            radius=0.0005,
-            margin=0.003,
-            stiffness=1e4,
-            beta=1e5,
-            friction=0.1,
-            damping=0,
-            capacity=32768,
+            radius=0.0005, margin=0.003, friction=0.1, damping=0, capacity=32768
         ),
-    )
-    sim = Simulation(
-        model, cfg=SimulationCfg(dt=dt, sweeps=8, solver=SolverSettings(inner=5))
+        obstacles=bodies,
+        joints=bridge,
     )
     meta.update(
         case="pour",
@@ -56,16 +53,16 @@ def pour(out, dt):
     out.mkdir(parents=True, exist_ok=False)
     np.save(out / "controls.npy", keys)
     save_scene_inputs(out, meta, bodies)
-    return p, sim, controller, meta
+    return p, model, controller, meta
 
 
 def run(out, case, engine, hz, args):
     if engine not in ("st", "flip"):
         raise ValueError("Choose st or flip")
     dt = 1 / hz
-    sim = controller = None
+    scene, controller = SceneCfg(), None
     if case == "pour":
-        p, sim, controller, meta = pour(out, dt)
+        p, scene, controller, meta = pour(out, dt)
         v = np.zeros_like(p)
     else:
         p, v, meta = impact.setup(case, True)
@@ -100,9 +97,12 @@ def run(out, case, engine, hz, args):
         contact_angle=args.angle,
         hysteresis=args.hysteresis,
         air_density=args.air_density,
-        coupling_iterations=args.coupling if sim is not None else 1,
+        coupling_iterations=args.coupling if controller is not None else 1,
     )
-    m = STFLIP(p, v, cfg, simulation=sim, controller=controller)
+    scene.fluids = {"water": STFLIPCfg(positions=p, velocities=v, settings=cfg)}
+    sim = Simulation(scene, cfg=SimulationCfg(dt=dt, sweeps=8, solver=SolverSettings(inner=5)))
+    m = sim.flow
+    run = sim.capture_run(controller=controller) if controller is not None else None
     meta["settings"] = asdict(cfg)
     meta.update(step_hz=hz, engine=engine, particles=len(p), aot=aot_hashes())
     (out / "run.json").write_text(json.dumps(meta, indent=2))
@@ -115,7 +115,10 @@ def run(out, case, engine, hz, args):
         if k:
             start = perf_counter()
             try:
-                m.step()
+                if run is None:
+                    sim.step()
+                else:
+                    run.launch(1).result()
                 stats.append(m.check())
                 if case not in ("pour", "dam"):
                     inlet(k)
@@ -166,8 +169,8 @@ def run(out, case, engine, hz, args):
         )
     elif case == "pour":
         from franka_pour import contained
-        from enjade.common.particle_diagnostics import components
-        from enjade.model.body_model import rotation
+        from enjade.core.particle_diagnostics import components
+        from enjade.core.layout.body_model import rotation
 
         for prefix, points in [("", q), ("raw_", np.asarray(raw))]:
             for name, id in [("source", 10), ("receiver", 11)]:

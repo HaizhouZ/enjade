@@ -1,44 +1,46 @@
 """Whole-primitive final DAT bounds independent of the surface triangulation."""
 
-from types import SimpleNamespace
-
 import cutlass
 import numpy as np
 import pytest
+from numpy.typing import NDArray
 
-from enjade.common import runtime as gpu
-from enjade.contact.dat_joint import bind_program
-from enjade.model.body_model import BodyModel
-from enjade.model.primitive import Primitive
-from enjade.solver._hybrid_dat.analytic import (
-    ROWS_PER_SHAPE,
-    _motion_shapes,
-    pack_spatial,
+from enjade.backend import runtime as gpu
+from enjade.backend.aot.dispatch import solver_kernels
+from enjade.core.layout.body_model import BodyModel
+from enjade.core.layout.primitive import Primitive
+from enjade.execution.settings import SolverComparison, SolverSettings
+from enjade.solver.hybrid_dat.admission.spec import ROWS_PER_SHAPE
+from enjade.solver.hybrid_dat.analytic import (
+    motion_shapes,
 )
-from enjade.solver.runtime import SolverComparison, SolverSettings
+from enjade.solver.hybrid_dat.dat_joint import RowLaunch
 
 
 def test_primitive_motion_scope():
     with pytest.raises(ValueError, match="spatial"):
         SolverSettings(
             hybrid_dat_coordinates="unit",
-            comparison=SolverComparison(analytic_motion_bounds=True, analytic_scalar_final=True),
+            comparison=SolverComparison(
+                analytic_motion_bounds=True, analytic_scalar_final=True
+            ),
         )
     body = BodyModel(
-        primitives=[Primitive.capsule(0.1, 0.5), Primitive.sphere(0.1)],
-        triangles=[], mass=1., inertia=np.eye(3),
-        points=[[0, 0, 0.6]],
+        primitives=(Primitive.capsule(0.1, 0.5), Primitive.sphere(0.1)),
+        triangles=np.empty((0, 3), np.int32),
+        mass=1.0,
+        inertia=np.eye(3),
+        points=np.array([[0, 0, 0.6]], np.float32),
     )
-    model = SimpleNamespace(bodies=[body])
-    shapes, owners = _motion_shapes(model)
+    shapes, owners = motion_shapes([body])
     assert owners == [0, 0]
     np.testing.assert_allclose(np.array(shapes)[:, 4:], [[0, 0, 0.5], [0, 0, 0]])
     body.points[0] = [0.2, 0, 0]
     with pytest.raises(ValueError, match="outside"):
-        _motion_shapes(model)
+        motion_shapes([body])
 
 
-def motion_inequalities(dx, modes, half_axis):
+def motion_inequalities(dx: float, modes: NDArray[np.float64], half_axis: list[float]):
     q = gpu.tensor(np.zeros(12, np.float32))
     shape = gpu.tensor(np.array([0.0, 0.0, 0.0, 0.125, *half_axis], np.float64))
     owner = gpu.zeros(1, dtype="int32")
@@ -50,8 +52,8 @@ def motion_inequalities(dx, modes, half_axis):
     trial[0] = dx
     trial[3:] = modes.sum(0).T.ravel()
     ties = gpu.zeros(1, dtype="int32")
-    kernel = bind_program(
-        pack_spatial,
+    kernel = RowLaunch(
+        solver_kernels().hybrid_dat.admission.kernel.pack_spatial,
         q,
         gpu.tensor(trial),
         gpu.tensor(modes.ravel()),
@@ -73,15 +75,14 @@ def motion_inequalities(dx, modes, half_axis):
         blocks=1,
     )
     kernel()
-    A = vals.numpy().reshape(14, ROWS_PER_SHAPE).T
-    h = bounds.numpy()
-    assert not A[:, 7:].any()
-    A = A[:, :7]
-    return A, h, int(ties.numpy()[0])
+    rows = vals.numpy(expected=np.float64).reshape(14, ROWS_PER_SHAPE).T
+    h = bounds.numpy(expected=np.float64)
+    assert not rows[:, 7:].any()
+    return rows[:, :7], h, int(ties.numpy(expected=np.int32)[0])
 
 
 @pytest.mark.parametrize("half_axis", [[0, 0, 0], [0, 0.24, 0.32]])
-def test_support_rows(half_axis):
+def test_support_rows(half_axis: list[float]):
     # A rotation about +z makes the x displacement depend on the entire y extent.
     # Include both signs, a stationary axis and a trial that reverses inside the solid.
     modes = np.zeros((4, 3, 3))

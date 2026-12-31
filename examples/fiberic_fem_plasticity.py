@@ -10,9 +10,12 @@ from time import perf_counter
 import numpy as np
 
 from enjade import (
+    FiberRodCfg,
     FibericFEM,
+    PlaneCfg,
     Plasticity,
     RodMaterial,
+    SceneCfg,
     Simulation,
     SimulationCfg,
     SolverSettings,
@@ -27,19 +30,24 @@ def run(output, plastic):
         sweeps=5,
         solver=SolverSettings(inner=5, hybrid_dat_coordinates="unit"),
     )
-    rope = RodMaterial().create_model(
-        np.linspace([0, 0, 0.25], [0.2, 0, 0.25], 12),
-        pinned=[0],
-        plasticity=law,
-        planes=[[0, 0, 1, 0]],
-    )
-    carton = FibericFEM().box(
-        [0.15, 0.15, 0.12],
-        origin=[0, 0, 0.03],
-        planes=[[0, 0, 1, 0]],
-        plasticity=law,
+    rope = SceneCfg(
+        fem=FiberRodCfg(
+            material=RodMaterial(),
+            centerline=np.linspace([0, 0, 0.25], [0.2, 0, 0.25], 12),
+            pinned=[0],
+            plasticity=law,
+        ),
+        planes={"floor": PlaneCfg()},
+    ).to_model()
+    carton = SceneCfg(
+        fem=FibericFEM().box(
+            [0.15, 0.15, 0.12],
+            origin=[0, 0, 0.03],
+            plasticity=law,
+        ),
+        planes={"floor": PlaneCfg()},
         name="carton",
-    )
+    ).to_model()
     root = Path(__file__).resolve().parents[1] / "build/native"
     report = {
         "aot": {

@@ -20,8 +20,8 @@ from PIL import Image, ImageDraw
 import trimesh
 
 from render_grasp_iterations import font
-from enjade.model.body_model import rotation
-from enjade.model.robot import load_urdf
+from enjade.core.layout.body_model import rotation
+from enjade.api.robot import load_urdf
 
 
 def main():

@@ -9,8 +9,8 @@ import sys
 sys.path[:0] = ["src", "scripts"]
 import numpy as np
 from PIL import Image, ImageDraw
-from enjade.model.scene import Model
-from enjade.model.body_model import rotation
+from enjade.api.model import Model
+from enjade.core.layout.body_model import rotation
 from render_grasp_iterations import font
 
 

@@ -1,24 +1,33 @@
 """Static contract tests. Each expected error becomes a failure if mypy stops rejecting it."""
-from collections.abc import Callable
-from typing import assert_type
 
-from mypy_extensions import Arg
+from typing import Protocol, assert_type
 
-from enjade.common import runtime as gpu
-from enjade.common.state import Lifetime, StateRecord, binding_change, validate_layout
-from enjade.model.cohesion import BondedSheets
-from enjade.solver._schedule.contracts import (
+from enjade.api.simulation import Simulation
+from enjade.api.world import World
+from enjade.backend import runtime as gpu
+from enjade.core.capabilities import (
+    ContactStages,
+    FluidBoundary,
     FluidMotion,
     GridTransfer,
+    JointStages,
+    RigidStages,
     RodMotion,
+    SearchLayout,
     SolidFrame,
 )
-from enjade.solver.dual_state_step import DualStateSolve
-from enjade.solver.pcg_step import PCGAlgo, ResidentOperands
-from enjade.solver.rod import RodState
-from enjade.solver.runtime import Simulation
-from enjade.solver.stflip import FlowState
-from enjade.solver.world import World
+from enjade.core.state import Lifetime, StateRecord, binding_change, validate_layout
+from enjade.domains.fem.rod import RodState
+from enjade.domains.fluid.stflip import FlowState
+from enjade.domains.rigid.rigid import RigidBodySystemAlgo
+from enjade.execution.dual_state_step import DualStateSolve
+from enjade.interactions.contact.runtime import ContactAlgo
+from enjade.interactions.joint.joint_state import JointAlgo
+from enjade.solver.pcg.pcg_step import PCGAlgo, ResidentOperands
+
+
+class BindResident(Protocol):
+    def __call__(self, operands: ResidentOperands) -> None: ...
 
 
 class MaterialSolver(RodState, PCGAlgo):  # type: ignore[misc]
@@ -89,11 +98,11 @@ def check() -> None:
     validate_layout(Counter(), Lifetime.SOLVER)  # type: ignore[arg-type]
 
 
-def check_bound_materials(world: World, solver: DualStateSolve) -> None:
+def check_bound_materials(world: World[gpu.Tensor], solver: DualStateSolve) -> None:
     # Check actual slot types, including replacements, without constructing a GPU world.
     _rod: RodMotion | None = world.rod
     _flow: FluidMotion | None = world.flow
-    _grid: GridTransfer | None = solver._mpm
+    _grid: GridTransfer | None = solver.mpm_assembly
 
 
 def check_pcg_boundary(solver: DualStateSolve) -> None:
@@ -105,12 +114,28 @@ def check_pcg_boundary(solver: DualStateSolve) -> None:
     solver.pcg._submit_solve()  # type: ignore[attr-defined]
 
 
-def check_slots(world: World, rod: RodState, flow: FlowState, bond: BondedSheets) -> None:
+def check_slots(
+    world: World[gpu.Tensor], rod: RodState, flow: FlowState, rod_solver: PCGAlgo
+) -> None:
     assert_type(world.rod, RodState | None)
     assert_type(world.flow, FlowState | None)
-    assert_type(world.bonds, BondedSheets | None)
-    assert_type(rod.world, World[gpu.Tensor] | None)
-    assert_type(flow.world, World[gpu.Tensor] | None)
-    assert_type(flow.rod, RodState | None)
-    assert_type(bond.bound, World[gpu.Tensor] | None)
-    assert_type(PCGAlgo.bind_resident, Callable[[Arg(PCGAlgo, "self"), Arg(ResidentOperands, "operands")], None])
+    from enjade.core.contracts import SampleProvider
+
+    _rod_samples: SampleProvider = rod
+    _fluid_samples: SampleProvider = flow
+    _ = rod.world  # type: ignore[attr-defined]
+    _ = flow.world  # type: ignore[attr-defined]
+    _binder: BindResident = rod_solver.bind_resident
+
+
+def check_owners(
+    world: World[gpu.Tensor],
+    body: RigidBodySystemAlgo,
+    contact: ContactAlgo,
+    joint: JointAlgo,
+) -> None:
+    _boundary: FluidBoundary = world
+    _search: SearchLayout = world
+    _body: RigidStages = body
+    _contact: ContactStages = contact
+    _joint: JointStages = joint

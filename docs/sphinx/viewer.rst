@@ -50,7 +50,7 @@ Call ``update()`` from your application loop to process queued controls.
 
 .. code-block:: python
 
-   from enjade.common.viewer import Viewer
+   from enjade.api.viewer import Viewer
 
    with Viewer(sim) as viewer:
        viewer.set_running(True)

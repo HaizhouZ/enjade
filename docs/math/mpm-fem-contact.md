@@ -18,7 +18,7 @@ and body coordinates join this system with their own inertia and forces.
 
 ## Eliminate dependent samples
 
-For particle samples and skins with continuous embedding, order the fractional cell coordinates as
+For each particle sample, order the fractional cell coordinates as
 $a\ge b\ge c$ and use the corresponding axis permutation $i,j,k$.
 From the low cell corner $o$ the four nodes and weights are
 
@@ -37,20 +37,6 @@ Because $\sum_i B_{si} x_i=y_s^0$, distributing $f_s$ gives
 $\sum_i x_i\times(B_{si} f_s)=y_s^0\times f_s$. This exact moment arm
 is required for particle advection. Projecting the sample onto a grid
 face would discard its normal offset in this identity.
-
-For the default closed-skin embedding, choose the nearest
-grid plane to each collision sample. Ties prefer the
-first axis in $x,y,z$ order. The two remaining coordinates select a face.
-For face fractions $a,b$, the four corner weights are
-
-$$
-B_s=((1-a)(1-b),(1-a)b,a(1-b),ab).
-$$
-
-Hold the face and its weights fixed during the step. The sample position
-is $y_s^0+B_s u$ with the same interpolation in each component. Weights
-sum to one, so the map preserves translation and affine variation along
-the face. It retains the initial offset normal to the face.
 
 A sample has no independent inertia. For a contact force $f_s$,
 virtual work gives $\delta u^\top B^\top f_s=(B\delta u)^\top f_s$.
@@ -81,7 +67,7 @@ The terminal spatial LP uses the expanded columns. After either pass
 recompute sample motion from accepted nodal motion. Samples never
 receive an independent truncation.
 
-**Implementation.** See `model/mpm_solver.py` for embedding, `solver/mpm_assembly.py`
-for assembly, `solver/grid_product.py` for the matrix-free product and
-`model/mpm_step.py` for coupling. Numerical
+**Implementation.** See `domains/mpm/mpm_solver.py` for embedding, `domains/mpm/mpm_assembly.py`
+for assembly, `solver/pcg/grid_product.py` for the matrix-free product and
+`solver/assembly/mpm_step.py` for coupling. Numerical
 checks are in `tests/test_mpm_stable.py` and `tests/test_mpm_coupling.py`.

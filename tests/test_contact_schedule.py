@@ -1,55 +1,109 @@
-from types import SimpleNamespace
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+from enjade.backend import runtime as gpu
+from enjade.core.budget import MeshBudget
+from enjade.core.data import AssemblyData
+from enjade.domains.rigid.rigid import RigidBody6DAlgo
+from enjade.execution.runtime_dat import DATRefinementAlgo
+from enjade.interactions.contact.runtime import ContactAlgo, ContactRecoveryAlgo
+from enjade.interactions.joint.joint_state import JointAlgo
+from enjade.solver.pcg.pcg_step import PCGAlgo
+
+if TYPE_CHECKING:
+    from enjade.api.world import World
 
 import numpy as np
+import pytest
 
-from enjade.assembly.bsr.step import AssemblyAlgo
-from enjade.common.fields import Field
-from enjade.model.data import TransitionPhase
-from enjade.model.scene import Model
-from enjade.solver._schedule.assembly import AssemblyPlan
-from enjade.solver.dual_state_step import DualStateSolve
-from enjade.solver.runtime import Simulation, SimulationCfg
+import enjade as ej
+from enjade.api.simulation import Simulation, SimulationCfg
+from enjade.core.fields.spec import Field
+from enjade.core.layout.data import TransitionPhase
+from enjade.execution.dual_state_step import DualStateSolve, TrialLineSearchAlgo
+from enjade.execution.scheduler.assembly import AssemblyPlan
+from enjade.solver.assembly.bsr.step import AssemblyAlgo
 
 
-def _check_contact_schedule(bodies, mesh):
-    events = []
+class _BoundCall(gpu.BoundLaunch):
+    def __init__(self, call: Callable[[], None]) -> None:
+        self.call = call
 
-    def stage(name, *expected):
-        def call(*args):
+    def __call__(self) -> None:
+        self.call()
+
+
+class _LineSearch(TrialLineSearchAlgo):
+    def __init__(self, call: Callable[[], None]) -> None:
+        self.call = call
+
+    def __call__(self) -> None:
+        self.call()
+
+
+def _check_contact_schedule(bodies: bool, mesh: bool) -> None:
+    events: list[str] = []
+
+    def stage(name: str, *expected: object) -> Callable[..., None]:
+        def call(*args: object) -> None:
             assert args == expected
             events.append(name)
 
         return call
 
     assembly = AssemblyAlgo.__new__(AssemblyAlgo)
-    assembly.world = SimpleNamespace(mesh_budget=SimpleNamespace(overlap_bulk=True))
+    assembly.budget = MeshBudget(1, 128, 1)
     assembly.dynamic_pattern = mesh
     assembly.analytic_collision = True
     assembly.initial_dt = 0.02
-    assembly.data = SimpleNamespace(is_mpm=False, nt=1, tasks=1, soft=4, bodies=int(bodies))
-    for name in ("prefix", "columns", "references", "factors", "material", "publish", "bulk"):
+    assembly.data = AssemblyData[gpu.Tensor](
+        is_mpm=False, nt=1, tasks=1, soft=4, bodies=int(bodies)
+    )
+    for name in (
+        "prefix",
+        "columns",
+        "references",
+        "factors",
+        "material",
+        "publish",
+        "bulk",
+    ):
         setattr(assembly, "call_" + name, stage(name))
     assembly.call_contact = stage("contact", True, 0.02)
     assembly.call_body = stage("body", True)
     solve = DualStateSolve.__new__(DualStateSolve)
     solve.assembly = assembly
     solve.refinement = None
-    solve.dat = SimpleNamespace(empty_refresh=None)
-    solve.states = {TransitionPhase.TRIAL_BIND: (stage("trial_bind"),)}
+    solve.dat = DATRefinementAlgo.__new__(DATRefinementAlgo)
+    solve.dat.empty_refresh = None
+    solve.states = {TransitionPhase.TRIAL_BIND: (_BoundCall(stage("trial_bind")),)}
     assembly.refresh = (stage("support"),)
-    solve.pcg = SimpleNamespace(initialize=stage("pcg_initialize"))
-    solve.joint = SimpleNamespace(prepare=stage("joint_prepare"))
-    solve.body_transition = (
-        SimpleNamespace(call_bulk=stage("body_bulk"), initialize=stage("body_complete")) if bodies else None
-    )
-    solve.contact = SimpleNamespace(
-        geometry_calls=((stage("geometry"),),) * 2,
-        publication_calls=((stage("ids"),),) * 2 if mesh else ((), ()),
-        mesh_contacts=mesh,
-        area_enabled=True,
-        area_call=stage("area"),
-        response_calls=((stage("outer_planes"), stage("outer_mesh")), (stage("planes"), stage("mesh")))
-    )
+    pcg = PCGAlgo.__new__(PCGAlgo)
+    pcg.initialize = stage("pcg_initialize")
+    solve.pcg = pcg
+    joint = JointAlgo.__new__(JointAlgo)
+    joint.prepare = stage("joint_prepare")
+    solve.joint = joint
+    if bodies:
+        body = RigidBody6DAlgo.__new__(RigidBody6DAlgo)
+        body.call_bulk = stage("body_bulk")
+        body.initialize = stage("body_complete")
+        solve.body_transition = body
+    else:
+        solve.body_transition = None
+    contact = ContactAlgo.__new__(ContactAlgo)
+    contact.geometry_calls = [(stage("geometry"),)] * 2
+    contact.publication_calls = [(stage("ids"),)] * 2 if mesh else [(), ()]
+    contact.mesh_contacts = mesh
+    contact.area_enabled = True
+    contact.area_call = stage("area")
+    contact.response_calls = [
+        (stage("outer_planes"), stage("outer_mesh")),
+        (stage("planes"), stage("mesh")),
+    ]
+    solve.contact = contact
     solve.assembly_plan = AssemblyPlan.bind(solve, hybrid_dat=False, joint_dat=False)
     solve.prepare_outer(1)
     expected = ["geometry", "trial_bind", "pcg_initialize", "joint_prepare"]
@@ -77,7 +131,7 @@ def _check_contact_schedule(bodies, mesh):
     assert "outer_planes" in events
     assert not {"planes", "mesh"}.intersection(events)
     events.clear()
-    solve.contact.response_calls = ((), (stage("rebound"),))
+    solve.contact.response_calls = [(), (stage("rebound"),)]
     solve.prepare_outer(1)
     assert "rebound" in events and "planes" not in events
 
@@ -89,15 +143,17 @@ def test_prepare_outer():
 
 
 def test_finish_outer():
-    events = []
+    events: list[str] = []
 
-    def stage(name):
+    def stage(name: str) -> Callable[[], None]:
         return lambda: events.append(name)
 
     solve = DualStateSolve.__new__(DualStateSolve)
-    solve.linesearch = stage("search")
-    solve.contact_recovery = SimpleNamespace(calls=(stage("recovery"),))
-    solve.contact = SimpleNamespace()
+    solve.linesearch = _LineSearch(stage("search"))
+    recovery = ContactRecoveryAlgo.__new__(ContactRecoveryAlgo)
+    recovery.calls = (stage("recovery"),)
+    solve.contact_recovery = recovery
+    solve.contact = ContactAlgo.__new__(ContactAlgo)
 
     solve.transitions = {TransitionPhase.TRIAL: (stage("trial"),)}
     solve.joint = None
@@ -110,14 +166,20 @@ def test_finish_outer():
     assert events == ["search", "recovery", "trial", "history", "full DAT"], events
 
 
-def check_batch(b, separated_trial=False, thickness=0.0):
+def check_batch(
+    b: DualStateSolve,
+    world: World[gpu.Tensor],
+    separated_trial: bool = False,
+    thickness: float = 0.0,
+):
     slots = b.contact
     h = slots.history
     I = b.integration.integers
-    world = slots.world_group[0]
     tri = I[0, world.header[Field.surface_tri_indices] :][:3].numpy().astype(np.int32)
     point = next(v for v in range(4) if v not in tri.tolist())
-    b.integration.scalars[:, world.header[Field.collision_thickness] + point] = thickness
+    b.integration.scalars[:, world.header[Field.collision_thickness] + point] = (
+        thickness
+    )
     meta = int(I[0, Field.contact_features])
     face = int(I[0, meta + 1])
     cap = h.ids.shape[2]
@@ -136,7 +198,7 @@ def check_batch(b, separated_trial=False, thickness=0.0):
     b.integration.settings[:, 1] = 0.0015
     slots.search_pages.Sizes.zero_()
 
-    def refresh(height, first=0):
+    def refresh(height: float, first: int = 0) -> None:
         for pos in (b.integration.positions, b.integration.trial):
             pos[:, point, 2] = height
         # Full native geometry/support/response/assembly, without a solve or timestep.
@@ -200,29 +262,39 @@ def check_batch(b, separated_trial=False, thickness=0.0):
     refresh(0.0004 + thickness)
     np.testing.assert_array_equal(b.integration.status[:, 1].numpy(), 1)
     np.testing.assert_array_equal(b.integration.status[:, 2].numpy(), 0)
-    return dict(
-        worlds=len(slots.world_group),
-        retained_force_N=7,
-        inside_distance_mm=0.4,
-        retired_distance_mm=0.8,
-        half_thickness_mm=thickness * 1000,
-        retired_rows=1,
-        reborn_inside=1,
-        step_retained_outside_margin=True,
-        zero_force_retained_within_step=True,
-        stale_incidence=False,
-    )
+    return {
+        "worlds": slots.search_pages.worlds,
+        "retained_force_N": 7,
+        "inside_distance_mm": 0.4,
+        "retired_distance_mm": 0.8,
+        "half_thickness_mm": thickness * 1000,
+        "retired_rows": 1,
+        "reborn_inside": 1,
+        "step_retained_outside_margin": True,
+        "zero_force_retained_within_step": True,
+        "stale_incidence": False,
+    }
 
 
-def _check_contact_retirement(form="fb", separated_trial=False, thickness=0.0):
+def _check_contact_retirement(
+    form: str = "fb", separated_trial: bool = False, thickness: float = 0.0
+):
     q = np.array([[0.25, 0.25, 0.0004], [0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32)
-    m = Model.mesh(q, np.array([[1, 2, 3]], np.int32), collision_thickness=0.0001)
+    m = ej.SceneCfg(
+        fem=ej.MeshCfg(
+            positions=q,
+            triangles=np.array([[1, 2, 3]], np.int32),
+            collision_thickness=0.0001,
+        )
+    ).to_model()
     m.contact.capacity = 16
     m.contact.normal_form = form
     m.contact.force_decay = False
-    sim = Simulation(m, cfg=SimulationCfg(sweeps=1, gravity=(0, 0, 0)), cache_capacity=1024)
-    for b in sim._solvers:
-        check_batch(b, separated_trial, thickness)
+    sim = Simulation(
+        m, cfg=SimulationCfg(sweeps=1, gravity=(0, 0, 0)), cache_capacity=1024
+    )
+    for b in sim.execution.solvers:
+        check_batch(b, sim.world, separated_trial, thickness)
 
 
 def test_contact_retirement():
@@ -230,3 +302,38 @@ def test_contact_retirement():
         _check_contact_retirement(form)
         _check_contact_retirement(form, True)
         _check_contact_retirement(form, True, 0.0005)
+
+
+@pytest.mark.parametrize("radius", [1 / 1024, 1 / 4096])
+def test_contact_boundary_and_live_exclusion(radius: float):
+    from enjade import ContactSettings
+
+    q = np.array(
+        [[0.25, 0.25, 2 * radius], [0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32
+    )
+    forces: list[float] = []
+    for margin in (radius, 0.002):
+        mesh = ej.SceneCfg(
+            fem=ej.MeshCfg(
+                positions=q,
+                triangles=[[1, 2, 3]],
+                pinned=[1, 2, 3],
+                collision_thickness=radius / 2,
+            ),
+            contact=ContactSettings(radius=radius, margin=margin),
+        ).to_model()
+        sim = Simulation(
+            mesh, cfg=SimulationCfg(dt=0.001, sweeps=2), cache_capacity=1024
+        )
+        sim.enable_graph()
+        w = sim.world
+        for exclusion in (0.0, 0.1, 0.0):
+            w.update_contact(rest_exclusion=exclusion)
+            w.set_kinematics(q, np.zeros_like(q))
+            sim.step()
+            force = np.asarray(w.contact_snapshot()["lam"], dtype=np.float32)
+            assert len(force) == int(exclusion == 0.0)
+            if len(force):
+                forces.append(float(force[0, 2]))
+    assert min(forces) > 0
+    np.testing.assert_allclose(forces, forces[0], rtol=1e-5)

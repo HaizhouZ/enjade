@@ -1,7 +1,15 @@
 API reference
 =============
 
-Import the modeling and simulation classes directly from ``enjade``.
+The supported Python API consists of the top-level names in ``enjade.__all__``
+and their documented operations. Build every new scene with ``SceneCfg``.
+Pass it to ``Simulation`` or compile it with ``scene.to_model()`` for reuse.
+``Model.load(path)`` validates a saved scene before returning it.
+Compilation snapshots the scene inputs. Changes to the original configuration
+or input arrays apply to future compilations. A compiled model can be reused
+across simulations. Each world owns its live state and solver bindings.
+Solver submodules, private members and raw device buffers are implementation
+details. Review and reproduce user-facing issues through the public API.
 Use ``sim.world`` for a single environment or ``sim.worlds[i]`` for a batch.
 For equations and solver conventions, see :doc:`mathematics`.
 
@@ -9,8 +17,6 @@ For equations and solver conventions, see :doc:`mathematics`.
 
 Models
 ------
-
-.. autofunction:: tetrahedron
 
 .. autoclass:: SceneCfg
    :members: to_model
@@ -25,12 +31,62 @@ Models
 
 .. autoclass:: URDFCfg
 
+.. autoclass:: MJCFCfg
+
+.. autoclass:: SolidCfg
+
+.. autoclass:: MeshCfg
+
+.. autoclass:: FiberRodCfg
+
+.. autoclass:: RodCfg
+
+.. autoclass:: MPMCfg
+
+.. autoclass:: STFLIPCfg
+
+.. autoclass:: BodyModel
+
+.. autoclass:: JointModel
+
+.. autoclass:: Primitive
+
 .. autoclass:: Model()
-   :members: name, length_unit, units_per_meter, rest, planes, bodies, joints, contact, mpm, soft_vertex_count, surface_triangles, surface_edges, analytic_collision, joint_names, body_names, shell_names, joint_id, body_id, vertex_slice, mesh, with_bodies, with_joints, to_length_unit, save, load, clone
+   :members: name, length_unit, units_per_meter, rest, planes, bodies, joints, contact, mpm, soft_vertex_count, surface_triangles, surface_edges, analytic_collision, joint_names, body_names, shell_names, joint_id, body_id, vertex_slice, to_length_unit, save, load, clone
    :undoc-members:
 
 .. autoclass:: ShellMaterial()
    :members: young, poisson, density, thickness, bending_modulus, membrane_damping_time, bending_damping_time
+
+.. autoclass:: SolidMaterial
+
+.. autoclass:: AffineMaterial
+   :members: create_body
+
+.. autoclass:: FibericFEM
+   :members: box
+
+.. autoclass:: RodMaterial
+
+.. autoclass:: CosseratMaterial
+
+.. autoclass:: Plasticity
+
+.. autoclass:: MPMSettings
+
+.. autoclass:: MPMMaterial
+
+.. autoclass:: MPMClay
+
+.. autoclass:: MPMSnow
+
+.. autoclass:: MPMSand
+
+.. autoclass:: MPMPaper
+
+.. autoclass:: MPMRod
+
+.. autoclass:: STFLIPSettings
 
 .. autoclass:: ContactSettings()
    :members: friction, radius, margin, soft_contact_width, plane_friction, self_contact, normal_form, freeze_friction_limit, reference_area, rigid_dat, capacity
@@ -59,9 +115,10 @@ Captured runs
 -------------
 
 Use the object returned by :meth:`Simulation.capture_run`. A selected
-reset retains the graph. Call ``sim.reset()`` without selectors to
-rebuild all worlds and release the capture. See :ref:`episode-resets`
-for GPU masks and per-world clocks.
+reset keeps the run active. Calling ``sim.reset()`` without selectors resets
+all worlds in place and returns control to synchronous stepping. Compatible
+solver bindings and step graphs are reused. See :ref:`episode-resets` for
+GPU masks and per-world clocks.
 
-.. autoclass:: enjade.solver.runtime.DeviceRunAlgo()
+.. autoclass:: enjade.api.simulation.DeviceRunAlgo()
    :members: launch, result, reset, reset_mask, set_iteration_budget, set_global_ccd

@@ -8,8 +8,8 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts")]
-from enjade.common.runtime import Tensor  # noqa: E402
-from enjade.model.scene import Model  # noqa: E402
+from enjade.backend.runtime import Tensor  # noqa: E402
+from enjade import MeshCfg, Model, PlaneCfg, SceneCfg  # noqa: E402
 
 p = argparse.ArgumentParser()
 p.add_argument("--coat-mm", type=float, default=0.5)
@@ -71,18 +71,17 @@ if a.coat_mm or a.inner_mm:
     offset = (a.coat_mm + a.inner_mm * inward**2) / 10
     delta = normal * offset[:, None] * taper[:, None] * (surface & ~core)[:, None]
     x = m.rest.astype(float) + delta
-    rebuilt = Model.mesh(
-        x,
+    mesh = MeshCfg(
+        positions=x,
         triangles=m.data.tri_indices,
         tets=m.data.tet_indices,
         mass=m.data.particle_mass,
         collision_thickness=m.data.collision_thickness,
         pinned=np.flatnonzero(core),
         solid=(a.young_mpa * 1e4, a.poisson, 0.1),
-        planes=m.planes,
-        contact=m.contact,
-        name=name,
     )
+    planes = {f"plane{i}": PlaneCfg(normal=tuple(row[:3]), offset=row[3]) for i, row in enumerate(m.planes)}
+    rebuilt = SceneCfg(fem=mesh, planes=planes, contact=m.contact, name=name).to_model()
     rebuilt.length_unit = "cm"
     # The mesh builder returns device tensors. Edit the saved model on the host.
     rebuilt.rest = rebuilt.rest.numpy()

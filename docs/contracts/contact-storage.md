@@ -24,7 +24,7 @@ Continuing contacts retain their full geometric support so that recomputation on
 
 Only brand-new identities with no continuing source cold-start. A new identity's support is determined by lexicographical order over all new producers' full supports. When corner orientation flips, both the old multiplier and old normal are transformed; the existing normal-alignment (`> 0.5`), tangential-projection, and Coulomb-clamping rules then apply. The first outer performs history transport once; prediction does not advance persistent history. Production updates with `force_decay=False` retain the transported normal and tangential physical forces when actively loaded, without frame-start force decay; `True` preserves legacy behavior for automated comparisons. Both keep the existing tangential penalty-stiffness history update and zero-force episode/retirement behavior; FB and min-map use the current geometric gap, with zero legacy depth offset for mesh and plane contacts. The default is FB with `force_decay=False`. For the shared interface, see [normal complementarity](contact-complementarity.md).
 
-Search margin defines only new-candidate coverage. A new contact activates when its closest geometric distance at the current DAT-accepted anchor does not exceed the contact radius plus the sum of `|weight_i| * collision_half_thickness_i` across corners. At the first outer of each timestep, previous-frame contacts are re-evaluated against the same radius rather than kept alive across frames by positive historical force or episode. Valid contacts already activated within the current step continue recomputing geometry and participating in the solve through subsequent outers even after leaving the activation radius or search margin, until the end of the step, with no extra exit tolerance. Retained solve rows do not pin historical force or shift the gap zero; unloading is determined by the current complementarity response and recovery. New candidates cannot use this rule to activate early. Identity retirement and merge rules are unchanged, and DAT search and coverage remain independent. New contacts initialize `episode = 1`; existing contacts reset `episode = 1` only when the endpoint normal-projected force is non-zero, otherwise decaying by the existing factor (re-detection alone does not reset it). Supports are recomputed from the anchor each outer. When geometry degenerates to zero distance, only that identity's existing valid normal/weights may be reused; new singular contacts obey the existing distance/status exclusion rules and must not borrow history from other identities.
+Search margin defines only new-candidate coverage. Inside the default response horizon, a new contact activates when its closest geometric distance at the current DAT-accepted anchor does not exceed the contact radius plus the sum of `|weight_i| * collision_half_thickness_i` across corners. At the first outer of each timestep, previous-frame contacts are re-evaluated against the same radius rather than kept alive across frames by positive historical force or episode. Valid contacts already activated within the current step continue recomputing geometry and participating in the solve through subsequent outers even after leaving the activation radius or search margin, until the end of the step, with no extra exit tolerance. Retained solve rows do not pin historical force or shift the gap zero; unloading is determined by the current complementarity response and recovery. New candidates cannot use this rule to activate early. Identity retirement and merge rules are unchanged, and DAT search and coverage remain independent. New contacts initialize `episode = 1`; existing contacts reset `episode = 1` only when the endpoint normal-projected force is non-zero, otherwise decaying by the existing factor (re-detection alone does not reset it). Supports are recomputed from the anchor each outer. When geometry degenerates to zero distance, only that identity's existing valid normal/weights may be reused; new singular contacts obey the existing distance/status exclusion rules and must not borrow history from other identities.
 
 ## Unique Index and Storage
 
@@ -36,7 +36,7 @@ The 32-byte history record for a slot uniquely owns `lambda3`, `k1`, `normal3`, 
 
 Ordinary current geometry is an aligned 12-float record, and analytic geometry is 24 floats: 4 weights, 3 normal components, 1 distance, full 64-bit birth-support reference, and analytic witness point / padding. The index holds the unique current identity; the geometry record does not mirror it. The occupied-position list is traversed only by unique publication and is not a second identity map.
 
-Reset and explicit model reload cold-start history for that input. Topology edits retain rows with unique surviving carriers, rebuild the index and clear ambiguous rows. Graph capture saves and restores all persistent and necessary scratch state, including the index, occupied positions, allocator, and adjacency. The external `World.contact_snapshot()` exports by unified identity without writing back to the simulation.
+Reset and explicit model reload cold-start history for that input. Graph capture saves and restores all persistent and necessary scratch state, including the index, occupied positions, allocator, and adjacency. The external `World.contact_snapshot()` exports by unified identity without writing back to the simulation.
 
 ## Episode and Response
 
@@ -100,8 +100,7 @@ Normal AL law, damping, history, initial state, and DAT remain unchanged.
 
 Model mesh data stores one non-negative collision half-thickness per vertex in
 model length units. Shell vertices require strictly positive half-thickness;
-`ShellMaterial.create_model` always uses half its full material thickness, with no
-disable override. Low-level `Model.mesh(collision_thickness=...)` accepts an explicit
+`ClothCfg` always uses half the thickness of its `ShellMaterial`. `MeshCfg(collision_thickness=..., positions=...)` accepts an explicit
 scalar or vertex array for shells. Creation, validation, and loading reject missing
 or zero shell thickness instead of silently using an infinitely thin shell.
 Legacy shell files must be explicitly migrated from known physical material
@@ -112,6 +111,13 @@ is conservatively enlarged by twice the maximum radius, while each physical row
 adds its barycentrically interpolated pair thickness to its activation radius.
 
 ## Contact Continuity During Complementarity Iteration
+
+The default search horizon (the larger of 1 mm and the contact radius
+plus twice the maximum half-thickness) is an open bound on new rows.
+Inside it, both the requested search margin and the interpolated contact
+radius include equality. Changing only the search margin cannot change
+the boundary convention or the force at first touch. Increasing `rest_exclusion` invalidates the mesh
+contact history so the next search applies the new eligibility rule.
 
 Once activated within a timestep, retain the row and its physical history through subsequent outers, including anchor or trial separation beyond search margin. At the next timestep's first outer, reassess physical-radius admission. Trial gap alone does not retire a row or reset its history. The selected complementarity law determines its force and response during the coupled solve; separated zero force is a converged condition, not a separate publication switch. New candidates still require physical-radius admission; there is no episode-based cross-timestep retention. DAT coverage is independent, and DAT acceptance does not rewrite recovered force.
 

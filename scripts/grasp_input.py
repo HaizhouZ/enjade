@@ -1,5 +1,8 @@
 """Versioned grasp inputs; all material edits finish before Simulation exists."""
 
+import argparse
+from collections.abc import Mapping
+from typing import TypedDict
 from dataclasses import asdict
 import hashlib
 import json
@@ -11,14 +14,31 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from enjade.model.scene import ContactSettings, Model  # noqa: E402
-from enjade.common import runtime as gpu  # noqa: E402
+from enjade.api.model import ContactSettings, Model  # noqa: E402
+from enjade.backend import runtime as gpu  # noqa: E402
 
 
 DEFAULT_PROFILE = ROOT / "configs/grasp/high-stiffness-v1.json"
 
 
-def sha256(path):
+class InputIdentity(TypedDict):
+    profile_id: str
+    profile_path: str | None
+    profile_sha256: str | None
+    profile: dict[str, object] | None
+    source_directory: str
+    source_sha256: dict[str, str]
+
+
+class Effective(TypedDict):
+    model_physics_sha256: str
+
+
+class RunConfig(InputIdentity):
+    effective: Effective
+
+
+def sha256(path: str | Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
@@ -29,7 +49,9 @@ def array_hash(value):
     return h.hexdigest()
 
 
-def load_input(profile=None, scene=None):
+def load_input(
+    profile: str | Path | None = None, scene: str | Path | None = None
+) -> tuple[Model, dict[str,np.ndarray], InputIdentity]:
     if profile is not None and scene is not None:
         raise ValueError("Select one profile or one explicit custom scene")
     spec = None
@@ -70,7 +92,7 @@ def load_input(profile=None, scene=None):
         model.contact = ContactSettings(**spec["contact_model_units"])
         model.name = spec["id"]
         model.validate()
-    identity = dict(
+    identity: InputIdentity = dict(
         profile_id=spec["id"] if spec else "custom-scene",
         profile_path=str(profile) if spec else None,
         profile_sha256=sha256(profile) if spec else None,
@@ -131,7 +153,10 @@ def code_identity():
     )
 
 
-def save_run_config(path, model, motion, identity, args):
+def save_run_config(
+    path: Path, model: Model, motion: Mapping[str,np.ndarray],
+    identity: InputIdentity, args: argparse.Namespace,
+) -> RunConfig:
     solver = dict(
         worlds=args.worlds,
         outer=args.outer,
@@ -170,7 +195,7 @@ def save_run_config(path, model, motion, identity, args):
     return result
 
 
-def verify_saved_input(path, report):
+def verify_saved_input(path: Path, report: Mapping[str, object]) -> None:
     """Reject renamed/mutated inputs when interpreting an identified new run."""
     if "run_config_sha256" not in report:
         return  # Old outputs have no verified configuration identity.

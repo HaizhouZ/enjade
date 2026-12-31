@@ -1,6 +1,8 @@
 """Continuous original soft-finger motion, with explicit full-step timing scope."""
 
 import argparse
+from collections.abc import Callable, Iterator
+from typing import TYPE_CHECKING
 from contextlib import contextmanager
 import json
 from pathlib import Path
@@ -9,9 +11,13 @@ import time
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from enjade.model.scene import Model
-from enjade.model.data import TransitionPhase
-from enjade.solver.runtime import Simulation, SimulationCfg
+from enjade.api.model import Model
+from enjade.core.layout.data import TransitionPhase
+from enjade.api.simulation import Simulation, SimulationCfg
+
+
+if TYPE_CHECKING:
+    from enjade.execution.dual_state_step import DualStateSolve
 
 
 def set_grasp_targets(sim, rest, motion, frame):
@@ -25,7 +31,7 @@ def set_grasp_targets(sim, rest, motion, frame):
 
 
 @contextmanager
-def trace_outer(solver, observe):
+def trace_outer(solver: "DualStateSolve", observe: Callable[[str], None]) -> Iterator[None]:
     """Observe one world's eager solves without changing the captured graph."""
     prepare, finish = solver.prepare_outer, solver.finish_outer
     trial = solver.transitions[TransitionPhase.TRIAL]
@@ -171,7 +177,7 @@ def run(args):
     except Exception as e:
         status = repr(e)
         print(status, flush=True)
-        for index, solver in enumerate(sim._solvers):
+        for index, solver in enumerate(sim.execution.solvers):
             search = solver.dat.search_data
             np.savez_compressed(
                 args.output / f"dat-failure-{index}.npz",
@@ -187,7 +193,6 @@ def run(args):
         source_length_unit=source_unit,
         units_per_meter=scale,
         gravity=sim.gravity,
-        beta=model.contact.beta,
         frames_completed=len(rows),
         worlds=args.worlds,
         vertices=len(model.rest),
@@ -200,7 +205,7 @@ def run(args):
                 control=search.control.tolist(),
                 capacity=search.capacity,
             )
-            for search in (solver.dat.search_data for solver in sim._solvers)
+            for search in (solver.dat.search_data for solver in sim.execution.solvers)
             if hasattr(search, "control")
         ],
         frame_ms_p50=float(np.median(seconds) * 1000) if seconds else None,

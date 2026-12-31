@@ -1,6 +1,6 @@
 """Snapshot and restore native grasp state for graph replay checks."""
 
-from enjade.common import runtime as gpu
+from enjade.backend import runtime as gpu
 
 
 def snapshot(sim, *, host=False):
@@ -9,7 +9,7 @@ def snapshot(sim, *, host=False):
         tensors.extend(v for v in vars(w).values() if isinstance(v, gpu.Tensor))
         if w.plane_history is not None:
             tensors.extend(v for v in vars(w.plane_history).values() if isinstance(v, gpu.Tensor))
-    for b, solver in zip(sim.runtime_batches, sim._solvers, strict=True):
+    for b, solver in zip(sim.runtime_batches, sim.execution.solvers, strict=True):
         if b.contact_history is not None:
             tensors.extend(b.contact_history.buffers())
         for owner in (

@@ -1,8 +1,8 @@
 """Recorded soft-gripper grasp input for baseline checks and Nsight."""
 
 import numpy as np
-from enjade.solver.runtime import Simulation, SimulationCfg
-from enjade.model.scene import Model
+from enjade.api.simulation import Simulation, SimulationCfg
+from enjade.api.model import Model
 
 
 def build(worlds=8, sweeps=50):

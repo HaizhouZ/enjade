@@ -23,8 +23,8 @@ sim.step()
 print(sim.time, sim.topology.counts()["mpm"], sim.positions("rope")[0].shape)
 ```
 
-Use `fem=model` or `fem=bonded_sheets` instead of `cloth` for a prepared SI
-mesh. Read it as `sim.positions("fem")`. Named positions and velocities
+For a single FEM object, `SceneCfg.fem` accepts `MeshCfg`, `ClothCfg`,
+`SolidCfg` or `FiberRodCfg`. Use `MeshCfg` for explicit masses and element coefficients. Read it as `sim.positions("fem")`. Named positions and velocities
 include the environment axis. Rod samples are section centers. MPM samples are material particles.
 Use `sim.set_forces(array, material="rod")` for all sections or
 `material="fem"` for independent FEM nodes. Use `sim.world.set_targets`
@@ -44,8 +44,10 @@ print(sim.positions("water")[0])
 ### Multiple environments
 
 Compile the scene once to create independent copies with the same initial
-layout. A model archive stores model inputs. Live frame counters, solver
-history and plastic state belong to the simulation.
+layout. A model archive stores model inputs in a single packed mesh.
+Named rods, MPM objects and fluid objects use the same sample range table.
+Rebuild older rod archives from the original scene before loading them.
+Live frame counters, solver history and plastic state belong to the simulation.
 
 ```python
 from enjade import Model
@@ -61,10 +63,8 @@ print(sim.worlds[1].topology, sim.positions("clay", device="cuda").shape)
 ```
 
 Use `sim.worlds[env_id]` to read an individual environment or issue commands.
-The singular shortcuts `sim.world`, `sim.rod`, `sim.mpm`, `sim.flow` and
-`sim.bonds` require one environment. Dense reads require matching sample counts. For different
-topologies, use packed reads with CPU or CUDA storage. Refresh views after their
-world changes shape.
+The singular shortcuts `sim.world`, `sim.rod`, `sim.mpm` and `sim.flow` require one environment. Use dense reads for a batch of matching
+arrays or request concatenated values with per-environment offsets on the CPU or GPU.
 
 ```python
 values, offsets = sim.positions("rope", packed=True)
@@ -108,7 +108,6 @@ In a rod scene without MPM, analytic shapes or moving bodies require
 `SolverSettings.mesh_hybrid()` with unit coordinates. The section markers
 must advance together, which requires the affine body and joint/point DAT
 options. Simulation rejects incompatible settings before binding a world.
-The standalone `CudaRod` constructor selects these options automatically.
 
 ### Fluid contact
 
@@ -140,6 +139,17 @@ trial's reaction within the same time step. Fluid particles still impose
 no direct constraints on the solid DAT step. These iterations repeat the
 same time interval and do not advance the fluid clock multiple times.
 
+### Inspecting contact models
+
+Each solid World exposes its bound models, including when contacts are
+temporarily inactive. For example, with `import enjade as e` use
+`e.ContactModel.MPM_IMPLICIT in sim.world.contact_models` to check whether
+grid contact is bound. For multiple environments, read
+`sim.execution_report()[i]["contact_models"]` for each solid World.
+The keys identify contributions and the values give their
+[DAT source](contracts/architecture.md#solid-contact-models). A value
+of `None` means this contribution adds no independent motion constraint.
+
 ### Sharing a domain
 
 Each environment owns one MPM grid and one ST-FLIP pressure grid when
@@ -147,7 +157,7 @@ configured. Supply named objects as separate entries of `mpm` or `fluids`.
 Give MPM grid settings on one entry or repeat identical settings. Fluid
 entries must share all transport and grid settings. Positions and velocities
 are independent inputs, and the original particle ranges remain readable
-after mixing. The configuration below uses a single MPM velocity field.
+after mixing. Snow and sand share a Particle MPM velocity field. Each other named MPM object owns its own field.
 
 ```python
 from enjade import MPMSnow
@@ -160,10 +170,9 @@ print(sim.positions("snow").shape)
 ```
 
 Each MPM material contributes its own mass, elastic moments and plastic
-history. Object names do not create collision pairs or velocity fields.
-Overlapping grid supports exchange momentum and can stick. Closed skins
-and particle samples can coexist. The solid search skips internal grid
-pairs across all object names.
+history. Different fields use swept point pairs and grid contact. Folded
+sheets and lines also support nonlocal self-contact. See the
+[MPM contact matrix](mpm-lite-usage.md#implicit-grid-contact).
 
 ST-FLIP uses the shared swept triangle search. Planes span the fluid box.
 Boxes and convex faces are triangulated, while rounded shapes use a
@@ -172,35 +181,27 @@ and eight triangles each for fluid queries only. Each octahedron approximates
 the contact radius and returns its summed impulse to the owning particle.
 Setting `particle_radius_ratio=0` omits these octahedra and leaves the other
 fluid boundaries intact. They add no solid contact features.
-A closed skin generally needs fewer fluid triangles
-for a dense volume. Neither representation guarantees a watertight seal
-between individual grains. Fluid feedback is partitioned and does not add
-fluid unknowns to the solid DAT solve.
+The APIC gradient receives the moment about each particle. Gaps between
+particles may allow fluid through. Fluid feedback is partitioned and does
+not add fluid unknowns to the solid DAT solve.
 
-For a closed MPM skin, ST-FLIP projects each impulse through the current
-four-node solid embedding. Nodes with mass distribute the impulse to
-particles in the same velocity field according to their local mass
-contributions. The APIC spin carries the moment about each particle.
-An impulse with no supported node raises ST-FLIP error 8. Exposed
-particles receive their own boundary impulses directly.
-
-For bonded layers, set `STFLIPSettings(dynamic_topology=True)`. Coupling
-retries restore the section frames, plastic state and interface history
+Coupling retries restore the section frames and plastic state
 before applying the next impulse estimate.
 
-Reuse a compiled model when creating separate simulations. Directly
-supplied single MPMAlgo and BondedSheets instances in a single-environment
-SceneCfg are live runtime handles. The step and gravity must agree across domains.
+Reuse a compiled model when creating separate simulations. Configurations
+contain initial conditions. Read state through the simulation that owns it.
+For example, `sim.positions("clay")` selects one object on the shared grid.
+The step and gravity must agree across domains. Rod, MPM and ST-FLIP
+require metre coordinates. Models containing these domains reject conversion
+to centimetres.
 
 ### Ownership and topology
 
 Use `sim.step()` and `sim.reset()` for the whole scene. The material
-scheduler advances the solid graph, evaluates interface loads and exchanges
+scheduler advances the solid graph and exchanges
 impulses with the MAC grid. The managed `sim.rod` and `sim.flow` objects expose
 material state, loads and diagnostics. Use `sim.graph` for capture,
 `sim.topology` for counts and the owning Simulation for stepping and resets.
-The standalone `CudaRod` and `STFLIP` constructors retain their own stepping,
-and reset methods.
 
 `model.topology` reports independent FEM vertex, strand, MPM domain,
 body, joint and plane counts for components present in the model.
@@ -209,120 +210,49 @@ on a fluid-only scene. Use `sim.flow.droplets()` for connected liquid
 components. Fluid connectivity changes during transport without a solid
 mesh rebuild.
 
-Automatic FEM and rod fracture is disabled pending a new damage law.
-Plasticity and the bonded-layer traction law remain available.
+FEM connectivity stays fixed during a simulation. Automatic rod fracture is disabled.
+Plasticity remains available.
 [MPM particle separation](mpm-lite-usage.md#particle-separation)
 follows current interpolation support.
 
 ## Cosserat rod with independent section rotations
 
-See [kinematics and limits](math/cosserat.md). Use `CudaRod(rod, dt)` for
-free motion and `system.set_load(forces=..., torques=...)` for loads in N
-and N m. Angular velocity uses rad/s. Optional `yield_strain` is dimensionless.
-`yield_curvature` and `yield_twist` use inverse metres.
-
-Build the `rod` CMake target and install the Python `rod` extra. The following
-example starts from a fresh rod. The CUDA graph owns the live state until
-`download()` copies it to the host. Keep using `check()` at synchronization
-boundaries. After failure reset before continuing.
+See [kinematics and limits](math/cosserat.md). Each named `RodCfg`
+provides a centerline, optional frames, pins and a `CosseratMaterial`.
+Each section has three translational and three rotational degrees of freedom.
 
 ```python
 import numpy as np
-from enjade import CosseratRod, CudaRod
+from enjade import CosseratMaterial, PlaneCfg, RodCfg, SceneCfg, Simulation, SimulationCfg
 
-rod = CosseratRod(np.linspace([0., 0., .035], [.2, 0., .035], 11))
-system = CudaRod(rod, .004, ground=True, sweeps=8)
-for _ in range(60):
-    system.step()
-system.download()
-print(system.fit_error)
+line = np.linspace([0, 0, .2], [.2, 0, .2], 21)
+rope = RodCfg(centerline=line, material=CosseratMaterial(radius=.004), pinned=(0,))
+scene = SceneCfg(rods={"rope": rope}, planes={"floor": PlaneCfg()})
+sim = Simulation(scene, cfg=SimulationCfg(dt=.004, sweeps=8))
+sim.step()
+print(sim.positions("rope")[0])
 ```
 
-`set_load(forces=..., torques=..., gravity=...)` sets persistent rod loads.
-A rejected load leaves the previous forces, torques and gravity in effect. Advance the complete bundle through `CudaRod.step()`.
-The underlying simulation alone cannot predict or commit the rod sections.
-
-When using `STFLIP(..., rod=system)`, call `flow.step()` and `flow.reset()`
-on the fluid binding. Each step replays the complete rod contact graph once.
-If the rod advances independently, reset or rebind the fluid before continuing.
-Use `mesh=sheet` with a deformable SI model or `obstacles=bodies` with
-triangulated static bodies. For articulated bodies add `joints=joints` and
-`ground=True`. With the low-level CudaRod constructor, the
-mesh defaults to the MPM gravity if present, otherwise zero. Set
-`mesh_gravity` to override it, subject to matching MPM. The strand's own
-acceleration follows its load command. The tube prediction removes the
-mesh gravity increment before the shared solver adds it back.
-`contact=True` enables self-contact without a ground plane. Each strand has its own
-radius, stiffness, density and plastic limits.
-In a scene or contact system, `sweeps` and `inner` control the
-shared FEM outer iterations and PCG budget. A coupled `CudaRod` accepts
-`iterations` as an alias for `sweeps`. Conflicting budgets raise an error.
-Standalone free rods use `iterations` nonlinear updates with a direct PCR
-solve. Set `mixed_precision=True` to run PCR in single precision for
-either the direct solve or the coupled preconditioner. Section geometry
-and tangent assembly retain double precision.
-
-A whole-world `set_kinematics` write must preserve rigid rings and pins.
-Use `material="fem"` to edit only the independent FEM vertices.
-
-## Bonded shell layers
-
-Use `BondedSheets.from_layers` for two or more ordinary or reinforced
-FEM shells. Supply SI models from the negative to the positive side of
-the surface normal, with matching face order, shared planes, contact and
-plasticity settings. Give each ply its own material properties and pins.
-The following flat example uses a normal in the positive z direction.
-
-```python
-import numpy as np
-from enjade import (BondedSheets, CohesiveLaw, ShellMaterial,
-                    Simulation, SimulationCfg)
-
-q = np.array([[.2, .2, .22], [.28, .2, .22],
-              [.2, .28, .22], [.28, .28, .22]])
-tri = [[0, 1, 2], [1, 3, 2]]
-material = ShellMaterial(thickness=.0003)
-plies = [material.create_model(q + [0, 0, h], tri) for h in (0., .003)]
-law = CohesiveLaw(stiffness=1.e5, strength=200., toughness=.75)
-layer = BondedSheets.from_layers(plies, law=law)
-sim = Simulation(layer.model, cfg=SimulationCfg(dt=.000125, gravity=(0, 0, 0)))
-sim.enable_graph()
-layer.step(sim)
-print(layer.area @ law.damage(layer.peak).mean(axis=1))
-layer.step(sim)
-```
-
-The printed integral is damage-weighted area in m². Use
-`layer.step(system)` in place of a direct step, including when the system
-is a `CudaRod` with `mesh=layer.model` and an optional MPM domain. Use
-`layer.reset(system)` to clear damage on the current topology. A step or
-reset rebinds automatically. The constructor `BondedSheets(material, q, tri,
-gap=.003, law=law)` also builds a flat pair. Import both `BondedSheets` and
-`CohesiveLaw` directly from `enjade`.
-
-Use `CohesiveLaw` for bilinear traction and damage. The GPU retains history
-across steps and publishes it on demand. In a managed scene, `layer.peak`
-is a read-only snapshot. Assign a complete finite, nonnegative array with
-`layer.peak = values` to replace the device history. Use `layer.response(x)` for a
-double-precision CUDA query without committing damage.
-See [equations and transfer limits](math/shell-cohesion.md).
+Use `sim.rod.set_load(forces=forces, torques=torques, gravity=gravity)` to
+set section loads for one environment. Advance and reset the full scene
+through `sim.step()` and `sim.reset()`.
 
 ## Rope, carton and plasticity
 
 ```python
 import numpy as np
-from enjade import FibericFEM, Plasticity, RodMaterial, Simulation
+from enjade import FibericFEM, FiberRodCfg, PlaneCfg, Plasticity, RodMaterial, SceneCfg, Simulation
 
 flow = Plasticity(yield_strain=0.01, yield_angle=0.04, rate=50)
 rod = RodMaterial(radius=0.004, young=2e6, shear=2e5, density=750)
 line = np.linspace([0, 0, 0.25], [0.2, 0, 0.25], 12)
-rope = rod.create_model(line, pinned=[0], plasticity=flow)
+rope = FiberRodCfg(centerline=line, material=rod, pinned=(0,), plasticity=flow)
 paper = FibericFEM(young=1e6, longitudinal=5e6, transverse=1e6,
                       bending_modulus=0.002)
 carton = paper.box([0.15, 0.15, 0.12], origin=[0, 0, 0.03],
-                   planes=[[0, 0, 1, 0]], plasticity=flow)
-sim = Simulation(rope)
-sim.enable_graph()
+                   plasticity=flow)
+box_scene = SceneCfg(cloth={"carton": carton}, planes={"floor": PlaneCfg()})
+sim = Simulation(SceneCfg(fem=rope))
 sim.step()
 line = rod.centerline(sim.worlds[0].positions())
 history = sim.worlds[0].reference_snapshot()
@@ -336,7 +266,7 @@ mass is $\rho\pi r^2$ and the contact surface is the capped triangular
 mesh. Pinning a section fixes all three vertices. Avoid repeated points,
 sharp reversals and turns tighter than the radius.
 
-For arbitrary sheets, use `paper.create_model(vertices, faces, direction=axis)`.
+For arbitrary sheets, use `ClothCfg(geometry=TriangleMeshCfg(vertices=vertices, faces=faces), material=paper, direction=axis)`.
 Supply one 3D vector or one per triangle with nonzero tangential projection.
 The second axis is perpendicular in the rest plane. Each fiber adds
 $Et(\|Fa\|^2-1)^2/8$ per rest area with extra modulus $E$ in Pa, thickness
@@ -354,8 +284,8 @@ vertical wall fibers and X-oriented base fibers. Use `closed=True` for a
 lid. Specify plate rigidity separately to represent stiff paperboard.
 Very soft panels may buckle and fold under their own weight.
 
-Pass `plasticity=flow` to `Model.mesh` (including tets), shells (including
-`FibericFEM`) or rods. Omit the law for elasticity. Each accepted step relaxes
+Pass `plasticity=flow` to `MeshCfg`, `SolidCfg`, `ClothCfg`, `FibericFEM.box` or
+`FiberRodCfg`. Named FEM objects in one scene must share a plasticity law. Omit the law for elasticity. Each accepted step relaxes
 the excess of each absolute principal log stretch over `yield_strain`
 by a fraction $1-\exp(-\mathrm{rate}\,dt)$. Hinge rest angles use the
 same rule with wrapped signed differences and `yield_angle` in radians.
@@ -446,7 +376,7 @@ solid = SolidCfg(
 model = SceneCfg(solids={"object": solid}).to_model()
 ```
 
-This tetrahedron weighs 18 g. Use `material.create_model(vertices, tets)` for a single mesh or `Model.mesh(..., mass=...)` for explicit nodal masses. Rebuild the native artifacts after updating an existing installation.
+This tetrahedron weighs 18 g. Use `SolidCfg(vertices=vertices, tets=tets, material=material)` for a single mesh or `MeshCfg(positions=vertices, tets=tets, mass=masses)` for explicit nodal masses. Rebuild the native artifacts after updating an existing installation.
 
 ### Internal soft contact
 
@@ -476,8 +406,7 @@ Area-scaled contact can be opted into with `ContactSettings(reference_area=25e-6
 Like `ShellMaterial`, ABD bodies are constructed from an `AffineMaterial`:
 
 ```python
-from enjade.model.materials import AffineMaterial
-from enjade import Simulation, SimulationCfg, SolverSettings
+from enjade import AffineMaterial, SceneCfg, Simulation, SimulationCfg, SolverSettings
 
 material = AffineMaterial(orthogonality_energy=1e5)  # J (matches default)
 body = material.create_body(
@@ -492,8 +421,8 @@ body = material.create_body(
     mode="dynamic",
     name="block",
 )
-model = model.with_bodies([body])
-simulation = Simulation(model, cfg=SimulationCfg(solver=SolverSettings(affine_bodies=True)))
+scene = SceneCfg(obstacles=(body,))
+simulation = Simulation(scene, cfg=SimulationCfg(solver=SolverSettings(affine_bodies=True)))
 ```
 
 The orthogonality energy is $c \|A^\top A - I\|_F^2$, where `orthogonality_energy` is $c$. To convert from stiffness $\kappa$ (Pa) and reference volume $V$ (m³):

@@ -12,10 +12,16 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 import numpy as np
 import trimesh
-from enjade.model.body_model import BodyModel
-from enjade.model.materials import ShellMaterial
-from enjade.model.scene import ContactSettings
-from enjade.model.particles import MPMAlgo, MPMSand, MPMSettings
+from enjade import (
+    BodyModel,
+    ClothCfg,
+    ContactSettings,
+    MPMCfg,
+    MPMSand,
+    MPMSettings,
+    ShellMaterial,
+    TriangleMeshCfg,
+)
 from mpm_scene import fill_sack, make_mpm_scene
 
 
@@ -69,13 +75,11 @@ def make_contents():
         radius=0.0005,
         margin=0.004,
         friction=0.65,
-        stiffness=1e4,
-        beta=1e5,
         capacity=32768,
         damping=0,
     )
     shell = ShellMaterial(young=5e7, poisson=0.35, thickness=0.0002, density=920)
-    fem = shell.create_model(bag, faces, contact=contact, name="sealed_woven_sack")
+    fem = ClothCfg(geometry=TriangleMeshCfg(vertices=bag, faces=faces), material=shell)
     dx = 0.0125
     q = np.stack(
         np.meshgrid(
@@ -107,15 +111,14 @@ def main():
         translation=np.array([0.3, 0.3, 0.051]),
         name="floor",
     )
-    sim = MPMAlgo(
-        q,
-        volumes,
+    sim = MPMCfg(
+        positions=q,
+        rest_volumes=volumes,
         material=MPMSand(),
-        settings=MPMSettings(
-            nodes=25, spacing=0.025, dt=1 / 240, sweeps=20, boundary=1
-        ),
+        settings=MPMSettings(nodes=25, spacing=0.025, dt=1 / 240, sweeps=20, boundary=1),
     )
     bridge = make_mpm_scene(sim, fem=fem, bodies=[floor], contact=contact, inner=5)
+    sim = bridge.simulation.mpm
     meta = dict(
         case="sealed_sand_bag",
         settings=asdict(sim.settings),

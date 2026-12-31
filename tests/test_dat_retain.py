@@ -2,10 +2,11 @@
 
 import numpy as np
 
-from enjade.common import runtime as gpu
-from enjade.contact.data import SearchData
-from enjade.contact.runtime_dat import SearchPagesAlgo
-from enjade.solver.data import IntegrationData
+from enjade.backend import runtime as gpu
+from enjade.backend.aot.dispatch import dat_kernels
+from enjade.core.data import IntegrationData
+from enjade.core.layout.contact_data import SearchData
+from enjade.execution.runtime_dat import SearchPagesAlgo
 
 
 def test_retain_only_counts_written_rows():
@@ -33,13 +34,12 @@ def test_retain_only_counts_written_rows():
     p.State.copy_(np.tile(np.array([5, 1, 16], np.int32), (worlds, 1)))
     p.Queue.copy_(np.full((worlds, capacity, 2), -1, np.int32))
     p.Canonical.zero_()
-    call = owner._bind_search("group_prefix_tiles", 256)
+    call = owner.bind_search(dat_kernels().pages.kernel.group_prefix_tiles)
     graph = gpu.Graph()
-    with graph.capture():
-        call()
+    graph.capture(call)
     graph.replay()
     counts = p.Counts.numpy()
-    queue = p.Queue.numpy()
+    queue = p.Queue.numpy(expected=np.int32)
     np.testing.assert_array_equal(status.numpy()[:, 2], [0, 0, 5, 5])
     for w, offset in enumerate(before):
         appended = queue[w, offset:, 1]
@@ -54,7 +54,7 @@ def test_retain_only_counts_written_rows():
 
 def test_page_parallel_commit():
     """Match the page walk to the group walk with holes, VT, EE and dirty endpoints."""
-    from enjade.common.fields import Field
+    from enjade.core.fields.spec import Field
 
     worlds, capacity, groups, pages = 2, 256, 4, 20
     owner = SearchPagesAlgo.__new__(SearchPagesAlgo)
@@ -105,7 +105,7 @@ def test_page_parallel_commit():
         p.control.copy_(
             np.tile(np.array([1, 0, 0, 0, 0, 0, 0, 0], np.int32), (worlds, 1))
         )
-        owner._bind_search("group_commit", 128, jobs, 2)()
+        owner.bind_search(dat_kernels().pages.kernel.group_commit, jobs, 2)()
         np.testing.assert_array_equal(owner.integration.status.numpy(), 0)
         np.testing.assert_array_equal(p.Changed.numpy(), [[1, 0, 1, 0]] * worlds)
         for w in range(worlds):

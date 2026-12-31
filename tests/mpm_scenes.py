@@ -1,41 +1,76 @@
 """Shared scenes and numerical checks for solid MPM regression tests."""
 
+from collections.abc import Sequence
+from typing import Literal, Protocol, TypedDict
+
 import numpy as np
 import trimesh
 from contracts.scenes import impact_tet
+from numpy.typing import NDArray
 
-from enjade.model.body_model import BodyModel
-from enjade.model.particles import MPMAlgo, MPMMaterial, MPMSand, MPMSettings
-from enjade.model.scene import ContactSettings, Model
-from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
+from enjade.api import _compile
+from enjade.api.model import ContactSettings, Model
+from enjade.api.simulation import Simulation, SimulationCfg, SolverSettings
+from enjade.core.layout.body_model import BodyModel
+from enjade.core.layout.primitive import Primitive
+from enjade.domains.mpm.particles import MPMAlgo, MPMMaterial, MPMSand, MPMSettings
 
 
-def kinematic_box(size, start, name):
-    box = trimesh.creation.box(extents=size)
+def grid_assembly(sim: Simulation):
+    assembly = sim.execution.solvers[0].mpm_assembly
+    assert assembly is not None
+    return assembly
+
+
+class BoxCreation(Protocol):
+    def box(self, *, extents: Sequence[float]) -> trimesh.Trimesh: ...
+
+
+def _box(creation: BoxCreation, size: Sequence[float]) -> trimesh.Trimesh:
+    return creation.box(extents=size)
+
+
+def kinematic_box(
+    size: Sequence[float], start: Sequence[float], name: str
+) -> BodyModel:
+    box = _box(trimesh.creation, size)
     return BodyModel(
         box.vertices,
         box.faces,
         1,
         box.moment_inertia / box.volume,
-        translation=start,
+        translation=np.asarray(start),
         mode="kinematic",
         name=name,
     )
 
 
-def make_scene(**options):
+def make_scene(
+    *, dynamic: bool = False, sweeps: int = 20
+) -> tuple[MPMAlgo, Simulation, BodyModel]:
     from mpm_lite_contact import make_scene as slab
 
-    return slab(**options)
+    m, sim, body = slab(dynamic=dynamic, sweeps=sweeps)
+    assert m is not None
+    return m, sim, body
 
 
-def simulation(model, solver, cache_slack=None):
+def simulation(
+    model: Model, solver: SolverSettings, cache_slack: float | None = None
+) -> tuple[MPMAlgo, Simulation]:
+    assert model.mpm is not None
     cfg = model.mpm.settings
-    options = SimulationCfg(dt=cfg.dt, gravity=cfg.gravity, sweeps=cfg.sweeps, solver=solver)
-    return model.mpm, Simulation(model, cfg=options, cache_slack=cache_slack)
+    options = SimulationCfg(
+        dt=cfg.dt, gravity=cfg.gravity, sweeps=cfg.sweeps, solver=solver
+    )
+    sim = Simulation(model, cfg=options, cache_slack=cache_slack)
+    assert sim.mpm is not None
+    return sim.mpm, sim
 
 
-def block(sand, side=16, sweeps=8, inner=5):
+def block(
+    sand: bool, side: int = 16, sweeps: int = 8, inner: int = 5
+) -> tuple[MPMAlgo, Simulation]:
     h = 0.02
     dx = h / 2
     width = dx * side
@@ -53,52 +88,63 @@ def block(sand, side=16, sweeps=8, inner=5):
     )
     material = MPMSand() if sand else MPMMaterial()
     m = MPMAlgo(x, dx**3, v, settings=cfg, material=material)
-    surface = {}
-    if not sand:
-        cube = trimesh.creation.box(extents=[width] * 3)
-        cube.apply_translation(base + width / 2)
-        surface = {"mpm_surface_vertices": cube.vertices, "mpm_surface_triangles": cube.faces}
-    model = Model.mesh([], mpm=m, planes=[(0, 0, 1, 0.2)], **surface)
+    model = _compile.mesh([], mpm=m, planes=[(0, 0, 1, 0.2)])
     return simulation(model, SolverSettings(inner=inner))
 
 
-def tet(sweeps=3):
-    cfg = MPMSettings(nodes=13, spacing=.05, boundary=1, sweeps=sweeps, gravity=(0, 0, 0))
-    m = MPMAlgo([[.3, .24, .219]], [.01**3], [[0, 0, -10]], settings=cfg, material=MPMSand())
-    return simulation(impact_model(m), SolverSettings(inner=5, hybrid_dat_coordinates="unit", record_dat_stats=True))
+def tet(sweeps: int = 3) -> tuple[MPMAlgo, Simulation]:
+    cfg = MPMSettings(
+        nodes=13, spacing=0.05, boundary=1, sweeps=sweeps, gravity=(0, 0, 0)
+    )
+    m = MPMAlgo(
+        [[0.3, 0.24, 0.219]], [0.01**3], [[0, 0, -10]], settings=cfg, material=MPMSand()
+    )
+    return simulation(
+        impact_model(m),
+        SolverSettings(inner=5, hybrid_dat_coordinates="unit", record_dat_stats=True),
+    )
 
 
-def impact_model(m, **options):
-    return Model.mesh(impact_tet(), tets=[[0, 2, 1, 3]], mass=.01, solid=(1e4, .3, 0),
-                      contact=ContactSettings(margin=.003, friction=0.), mpm=m, **options)
+def impact_model(m: MPMAlgo, *, planes: Sequence[Sequence[float]] = ()) -> Model:
+    return _compile.mesh(
+        impact_tet(),
+        tets=[[0, 2, 1, 3]],
+        mass=0.01,
+        solid=(1e4, 0.3, 0),
+        contact=ContactSettings(margin=0.003, friction=0.0),
+        mpm=m,
+        planes=planes,
+    )
 
 
-def tet_gap(m, sim):
-    p = sim.world.positions()[m.fem_offset:m.fem_offset + 4]
+def tet_gap(m: MPMAlgo, sim: Simulation):
+    p = sim.world.positions()[m.fem_offset : m.fem_offset + 4]
     normal = np.cross(p[1] - p[0], p[2] - p[0])
     normal /= np.linalg.norm(normal)
-    sample = m.embedding_state.positions.numpy()
+    sample = m.embedding_state.positions.numpy(expected=np.float32)
+
     # Short impacts leave the second patch beyond x=.5.
-    def distance(points):
-        return ((points[points[:, 0] < .5] - p[0]) @ normal).min()
-    return distance(m.x.numpy()), distance(sample), p
+    def distance(points: NDArray[np.float32]):
+        return ((points[points[:, 0] < 0.5] - p[0]) @ normal).min()
+
+    return distance(m.x.numpy(expected=np.float32)), distance(sample), p
 
 
 def local_scene(
-    local,
-    sweeps=3,
-    speed=10.0,
-    n=1,
-    cap=1024,
-    elastic=False,
+    local: bool,
+    sweeps: int = 3,
+    speed: float = 10.0,
+    n: int = 1,
+    cap: int = 1024,
+    elastic: bool = False,
     *,
-    affine=False,
-    cache_slack=None,
-    obstacle=None,
-    spatial=True,
-    incline=False,
-    primitive=None,
-):
+    affine: bool = False,
+    cache_slack: float | None = None,
+    obstacle: str | None = None,
+    spatial: bool | str = True,
+    incline: bool = False,
+    primitive: Primitive | Literal["convex"] | None = None,
+) -> tuple[MPMAlgo, Simulation]:
     cfg = MPMSettings(
         nodes=25,
         spacing=0.04,
@@ -108,14 +154,7 @@ def local_scene(
         local_dat=local,
         active_node_capacity=cap,
     )
-    surface = {}
     if elastic:
-        cubes = [
-            trimesh.creation.box(extents=[0.04] * 3).apply_translation([cx, 0.247, 0.234])
-            for cx in (0.315, 0.711)
-        ]
-        box = trimesh.util.concatenate(cubes)
-        surface = {"mpm_surface_vertices": box.vertices, "mpm_surface_triangles": box.faces}
         pts = (np.indices((4, 4, 4)).reshape(3, -1).T - 1.5) * 0.01
         x = np.vstack((pts + [0.315, 0.247, 0.234], pts + [0.711, 0.247, 0.234]))
     else:
@@ -123,7 +162,9 @@ def local_scene(
         pts[:, :2] -= (n - 1) * 0.0055
         x = np.vstack((pts + [0.315, 0.247, 0.219], pts + [0.711, 0.247, 0.219]))
     v = np.tile([0, 0, -speed], (len(x), 1))
-    m = MPMAlgo(x, 0.01**3, v, settings=cfg, material=MPMMaterial() if elastic else MPMSand())
+    m = MPMAlgo(
+        x, 0.01**3, v, settings=cfg, material=MPMMaterial() if elastic else MPMSand()
+    )
     # The two planes are clear of the patches during this short impact.
     planes = [[0, 0, 1, 0.035], [1, 0, 0, 0.02]] if obstacle is not None else []
     if incline:
@@ -131,58 +172,129 @@ def local_scene(
         h = 2**-0.5
         planes.append([-h, 0, h, -0.56 * h])
     if obstacle in (None, "tet"):
-        model = impact_model(m, planes=planes, **surface)
+        model = impact_model(m, planes=planes)
     else:
         slab = kinematic_box([0.36, 0.36, 0.06], [0.30, 0.24, 0.17], "slab")
         slab.mode = "kinematic" if obstacle == "rotating" else obstacle
         if primitive == "convex":
-            from enjade.model.primitive import ConvexPolyhedron
-            slab.convex_parts = (ConvexPolyhedron(slab.points, slab.triangles),)
+            from enjade.core.layout.primitive import ConvexPolyhedron
+
+            slab.convex_parts = (
+                ConvexPolyhedron(
+                    slab.points, tuple(np.asarray(slab.triangles, dtype=np.int32))
+                ),
+            )
         elif primitive is not None:
             slab.primitives = (primitive,)
-        model = Model.mesh([], bodies=[slab], planes=planes, mpm=m,
-                           contact=ContactSettings(margin=.003, friction=0.), **surface)
+        model = _compile.mesh(
+            [],
+            bodies=[slab],
+            planes=planes,
+            mpm=m,
+            contact=ContactSettings(margin=0.003, friction=0.0),
+        )
     coordinates = "auto" if spatial == "auto" else ("unit" if spatial else None)
-    solver = SolverSettings(affine_bodies=affine, joint_dat=affine, inner=5, residual_forwarding=False,
-                            hybrid_dat_coordinates=coordinates, record_dat_stats=spatial is True)
+    solver = SolverSettings(
+        affine_bodies=affine,
+        joint_dat=affine,
+        inner=5,
+        residual_forwarding=False,
+        hybrid_dat_coordinates=coordinates,
+        record_dat_stats=spatial is True,
+    )
     return simulation(model, solver, cache_slack)
 
 
-def mixed_trial(obstacle, spatial=True, *, graph=True, steps=3, elastic=False, speed=10., n=4, cap=2048, incline=False):
-    m, s = local_scene(True, n=n, cap=cap, speed=speed, obstacle=obstacle, spatial=spatial,
-                       incline=incline, elastic=elastic)
+class ImpactFrame(TypedDict):
+    dz: float
+    free_vz: float
+    near_vz: float
+    rows: int | None
+    solver: str
+
+
+def mixed_trial(
+    obstacle: str | None,
+    spatial: bool | str = True,
+    *,
+    graph: bool = True,
+    steps: int = 3,
+    elastic: bool = False,
+    speed: float = 10.0,
+    n: int = 4,
+    cap: int = 2048,
+    incline: bool = False,
+):
+    m, s = local_scene(
+        True,
+        n=n,
+        cap=cap,
+        speed=speed,
+        obstacle=obstacle,
+        spatial=spatial,
+        incline=incline,
+        elastic=elastic,
+    )
     if graph:
         s.enable_graph()
     w = s.world
     assert s.effective_pcg_options[0].hybrid_dat_coordinates == "unit"
-    frames, points, tools = [], [m.x.numpy()], [w.positions()[m.fem_offset:]]
+    frames: list[ImpactFrame] = []
+    points, tools = (
+        [m.x.numpy(expected=np.float32)],
+        [w.positions()[m.fem_offset :]],
+    )
     m.check()
     for t in range(1, steps + 1):
         if obstacle == "rotating":
-            a = .30 * t / steps
-            w.set_body_target("slab", [.30, .24, .17 + .012 * t / steps], [np.cos(a), 0, np.sin(a), 0])
+            a = 0.30 * t / steps
+            w.set_body_target(
+                "slab",
+                [0.30, 0.24, 0.17 + 0.012 * t / steps],
+                [np.cos(a), 0, np.sin(a), 0],
+            )
         elif obstacle == "kinematic":
-            w.set_body_target("slab", [.30, .24, .17 + .018 * t], [1, 0, 0, 0])
+            w.set_body_target("slab", [0.30, 0.24, 0.17 + 0.018 * t], [1, 0, 0, 0])
         s.step()
         m.check()
-        points.append(m.x.numpy())
-        shape = w.positions()[m.fem_offset:]
+        points.append(m.x.numpy(expected=np.float32))
+        shape = w.positions()[m.fem_offset :]
         tools.append(shape)
         if obstacle in (None, "tet"):
             interior, surface, p = tet_gap(m, s)
             assert interior > 0
-            dz = p[:, 2].mean() - .18
+            dz = p[:, 2].mean() - 0.18
         else:
             # Signed distance in the slab's current local frame.
             center = shape.mean(0)
-            axes = shape[[4, 2, 1]] - shape[0]
-            axes /= np.linalg.norm(axes, axis=1, keepdims=True)
-            d = abs((m.embedding_state.positions.numpy() - center) @ axes.T) - [.18, .18, .03]
-            surface = (np.linalg.norm(np.maximum(d, 0), axis=1) + np.minimum(d.max(axis=1), 0)).min()
-            dz = center[2] - .17
-        assert surface > (0 if elastic or obstacle is None else .005)
-        near, far = np.split(m.v.numpy()[:, 2], 2)
+            axes = np.asarray(shape[[4, 2, 1]] - shape[0])
+            axes /= np.asarray(np.linalg.norm(axes, axis=1, keepdims=True))
+            d = abs(
+                (m.embedding_state.positions.numpy(expected=np.float32) - center)
+                @ axes.T
+            ) - [
+                0.18,
+                0.18,
+                0.03,
+            ]
+            surface = (
+                np.sqrt(np.sum(np.maximum(d, 0) ** 2, axis=1))
+                + np.minimum(d.max(axis=1), 0)
+            ).min()
+            dz = center[2] - 0.17
+        assert surface > (0 if elastic or obstacle is None else 0.005)
+        near, far = np.split(m.v.numpy(expected=np.float32)[:, 2], 2)
         report = s.dat_report()
-        frames.append(dict(dz=dz, free_vz=far.mean(), near_vz=near.mean(), rows=report.get("final_rows"),
-                           solver=report.get("dat_solver")))
+        assert "dat_solver" in report
+        if spatial is True:
+            assert "final_rows" in report
+        frames.append(
+            {
+                "dz": float(dz),
+                "free_vz": float(far.mean()),
+                "near_vz": float(near.mean()),
+                "rows": report.get("final_rows"),
+                "solver": report["dat_solver"],
+            }
+        )
     return frames, np.array(points), np.array(tools)

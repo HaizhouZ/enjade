@@ -24,15 +24,15 @@ else:
 
 import numpy as np
 import enjade
-from enjade.model.scene import CONTACT_FORMS
+from enjade.api.model import CONTACT_FORMS
 if "--verify-installed-wheel" in sys.argv and Path(enjade.__file__).resolve().is_relative_to(ROOT / "src"):
     raise ValueError("Installed-wheel verification must not import enjade from this source checkout")
 from evidence import ExperimentRecord, digest
-from enjade.common import runtime as gpu
-from enjade.aot.dispatch import artifact_directory
-from enjade.model.scene import Model
-from enjade.model.trajectory import RecordedJointTrajectory
-from enjade.solver.runtime import Simulation, SolverComparison, SolverSettings, SimulationCfg
+from enjade.backend import runtime as gpu
+from enjade.backend.aot.dispatch import artifact_directory
+from enjade.api.model import Model
+from enjade.execution.trajectory import RecordedJointTrajectory
+from enjade.api.simulation import Simulation, SolverComparison, SolverSettings, SimulationCfg
 
 SOURCE = ROOT / "experiments/contact/fixtures/franka-combined-thickness"
 HASHES = {
@@ -64,7 +64,7 @@ def setup_joint_dat_workspace(max_frames=1260, *, pcg_radius=0, audit_contact_qu
         # Native AL scene enables finger–finger contact and suppresses other
         # robot self-pairs. All robot–cloth and robot–table pairs remain active.
         import trimesh
-        from enjade.model.materials import AffineMaterial
+        from enjade.api.materials import AffineMaterial
         for body in model.bodies:
             mesh = trimesh.Trimesh(body.points, body.triangles, process=False)
             body.orthogonality_energy = AffineMaterial.from_stiffness(
@@ -153,7 +153,7 @@ def run_tilted_fold(out, *, joint_solver="maximal_jacobi", original_tilt=False, 
     out.mkdir(parents=True, exist_ok=False)
     inputs = [__file__, SOURCE / "motion.npz", SOURCE / "model.npz", SOURCE / "run.json",
               Path(__file__).with_name("maximal_scalar") / "supported_grasp.py",
-              ROOT / "examples/franka_fold_plan.py", *(artifact_directory("hybrid_dat") / name for name in ("any.so", "recovery.so"))]
+              ROOT / "examples/franka_fold_plan.py", *(artifact_directory() / name for name in ("solver_vertex_kernels.so", "contact_contact_area.so", "contact_recovery.so"))]
     libuipc_grasp = libuipc_grasp or (global_ccd and not original_tilt)
     if libuipc_grasp:
         inputs.append(ROOT / "experiments/baselines/libuipc_franka_policy.py")
@@ -204,7 +204,7 @@ def run(out, frames, contact_trace=False, trace_window=(240, 370),
     inputs = [__file__, SOURCE / 'migration.json', *[SOURCE / n for n in HASHES]]
     if replan:
         inputs.extend([ROOT / 'examples/franka_fold_plan.py', ROOT / 'experiments/robot/fold_transport.py'])
-    inputs.extend((artifact_directory("hybrid_dat") / name for name in ("any.so", "recovery.so")))
+    inputs.extend((artifact_directory() / name for name in ("solver_vertex_kernels.so", "contact_contact_area.so", "contact_recovery.so")))
     with ExperimentRecord(out, inputs=inputs) as record:
         model, meta, reference, sim, trajectory = setup(frames, coarse_modes=coarse_modes, pd_cloth=pd_cloth)
         assert frames < len(reference)
@@ -285,8 +285,8 @@ def _run_windows(run, counts, *, timed):
     pending = []
     with ExitStack() as cleanup:
         def event():
-            handle = gpu._cuda(cu.cudaEventCreate)
-            cleanup.callback(gpu._cuda, cu.cudaEventDestroy, handle)
+            handle = gpu.cuda_call(cu.cudaEventCreate)
+            cleanup.callback(gpu.cuda_call, cu.cudaEventDestroy, handle)
             return handle
 
         start = time.perf_counter()
@@ -294,15 +294,15 @@ def _run_windows(run, counts, *, timed):
             if timed:
                 stream = gpu.current_stream().cuda_stream
                 begin, end = event(), event()
-                gpu._cuda(cu.cudaEventRecord, begin, stream)
+                gpu.cuda_call(cu.cudaEventRecord, begin, stream)
             run.launch(count)
             if timed:
-                gpu._cuda(cu.cudaEventRecord, end, stream)
+                gpu.cuda_call(cu.cudaEventRecord, end, stream)
                 pending.append((count, begin, end))
         status = run.result()
         wall = time.perf_counter() - start
         segments = [
-            dict(frames=count, gpu_ms=float(gpu._cuda(cu.cudaEventElapsedTime, begin, end)))
+            dict(frames=count, gpu_ms=float(gpu.cuda_call(cu.cudaEventElapsedTime, begin, end)))
             for count, begin, end in pending
         ]
     return status, wall, segments
@@ -422,7 +422,7 @@ def run_replanned(out, model, meta, reference, sim, trajectory, finger_preload_n
 def benchmark_fold(out, worlds, execution, joint_solver, *, inner=10, audit_contact_queues=False, outer_speed=None, inner_rtol=None, pcg_radius=0, joint_io=False):
     from functools import lru_cache
     from maximal_scalar.supported_grasp import TiltedGrasp
-    from enjade.model.trajectory import IndependentJointTrajectories
+    from enjade.execution.trajectory import IndependentJointTrajectories
     from experiments.robot.fold_transport import check
 
     out.mkdir(parents=True, exist_ok=False)
@@ -434,7 +434,7 @@ def benchmark_fold(out, worlds, execution, joint_solver, *, inner=10, audit_cont
                 outer=sim.sweeps, inner=sim.pcg_options.inner,
                 finger_preload_n=2., worlds=worlds, execution=execution,
                 controller_mode="timed_tilted_grasp")
-    meta["aot_manifests"] = {str(path): digest(path) for kind in ("artifacts", "pcg_artifacts", "hybrid_dat")
+    meta["aot_manifests"] = {str(path): digest(path) for kind in ("artifacts", "pcg_artifacts")
                              for path in sorted(artifact_directory(kind).glob("*manifest.json"))}
     meta["solver"] = asdict(sim.pcg_options)
     model.save(out/"model.npz")

@@ -17,7 +17,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 G1 = HERE / "fixtures/throughput/g1.npz"
-G1_SHA = "8c871431cc659d7e640c088106b4bad12475de0fbf4d1eafd0a7e2698ec966e6"
+G1_SHA = "ccfaca3646fcc042c88a25d90e5f0ed872e9d5a4f4847f8facdccdceef3cc149"
 G1_WINDOWS = [("same", n) for n in (1, 16, 64, 128, 256, 512)] + [("mixed", 128), ("stagger", 128)]
 
 
@@ -39,7 +39,27 @@ def replay(script, out, *options):
                 raise SystemExit(f"{script} failed. See {log.name}")
 
 
-def signature(path, row):
+def diagnostic_signature(stats: object, previous: str | None = None) -> tuple[str, str]:
+    """Keep a full digest. Recognize only a provably additive schema change."""
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+    current = digest(stats)
+    if previous is not None and previous != current:
+        def prior_schema(item):
+            if isinstance(item, list):
+                return [prior_schema(v) for v in item]
+            if isinstance(item, dict):
+                return {k: prior_schema(v) for k, v in item.items()
+                        if not (k == "contact_models" and "pcg" in item and isinstance(v, dict))}
+            return item
+
+        if digest(prior_schema(stats)) == previous:
+            return current, "+contact_models"
+    return current, ""
+
+
+def signature(path, row, previous=None):
     """Hash arrays and diagnostics separately from timings and build metadata."""
     digest = hashlib.sha256()
     robot = row["scene"] == "franka"
@@ -60,7 +80,7 @@ def signature(path, row):
         for i in range(int(row["repeats"])):
             data = read(path / f"{i}.json")
             stats.append([data[k] for k in ("status", "warm", "final", "sha256")])
-    return digest.hexdigest(), hashlib.sha256(json.dumps(stats, sort_keys=True).encode()).hexdigest()
+    return digest.hexdigest(), *diagnostic_signature(stats, previous)
 
 
 def mesh_cases(out, reference_dir, joint_io):
@@ -115,7 +135,7 @@ def g1_cases(out, previous, joint_io, linesearch):
                          p95_ms=timing.get("p95_ms", ""))
 
 
-def check_results(summary, expected, max_regression):
+def check_results(summary: Path, expected: set[str], max_regression: float | None) -> None:
     """Check every workload independently, without averaging across scenes."""
     with summary.open() as f:
         rows = list(csv.DictReader(f))
@@ -135,7 +155,10 @@ def check_results(summary, expected, max_regression):
             print(f"  {pct:+7.2f}%  {label}")
     if errors:
         raise SystemExit("Changed trajectories or solver records: " + ", ".join(errors))
-    if max_regression is not None and any(-pct > max_regression for pct, _ in declines):
+    if max_regression is not None and any(
+        -pct > max_regression and not math.isclose(-pct, max_regression, rel_tol=0, abs_tol=1e-12)
+        for pct, _ in declines
+    ):
         raise SystemExit(f"Throughput regression exceeded {max_regression:g}%")
     print(f"Completed {len(rows)} cases")
 
@@ -175,7 +198,7 @@ def main():
             mesh_reference = previous
             for name in required:
                 ref = reference[name]
-                ref["trajectory"], ref["diagnostics"] = signature(previous / name, ref)
+                ref["trajectory"], ref["diagnostics"], _ = signature(previous / name, ref)
         for name in required:
             ref = reference[name]
             if not ref.get("trajectory") or not ref.get("diagnostics"):
@@ -184,7 +207,7 @@ def main():
                 parser.error(f"{name}: invalid reference throughput")
     if args.build:
         subprocess.run(["cmake", "--build", ROOT / "build/cmake", "--parallel", "3"], check=True)
-    for folder in ("artifacts", "pcg_artifacts", "hybrid_dat"):
+    for folder in ("artifacts", "pcg_artifacts"):
         if not (ROOT / "build/native" / folder / "manifest.json").is_file():
             parser.error(f"Missing build/native/{folder}/manifest.json. See docs/build.md")
     if args.output:
@@ -210,13 +233,14 @@ def main():
     if args.suite != "mesh":
         suites.append(g1_cases(out, previous, args.joint_io, args.g1_linesearch))
     with (out / "summary.csv").open("w", newline="") as f:
-        writer = csv.DictWriter(f, fields + ["reference_fps", "change_pct", "matches"] + checks)
+        writer = csv.DictWriter(f, fields + ["reference_fps", "change_pct", "matches"] + checks + ["schema_change"])
         writer.writeheader()
         for suite in suites:
             for path, data in suite:
                 row = {k: data.get(k, "") for k in fields}
-                row.update(zip(checks, signature(path, data)))
                 name, fps = row["id"], float(row["fps"])
+                prior = reference[name]["diagnostics"] if previous else None
+                row["trajectory"], row["diagnostics"], row["schema_change"] = signature(path, data, prior)
                 if not math.isfinite(fps) or fps <= 0:
                     raise ValueError(f"{name}: invalid throughput")
                 if row["scene"] == "g1":
@@ -228,9 +252,12 @@ def main():
                 if previous:
                     ref = reference[name]
                     pct = 100 * (fps / float(ref["fps"]) - 1)
-                    diff = [k for k in checks if ref[k] != row[k]]
+                    diff = [k for k in checks if ref[k] != row[k]
+                            and not (k == "diagnostics" and row["schema_change"])]
                     row.update(reference_fps=ref["fps"], change_pct=pct, matches=not diff)
-                    detail = f"{pct:+7.1f}%  " + ("changed " + ", ".join(diff) if diff else "identical")
+                    detail = f"{pct:+7.1f}%  " + ("changed " + ", ".join(diff) if diff else "matched")
+                    if row["schema_change"]:
+                        detail += "  schema " + row["schema_change"]
                 writer.writerow(row)
                 f.flush()
                 if previous or row["scene"] == "g1":

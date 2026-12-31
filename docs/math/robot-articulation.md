@@ -79,7 +79,7 @@ It vanishes for a coordinate linear in the body state. The endpoint
 search instead uses the difference of directional derivatives at the
 candidate. Both use $k_*=k_p+k_d/h$ for a drive.
 
-**Implementation.** `model/joint.py` defines `affine_joint_geometry` and
-`_joint_state`. `model/joints.py` contains host geometry and unit conversion.
-`model/affine.py` implements `joint_work_correction`.
+**Implementation.** `interactions/joint/joint.py` defines `affine_joint_geometry` and
+`_joint_state`. `core/layout/joints.py` contains host geometry and unit conversion.
+`domains/rigid/affine.py` implements `joint_work_correction`.
 The [trial update](runtime.md) and contact recovery share this outer loop.

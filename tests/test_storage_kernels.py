@@ -2,14 +2,16 @@ import cuda.bindings.driver as cuda
 import numpy as np
 from solver_helpers import probe_library
 
-from enjade.common import runtime as gpu
-from enjade.model.mesh import arange, gather, tensor
+from enjade.backend import runtime as gpu
+from enjade.core.layout.mesh import arange, gather, tensor
 
 
-def fill(target, value):
-    bits = int(np.asarray(value, dtype=target.dtype).view(f"int{8 * target.element_size()}"))
-    matrix = target._storage_matrix()
-    gpu._storage_kernels()[np.dtype(target.dtype)][1](
+def fill(target: gpu.Tensor, value: float) -> None:
+    bits = int(
+        np.asarray(value, dtype=target.dtype).view(f"int{8 * target.element_size()}")
+    )
+    matrix = target
+    gpu.storage_kernels()[target.element_size()][1](
         matrix.cute_pointer,
         matrix.shape[0],
         matrix.shape[1],
@@ -20,9 +22,9 @@ def fill(target, value):
     )
 
 
-def copy(source, target):
-    source_matrix, target_matrix = source._storage_matrix(), target._storage_matrix()
-    gpu._storage_kernels()[np.dtype(target.dtype)][0](
+def copy(source: gpu.Tensor, target: gpu.Tensor) -> None:
+    source_matrix, target_matrix = source, target
+    gpu.storage_kernels()[target.element_size()][0](
         source_matrix.cute_pointer,
         target_matrix.cute_pointer,
         source_matrix.shape[0],
@@ -41,7 +43,9 @@ def check_index_operations():
         for reverse in (False, True):
             result = arange(count, reverse=reverse)
             expected = np.arange(count, dtype=np.int32)
-            np.testing.assert_array_equal(result.numpy(), expected[::-1] if reverse else expected)
+            np.testing.assert_array_equal(
+                result.numpy(), expected[::-1] if reverse else expected
+            )
         for dtype in ("float32", "int32"):
             for width in (0, 1, 4):
                 source = rng.integers(-100, 100, size=(17, width)).astype(dtype)
@@ -89,9 +93,14 @@ def test_storage_kernels():
         expected[2:17:2, 1:17:3] = host[1:16:2, 2:18:3]
         np.testing.assert_array_equal(other.numpy(), expected)
         graph = gpu.Graph()
-        with graph.capture():
+
+        def record_commands(
+            target: gpu.Tensor = target, destination: gpu.Tensor = destination
+        ) -> None:
             fill(target, 0)
             copy(target, destination)
+
+        graph.capture(record_commands)
         graph.replay()
         expected[2:17:2, 1:17:3] = 0
         np.testing.assert_array_equal(other.numpy(), expected)
@@ -116,7 +125,9 @@ def test_storage_kernels():
             base[1:2050].fill_(value)
             actual = base.numpy()[1:2050]
             expected = np.full(2049, value, dtype=dtype)
-            np.testing.assert_array_equal(actual.view(np.uint8), expected.view(np.uint8))
+            np.testing.assert_array_equal(
+                actual.view(np.uint8), expected.view(np.uint8)
+            )
 
 
 def test_row_arena():
@@ -127,8 +138,9 @@ def test_row_arena():
         for order in range(1, 13):
             pool = unit << order
             occupied = np.zeros(pool, bool)
-            slots = {}
-            requests, expected = [], []
+            slots: dict[int, tuple[int, int]] = {}
+            requests: list[tuple[int, int, int]] = []
+            expected: list[int] = []
             for _ in range(2000):
                 row = int(random.integers(32))
                 if row in slots:
@@ -140,7 +152,11 @@ def test_row_arena():
                     length = int(random.integers(1, min(pool, 128 * unit) + 1))
                     size = unit << (((length + unit - 1) // unit - 1).bit_length())
                     base = next(
-                        (at for at in range(0, pool, size) if not occupied[at : at + size].any()),
+                        (
+                            at
+                            for at in range(0, pool, size)
+                            if not occupied[at : at + size].any()
+                        ),
                         -1,
                     )
                     if base >= 0:

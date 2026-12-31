@@ -1,25 +1,27 @@
 import numpy as np
 import pytest
 
-from enjade import Model, Plasticity, Simulation, SimulationCfg
-
+import enjade as ej
+from enjade import Plasticity, Simulation, SimulationCfg
 
 Q = np.vstack((np.zeros(3), np.eye(3) * 0.1))
 CFG = SimulationCfg(gravity=(0, 0, 0))
 
 
-def solid(H=3000):
-    return Model.mesh(
-        Q,
-        tets=[[0, 1, 2, 3]],
-        pinned=range(4),
-        solid=(1e5, 0.3, 0),
-        plasticity=Plasticity(yield_stress=1000, hardening=H),
-    )
+def solid(H: int = 3000):
+    return ej.SceneCfg(
+        fem=ej.MeshCfg(
+            positions=Q,
+            tets=[[0, 1, 2, 3]],
+            pinned=range(4),
+            solid=(100000.0, 0.3, 0),
+            plasticity=Plasticity(yield_stress=1000, hardening=H),
+        )
+    ).to_model()
 
 
 @pytest.mark.parametrize("H", [0, 3000])
-def test_j2_objective_and_isochoric(H):
+def test_j2_objective_and_isochoric(H: int):
     m = solid(H)
     sim = Simulation(m, cfg=CFG, num_envs=3)
     sim.enable_graph()
@@ -39,7 +41,9 @@ def test_j2_objective_and_isochoric(H):
     Fe = S @ inv_fp
     B = Fe @ Fe.T
     tau = (1e5 / 2.6) * (B - np.trace(B) / 3 * np.eye(3))
-    assert np.linalg.norm(tau) * np.sqrt(1.5) == pytest.approx(1000 + H * alpha, abs=0.2)
+    assert np.linalg.norm(tau) * np.sqrt(1.5) == pytest.approx(
+        1000 + H * alpha, abs=0.2
+    )
     sim.reset([1])
     assert sim.worlds[1].reference_snapshot()[field][0] == 0
     assert sim.worlds[0].reference_snapshot()[field][0] == alpha
@@ -48,15 +52,15 @@ def test_j2_objective_and_isochoric(H):
 def test_j2_compressed_tet_preserves_rest_volume():
     sim = Simulation(solid(0), cfg=CFG)
     w = sim.world
-    w.set_targets(Q @ np.diag([1., 1., 2.e-5]))
+    w.set_targets(Q @ np.diag([1.0, 1.0, 2.0e-5]))
     sim.step()
     state = w.reference_snapshot()
     assert state["equivalent_plastic_strain"][0] > 0
-    assert np.linalg.det(.1*state["tet_poses"][0]) == pytest.approx(1, abs=2.e-5)
+    assert np.linalg.det(0.1 * state["tet_poses"][0]) == pytest.approx(1, abs=2.0e-5)
 
 
 def test_component_labels_use_local_vertices():
-    from enjade.model.mesh import component_ids, offset_indices
+    from enjade.core.layout.mesh import component_ids, offset_indices
 
     cells = np.array([[4, 6, 7], [2, 1, 0], [5, 7, 6], [3, 2, 0]], np.int32)
     local = offset_indices(cells + 1000000, -1000000)

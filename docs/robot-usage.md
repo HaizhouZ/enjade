@@ -2,7 +2,25 @@
 
 See [Robots and URDF](sphinx/robots.rst) for installation, a downloadable two-link arm, named controls and robot–cloth simulation. The [API reference](sphinx/api.rst) covers model queries, state export and solver settings.
 
-For programmatic construction, create bodies and joints with `BodyModel` and `JointModel`, then attach them with `model.with_bodies(bodies, joints=joints)`. The parent ID -1 denotes the world. The free axis is the local z axis of the joint frames. Ball joints have no scalar drive. Adjacent bodies do not collide by default.
+Install the `mjcf` extra for MuJoCo XML models. Choose a robot configuration
+inside the same scene as the other materials.
+
+```python
+from enjade import MJCFCfg, SceneCfg, Simulation, URDFCfg
+
+scene = SceneCfg(robot=MJCFCfg(path="arm.xml", analytic=True))
+# For URDF files use SceneCfg(robot=URDFCfg(path="arm.urdf")).
+sim = Simulation(scene)
+```
+
+The MJCF importer reads analytic primitives through MuJoCo's `MjSpec`. It
+uses compiled geometry, including scaled meshes and `fromto` capsules.
+It preserves the root pose and body-local hinge anchors. Each body can
+have one hinge or slide joint, or be fixed to its parent. Unspecified
+joint positions default to MuJoCo’s compiled reference coordinates.
+Supply absolute joint positions in radians for hinges and metres for slides.
+
+For programmatic construction, create bodies and joints with `BodyModel` and `JointModel`, then pass them to `SceneCfg(obstacles=tuple(bodies), joints=tuple(joints))`. The parent ID -1 denotes the world. The free axis is the local z axis of the joint frames. Ball joints have no scalar drive. Adjacent bodies do not collide by default.
 
 ## Box contact with a deformable mesh
 

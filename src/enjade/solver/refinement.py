@@ -1,14 +1,36 @@
 """Device-resident state reused between mesh geometry refreshes."""
 
-from enjade.aot.dispatch import programs
-from enjade.common import runtime as gpu
-from enjade.model.data import TransitionPhase
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Protocol
+
+from enjade.backend import runtime as gpu
+from enjade.backend.aot.dispatch import solver_kernels
+from enjade.core.layout.data import TransitionPhase
+
+if TYPE_CHECKING:
+    from enjade.core.capabilities import ContactStages, RigidStages
+    from enjade.core.data import IntegrationData
+    from enjade.solver.assembly.bsr.step import AssemblyAlgo
+    from enjade.solver.assembly.local_step import PlaneStoreAlgo
+
+    class _RefinementSolver(Protocol):
+        integration: IntegrationData[gpu.Tensor]
+        assembly: AssemblyAlgo
+        contact: ContactStages
+        plane: PlaneStoreAlgo
+        body_transition: RigidStages | None
+        states: dict[TransitionPhase, tuple[gpu.BoundLaunch, ...]]
+
+        def refresh_outer(self, first: int) -> None: ...
+        def assemble_outer(self, first: int) -> None: ...
 
 
 class Refinement:
     period = 4
 
-    def __init__(self, solver):
+    def __init__(self, solver: _RefinementSolver) -> None:
         self.solver = solver
         self.reuse = False
         g = solver.integration
@@ -18,6 +40,7 @@ class Refinement:
         # next numeric assembly needs in exactly its post-refresh layout.
         inputs = [solver.plane.data.active, g.status[:, 1:2]]
         if solver.contact.mesh_contacts:
+            assert a.cursor is not None and a.vertex_degrees is not None
             inputs += [
                 a.cursor,
                 a.data.degrees,
@@ -28,15 +51,14 @@ class Refinement:
                 a.vertex_degrees,
             ]
         self.topology = [(x, x.clone()) for x in inputs]
-        self.rigid_diagonal = None
-        self.load = None
+        self.rigid_diagonal: gpu.Tensor | None = None
+        self.load: Callable[[], None] | None = None
         body = solver.body_transition
-        native = programs().solver.refinement
         if body is not None:
             r = body.data
             self.rigid_diagonal = r.diagonal.clone()
             self.load = gpu.BoundLaunch(
-                native.body_load,
+                solver_kernels().refinement_ops.kernel.refinement_body_load,
                 r.trial.as_cute(2),
                 r.inertia.as_cute(2),
                 r.parameters.as_cute(2),
@@ -47,13 +69,14 @@ class Refinement:
             )
         self.bind_force()
 
-    def bind_force(self):
+    def bind_force(self) -> None:
         a, g = self.solver.assembly, self.solver.integration
-        native = programs().solver.refinement
-        self.force = None
+        self.force: Callable[[], None] | None = None
         if a.data.nt:
             self.force = gpu.BoundLaunch(
-                native.forces(a.material.reinforced),
+                solver_kernels().assembly.element_material.kernel.refinement_forces(
+                    a.material.reinforced
+                ),
                 a.data.forces.as_cute(1),
                 a.local.plan.elements.as_cute(1),
                 g.aligned.as_cute(2),
@@ -65,7 +88,7 @@ class Refinement:
                 a.tetrahedral,
             )
 
-    def prepare(self, outer, first):
+    def prepare(self, outer: int, first: int) -> None:
         s = self.solver
         self.reuse = outer % self.period != 0
         if self.reuse:
@@ -79,22 +102,24 @@ class Refinement:
                 saved.copy_(tensor)
         s.assemble_outer(first)
 
-    def bulk(self):
+    def bulk(self) -> None:
         s = self.solver
         a = s.assembly
         if self.reuse:
             if self.force is not None:
                 self.force()
             if self.load is not None:
+                assert s.body_transition is not None and self.rigid_diagonal is not None
                 s.body_transition.data.diagonal.copy_(self.rigid_diagonal)
                 self.load()
         else:
             a.prepare_bulk()
             if s.body_transition is not None:
+                assert self.rigid_diagonal is not None
                 s.body_transition.call_bulk()
                 self.rigid_diagonal.copy_(s.body_transition.data.diagonal)
 
-    def restart_trial(self):
+    def restart_trial(self) -> None:
         s = self.solver
         s.integration.trial.copy_(s.integration.anchor)
         if s.body_transition is not None:

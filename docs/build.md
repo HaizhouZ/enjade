@@ -1,6 +1,6 @@
 # Building EnJade
 
-Follow the [installation guide](sphinx/install.rst) to install directly from source. Build on Linux with Python 3.13, CUDA Toolkit 13+, a compatible C++ compiler, Clang 22+, CMake 3.27+, Ninja and taskset. The runtime targets Python 3.11+. The build pins NVIDIA CUTLASS DSL 4.6.1.
+Follow the [installation guide](sphinx/install.rst) to install directly from source. Build on Linux with Python 3.13, CUDA Toolkit 13+, a compatible C++ compiler, Clang 22+, CMake 3.27+, Ninja and taskset. The runtime targets Python 3.12–3.13. The build pins NVIDIA CUTLASS DSL 4.6.1.
 
 ## Local development
 
@@ -19,20 +19,25 @@ CMake checks host types before kernel discovery. Every default build runs
 [host contracts](contracts/architecture.md#host-interfaces) before native compilation,
 including builds with no source changes. Invalid typed bindings, multiple PCG
 dispatch sites, resource ownership violations and unconfirmed CrossHair
-postconditions stop the build. Install the pinned tools from
-`requirements-kernel.txt` when updating a build environment. Prebuilt wheels
-need neither tool at runtime.
+postconditions stop the build. Tach also checks the [ownership graph](contracts/ownership.mmd)
+and each AOT group's import visibility, including type-only imports. Each
+`kernel.py` package must pass kCuteDSL lint and strict audit.
 
-CMake schedules three jobs and pins code generators to individual logical CPUs. The default output directories are `build/native/artifacts` and `build/native/pcg_artifacts`. CMake links the Hybrid DAT kernels ahead of time. Checkout builds also produce `build/native/unit_probes.so` for pytest. To rebuild the cloth FB libraries under `build/native/hybrid_dat`, run `cmake --build build/cmake --target cloth_fb_kernels -j1`.
+Run `cmake --build build/cmake --target kcutedsl_check` for the full migration
+check. It includes the remaining legacy kernels and host modules. This check
+currently fails. Install the pinned build tools from `requirements-kernel.txt`.
+Prebuilt wheels use kCuteDSL host contracts at runtime.
 
-The CuTe DSL build includes MPM, ST-FLIP, Cosserat rods, cohesive shell interfaces,
+CMake schedules three jobs and pins code generators to individual logical CPUs. The default output directories are `build/native/artifacts` and `build/native/pcg_artifacts`. CMake links the Hybrid DAT kernels ahead of time. Checkout builds also produce `build/native/unit_probes.so` for pytest. Cloth FB variants and Hybrid DAT use the same kernel inventory and build target as other contact kernels.
+
+The CuTe DSL build includes MPM, ST-FLIP, Cosserat rods,
 contact scheduling, history remapping, environment reset and
 multihop factor setup in the main AOT manifest. If you configure CMake with
 `-DVERTEX_NATIVE_DIR=/absolute/path`, export the same `VERTEX_NATIVE_DIR`
 when running Python to load the matching AOT artifacts.
 Without an override, a checkout uses `build/native`. Wheels install the
-CuTe kernel manifest under `enjade/aot/artifacts` and the support libraries
-under `enjade/aot/pcg_artifacts`.
+CuTe kernel manifest under `enjade/backend/aot/artifacts` and the support libraries
+under `enjade/backend/aot/pcg_artifacts`.
 
 ## Packaging with a separate toolchain
 

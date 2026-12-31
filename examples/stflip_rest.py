@@ -9,15 +9,17 @@ import numpy as np
 from stflip_suite import aot_hashes
 from stflip_compare import pour
 
-from enjade.model.trajectory import KinematicJointTrajectory
-from enjade.solver.stflip import STFLIP, STFLIPSettings
+from enjade.execution.trajectory import KinematicJointTrajectory
+from enjade import STFLIPCfg, STFLIPSettings, Simulation, SimulationCfg, SolverSettings
 
 
 def run(dest, hz, mode, seconds, pcg, slip=None):
     dt = 1 / hz
-    p, sim, controller, meta = pour(dest, dt)
-    keys = controller.targets.numpy()
     steps = round(seconds * hz)
+    if steps < 1:
+        raise ValueError("Duration must cover at least one time step")
+    p, scene, controller, meta = pour(dest, dt)
+    keys = controller.targets.numpy()
     control = mode != "pour"
     if control:
         # Same fixed cup, four complete layers at the original particle spacing.
@@ -47,7 +49,10 @@ def run(dest, hz, mode, seconds, pcg, slip=None):
         hysteresis=0 if mode in ("bare", "zero") else 10,
         gravity=(0.0, 0.0, 0.0) if mode == "zero" else (0.0, 0.0, -9.81),
     )
-    f = STFLIP(p, np.zeros_like(p), cfg, simulation=sim, controller=controller)
+    scene.fluids = {"water": STFLIPCfg(positions=p, settings=cfg)}
+    sim = Simulation(scene, cfg=SimulationCfg(dt=dt, sweeps=8, solver=SolverSettings(inner=5)))
+    f = sim.flow
+    replay = sim.capture_run(controller=controller)
     np.save(dest / "controls.npy", keys)
     np.save(dest / "initial.npy", p)
     meta.update(
@@ -66,7 +71,7 @@ def run(dest, hz, mode, seconds, pcg, slip=None):
     energy = []
     old = p
     for k in range(1, steps + 1):
-        f.step()
+        replay.launch(1).result()
         st = f.check()
         energy.append(f.ledger.numpy())
         u = f.v.numpy().astype(float)
@@ -99,7 +104,7 @@ def run(dest, hz, mode, seconds, pcg, slip=None):
                 st[0],
             ]
         )
-        if k % max(1, round(0.04 * hz)) == 0:
+        if k == steps or k % max(1, round(0.04 * hz)) == 0:
             pos.append(x.astype("f"))
             times.append(k * dt)
             poses.append(sim.worlds[0].body_pose.numpy()[11])

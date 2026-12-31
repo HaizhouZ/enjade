@@ -1,0 +1,1 @@
+"""Per-contact area weighting."""

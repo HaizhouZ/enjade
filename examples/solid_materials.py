@@ -10,14 +10,20 @@ from pathlib import Path
 import numpy as np
 
 from enjade import (
-    CudaRod,
+    ClothCfg,
     FibericFEM,
-    Model,
+    MPMCfg,
+    MPMClay,
+    MPMSettings,
+    MPMSnow,
+    MeshCfg,
+    PlaneCfg,
     Plasticity,
+    SceneCfg,
     Simulation,
     SimulationCfg,
+    TriangleMeshCfg,
 )
-from enjade.model.particles import MPMAlgo, MPMClay, MPMSettings, MPMSnow
 
 
 def save(path, dt, frames, **fields):
@@ -52,7 +58,7 @@ def carton(path):
         bending_damping_time=0.002,
     )
     size = [0.15, 0.12, 0.15]
-    ref = paper.box(size, divisions=n)
+    ref = SceneCfg(fem=paper.box(size, divisions=n)).to_model()
     q = ref.rest.numpy()
     mid = np.isclose(q[:, 2], 0.075)
     scores = [
@@ -62,15 +68,17 @@ def carton(path):
     ]
     top = q[:, 2] > 0.149
     pinned = np.flatnonzero((q[:, 2] < 1e-6) | top)
-    m = paper.box(
-        size,
-        divisions=n,
-        pinned_vertices=pinned,
-        scores=scores,
-        plasticity=Plasticity(
-            fiber_yield=(0.05, 0.065), yield_angle=0.12, crease_softening=1.5, rate=80
-        ),
-    )
+    m = SceneCfg(
+        fem=paper.box(
+            size,
+            divisions=n,
+            pinned_vertices=pinned,
+            scores=scores,
+            plasticity=Plasticity(
+                fiber_yield=(0.05, 0.065), yield_angle=0.12, crease_softening=1.5, rate=80
+            ),
+        )
+    ).to_model()
     sim = Simulation(m, cfg=SimulationCfg(dt=dt, gravity=(0, 0, 0), sweeps=8))
     sim.enable_graph()
     load = np.zeros_like(q)
@@ -112,14 +120,16 @@ def beam(path, plastic):
                 row[1], row[2] = row[2], row[1]
             tets.append(row)
     mass = np.bincount(np.ravel(tets)) * 0.012**3 * 900 / 24
-    m = Model.mesh(
-        xyz,
-        tets=tets,
-        pinned=ids[0].ravel(),
-        solid=(4e5, 0.3, 0.012),
-        mass=mass,
-        plasticity=Plasticity(yield_stress=9000, hardening=55000) if plastic else None,
-    )
+    m = SceneCfg(
+        fem=MeshCfg(
+            positions=xyz,
+            tets=tets,
+            pinned=ids[0].ravel(),
+            solid=(400000.0, 0.3, 0.012),
+            mass=mass,
+            plasticity=Plasticity(yield_stress=9000, hardening=55000) if plastic else None,
+        )
+    ).to_model()
     dt = 0.002
     sim = Simulation(m, cfg=SimulationCfg(dt=dt, gravity=(0, 0, 0), sweeps=8))
     sim.enable_graph()
@@ -161,11 +171,12 @@ def impact(path, snow):
         active_node_capacity=8192,
     )
     material = MPMSnow() if snow else MPMClay()
-    m = MPMAlgo(x, dx**3, v, settings=cfg, material=material)
-    model = Model.mesh([], mpm=m, planes=[(0, 0, 1, 0.2)])
+    m = MPMCfg(positions=x, rest_volumes=dx**3, velocities=v, settings=cfg, material=material)
+    model = SceneCfg(mpm={"block": m}, planes={"floor": PlaneCfg(offset=0.2)}).to_model()
     sim = Simulation(model, cfg=SimulationCfg(dt=cfg.dt, gravity=cfg.gravity, sweeps=8))
     sim.enable_graph()
     frames = {"q": [], "jp": [], "lo": []}
+    m = sim.mpm
     for t in range(191):
         m.check()
         p = m.x.numpy()
@@ -186,13 +197,15 @@ def impact(path, snow):
 
 def tet(path, plastic):
     xyz = np.vstack((np.zeros(3), np.eye(3) * 0.1))
-    m = Model.mesh(
-        xyz,
-        tets=[[0, 1, 2, 3]],
-        pinned=[0, 2, 3],
-        solid=(1e5, 0.3, 0.01),
-        plasticity=Plasticity(yield_stress=1000, hardening=3000) if plastic else None,
-    )
+    m = SceneCfg(
+        fem=MeshCfg(
+            positions=xyz,
+            tets=[[0, 1, 2, 3]],
+            pinned=[0, 2, 3],
+            solid=(100000.0, 0.3, 0.01),
+            plasticity=Plasticity(yield_stress=1000, hardening=3000) if plastic else None,
+        )
+    ).to_model()
     dt = 0.002
     sim = Simulation(m, cfg=SimulationCfg(dt=dt, gravity=(0, 0, 0), sweeps=5))
     sim.enable_graph()
@@ -218,41 +231,48 @@ def tet(path, plastic):
 
 
 def rods(path, name):
-    from enjade import CosseratRod, ShellMaterial
+    from enjade import RodCfg, ShellMaterial
 
     dt = 0.004
     if name == "twist":
-        r = CosseratRod(np.linspace([0.0, 0.0, 0.0], [0.0, 0.0, 0.2], 11), pinned=[0])
-        s = CudaRod(r, dt, iterations=8)
+        r = RodCfg(centerline=np.linspace([0.0, 0.0, 0.0], [0.0, 0.0, 0.2], 11), pinned=[0])
+        scene = SceneCfg(rods={"rope": r})
+    elif name == "cross":
+        r = RodCfg(centerline=np.linspace([0, 0, 0.07], [0.16, 0, 0.07], 9))
+        b = RodCfg(
+            centerline=np.linspace([0.08, -0.08, 0.04], [0.08, 0.08, 0.04], 9), pinned=range(9)
+        )
+        scene = SceneCfg(rods={"rope": r, "support": b})
+    elif name == "plate":
+        r = RodCfg(centerline=np.linspace([0.08, 0.14, 0.15], [0.2, 0.14, 0.15], 9))
+        shell = ClothCfg(
+            geometry=TriangleMeshCfg(
+                vertices=[[x, y, 0.12] for y in [0.04, 0.24] for x in [0.04, 0.24]],
+                faces=[[0, 1, 2], [2, 1, 3]],
+            ),
+            material=ShellMaterial(),
+        )
+        scene = SceneCfg(rods={"rope": r}, fem=shell)
+    else:
+        r = RodCfg(centerline=np.linspace([0, 0, 0.035], [0.2, 0, 0.035], 11))
+        scene = SceneCfg(rods={"rope": r}, planes={"floor": PlaneCfg()})
+    sim = Simulation(scene, cfg=SimulationCfg(dt=dt, sweeps=8))
+    s = sim.rod
+    r = s.rods[0]
+    if name == "twist":
         tau = np.zeros_like(r.x)
         tau[-1, 2] = r.stiffness[5] * 2.5
         s.set_load(gravity=0, torques=tau)
-    elif name == "cross":
-        r = CosseratRod(np.linspace([0, 0, 0.07], [0.16, 0, 0.07], 9))
-        b = CosseratRod(
-            np.linspace([0.08, -0.08, 0.04], [0.08, 0.08, 0.04], 9), pinned=range(9)
-        )
-        s = CudaRod((r, b), dt, contact=True)
-    elif name == "plate":
-        r = CosseratRod(np.linspace([0.08, 0.14, 0.15], [0.2, 0.14, 0.15], 9))
-        shell = ShellMaterial().create_model(
-            [[x, y, 0.12] for y in [0.04, 0.24] for x in [0.04, 0.24]],
-            [[0, 1, 2], [2, 1, 3]],
-        )
-        s = CudaRod(r, dt, mesh=shell)
-    else:
-        r = CosseratRod(np.linspace([0, 0, 0.035], [0.2, 0, 0.035], 11))
-        s = CudaRod(r, dt, ground=True, sweeps=8)
     frames = {"q": [], "R": [], "theta": [], "floor": []}
     for t in range({"twist": 48, "cross": 25, "plate": 30, "drop": 60}[name] + 1):
         if t:
-            s.step()
+            sim.step()
             s.download()
         frames["q"].append(np.vstack([a.x for a in s.rods]))
         frames["R"].append(np.vstack([a.R for a in s.rods]))
         frames["theta"].append(np.arctan2(r.R[-1, 1, 0], r.R[-1, 0, 0]))
         frames["floor"].append(
-            s.simulation.worlds[0].positions()[-4:] if name == "plate" else 0
+            sim.world.positions()[-4:] if name == "plate" else 0
         )
     save(path, dt, frames, radius=r.material.radius)
 
@@ -273,7 +293,7 @@ def main():
     ap.add_argument("cases", nargs="+", choices=tuple(cases))
     args = ap.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
-    from enjade.aot.dispatch import artifact_directory
+    from enjade.backend.aot.dispatch import artifact_directory
 
     root = artifact_directory().parent
     hashes = {

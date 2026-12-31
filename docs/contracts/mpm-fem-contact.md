@@ -1,22 +1,27 @@
 # MPM Lite through the existing FEM/contact solver
 
-2026-10-06 user explicitly selects the existing FEM/rigid-contact path. This replaces the unimplemented independent collider proposal.
+## Geometry and contact ownership
 
-1. Particle unload supplies grid nodal mass/momentum and one-point hexahedral material moments. Preserve the eight-node incremental potential; do not replace cells with tetrahedra.
-2. Materials can use a supplied closed surface as their collision representation, with no added particle mass or membrane stiffness. By default each skin sample uses bilinear displacement interpolation on the nearest Cartesian cell face, with exactly four grid corners. Preserve its initial geometric offset from that face; do not snap the material surface to a voxel boundary. Hold this binding fixed during the physical step. The constructor subdivides the supplied surface until its longest edge is no larger than the grid spacing. Topology remains fixed during each step.
-3. Existing LocalPCG owns the joint solve, native normal complementarity, rigid DOFs and solid friction. The MPM operator contributes bulk gradient/tangent and eliminates the dependent collision vertices using the interpolation and its transpose. Contact work and cross-body terms must satisfy the same adjoint map. No independent velocity/position projection is added.
-4. Existing DAT owns feasible geometry. In explicit mesh Hybrid DAT with stable solids and local_dat enabled, expand each endpoint inequality over its embedded grid nodes, merge repeated columns, and lift accepted nodal motion back to samples. For supported grid contacts, MeshBudget determines the need for local DAT from the topology independently of the requested acceptance mode. Default auto and explicit unit both select nodal acceptance. Reject scalar or grouped requests during configuration. Plane-only limits can still use scalar verification without mesh constraints. Rod bundles use the same admission rule and retain section constraints. Analytic proxies have a separate binding. Independent surface truncation is forbidden. Dynamic body factors remain in the existing joint feasible-acceptance constraints.
-5. Load the accepted grid gradient into particle material history; retain accepted contact samples, independent FEM and rigid state. In particle-contact mode, publish the accepted sample as particle position. The default transfer uses its displacement divided by dt as particle velocity. Check the published position against the transfer domain. For stable explicit elastic surfaces use trilinear grid advection for interior particles and center gradients for history. The grid itself resets at the next unload. Failed determinant/contact checks terminate the step; no silent fallback.
+- Each particle sample has four continuous Freudenthal weights on its
+  velocity field. It adds no triangles or edges. FEM and rigid meshes
+  supply the opposing faces. Bulk radii scale with the cube root of rest
+  volume. Sheets use half thickness and lines use their section radius.
+- Hold the sample map fixed throughout the step. Apply its transpose to
+  forces and use the same map for stiffness, compliance and DAT bounds.
+  FEM vertices and rigid motion groups keep independent solve coordinates.
+- MeshBudget selects local grid acceptance for eligible meshes. Both auto
+  and unit coordinates use this path. Reject scalar or grouped modes when
+  the mesh needs independent nodal motion. Plane-only verification may use
+  scalar limits. Analytic shapes use their own geometry binding.
+- The [contact matrix](../mpm-lite-usage.md#implicit-grid-contact) defines
+  point sweeps and supplementary pressure. Implicit forces enter the
+  resident solve without adding DAT inequalities or mesh faces.
 
-The coupled operator, DAT embedding invariant, dynamic reaction/friction and full drop trajectory are required acceptance checks. Existing cloth/FEM scenes without this component must retain their current path and results.
-
-One MPM domain may include named materials with closed surfaces and materials with particle samples. All materials share one velocity grid. The common contact filter excludes internal MPM pairs. Native articulated joints may be supplied alongside the body list, using body-local IDs. Their constraints, drives and state remain owned by the existing joint component and participate in the same joint solve. Analytic planes and mesh contacts use the shared complementarity path. RF is not exposed by this bridge. All quantities are SI.
-
-An optional independent metre-unit shell or tetrahedral FEM Model contributes its existing mass, materials and pins to the same solve. Its vertices retain independent DAT ownership; only dependent surface rows are eliminated.
-
-Stable solid trial cells allow signed determinants. Repair singular or reflected particle histories before unload and after load, preserving plastic history for that step.
-
-For any solid MPM law, omitting the material surface selects particle-sampled contact: one dependent vertex per particle and no MPM collision triangles/edges. Existing FEM/rigid surfaces supply the triangle side of contact. Particle samples require four continuous tetrahedral weights. Face interpolation would offset their force application point. Both skin and particle maps use the exact adjoint and shared DAT ownership. Particle contact thickness is the configured radius ratio times the cube root of rest volume for both response and DAT. Publish the accepted samples as particle positions and derive particle velocity from their accepted displacement divided by dt; center-based gradient and material-history loading remain unchanged. This intentionally replaces composite position interpolation; it does not claim equivalence to the original particle advection. Elastic materials still require their explicit closed surface.
+Use SI units. The joint solver owns limits, drives and rigid reactions.
+[Grid transfers](mpm-lite.md) preserve particle history and the eight-node
+bulk potential. Signed trial determinants are allowed. Repair reflected or
+singular histories before transfer and at commit, skipping plastic flow
+on the repaired step.
 
 Construction-time vertex reordering must preserve collision membership and DAT ownership as geometric identities. Reorder the collision mask with vertices, and remap DAT representative vertex IDs into the new numbering as well as reordering group entries. The original model remains unchanged; representatives must still refer directly to themselves.
 
@@ -49,12 +54,12 @@ motion and publishes impulses before the next coupled update.
 For stable sparse transfer, build the structural graph from the same
 live slots and sample map as numeric assembly. Include each material
 row, rigid coupling and diagonal. An active plane adds the full clique
-of the four sample corners. Explicit contact skins need unrestricted
-column indices. A particle has no edges or faces, so a particle VT
+of the four sample corners. A particle has no edges or faces, so a particle VT
 response has only one embedded endpoint. All its grid pairs are in
-one cell. With G grid slots and T other block rows, grid row masks
-need ceil((27+T)/32) words each and other rows need ceil((G+T)/32).
-The corresponding block count is bounded by G(27+T)+T(G+T).
+one cell. With G grid slots and T other block rows, packed grid masks
+need ceil((S+T)/32) words per row. S is 27 for a single bulk field and
+64 for split grids. Other rows need ceil((G+T)/32) words. The packed block
+count is bounded by G(S+T)+T(G+T).
 Report status 2048 on invalid stencil support and 1024 on pool overflow.
 
 ## Native contact complementarity (2026-11-20)

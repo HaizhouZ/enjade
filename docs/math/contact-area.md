@@ -47,6 +47,6 @@ geometric inequalities in [DAT](dual-state-dat.md).
 The current trial line search rejects reference-area contact on soft
 meshes. Keep `linesearch=False` with this option.
 
-**Implementation.** `contact/contact_area.py` partitions live rows and
-publishes the weighted response. `contact/recovery.py` converts forces back
+**Implementation.** `interactions/contact/contact_area.py` partitions live rows and
+publishes the weighted response. `interactions/contact/recovery.py` converts forces back
 to storage units. `World.contact_snapshot` exports physical loads.

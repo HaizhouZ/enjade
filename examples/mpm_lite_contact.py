@@ -14,11 +14,16 @@ if importlib.util.find_spec("enjade") is None:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
 import trimesh
-from enjade.model.particles import MPMAlgo, MPMSettings
-from enjade.model.scene import Model
-from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
-from enjade.model.body_model import BodyModel
-from enjade.model.scene import ContactSettings
+from enjade import (
+    BodyModel,
+    ContactSettings,
+    MPMCfg,
+    MPMSettings,
+    SceneCfg,
+    Simulation,
+    SimulationCfg,
+    SolverSettings,
+)
 
 
 def make_scene(*, dynamic=False, sweeps=20, inner=5, normal_form="fb"):
@@ -33,9 +38,7 @@ def make_scene(*, dynamic=False, sweeps=20, inner=5, normal_form="fb"):
         gravity=(0, 0, 0) if dynamic else (0, 0, -9.81),
     )
     velocity = np.tile([0, 0, -0.1], (len(x), 1)) if dynamic else None
-    mpm = MPMAlgo(x, 0.025**3, velocity, settings=settings)
-    surface = trimesh.creation.box(extents=[0.1, 0.1, 0.1])
-    surface.apply_translation([0.3, 0.3, 0.35])
+    mpm = MPMCfg(positions=x, rest_volumes=0.025**3, velocities=velocity, settings=settings)
     obstacle = trimesh.creation.box(extents=[0.5, 0.5, 0.05])
     mass = 1.0
     inertia = np.diag(
@@ -50,13 +53,19 @@ def make_scene(*, dynamic=False, sweeps=20, inner=5, normal_form="fb"):
         translation=np.array([0.3, 0.3, 0.2748 if dynamic else 0.15]),
         name="rigid_slab",
     )
-    model = Model.mesh([], bodies=[body], contact=ContactSettings(normal_form=normal_form),
-                       mpm=mpm, mpm_surface_vertices=surface.vertices,
-                       mpm_surface_triangles=surface.faces)
-    simulation = Simulation(model, cfg=SimulationCfg(dt=settings.dt, gravity=settings.gravity, sweeps=sweeps, solver=SolverSettings(inner=inner)))
-    faces = model.surface_triangles.numpy()
-    faces = faces[np.all((faces >= mpm.nodes) & (faces < mpm.nodes + mpm.surface), axis=1)] - mpm.nodes
-    return mpm, simulation, faces, body
+    model = SceneCfg(
+        contact=ContactSettings(normal_form=normal_form), obstacles=[body], mpm={"block": mpm}
+    )
+    simulation = Simulation(
+        model,
+        cfg=SimulationCfg(
+            dt=settings.dt,
+            gravity=settings.gravity,
+            sweeps=sweeps,
+            solver=SolverSettings(inner=inner),
+        ),
+    )
+    return simulation.mpm, simulation, body
 
 
 
@@ -70,13 +79,13 @@ def main():
     parser.add_argument("--normal-form", choices=("fb", "minmap"), default="fb")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
-    sim, simulation, triangles, body = make_scene(
+    sim, simulation, body = make_scene(
         dynamic=args.dynamic, sweeps=args.sweeps, inner=args.inner, normal_form=args.normal_form
     )
     print("Built native FEM contact scene", flush=True)
     simulation.enable_graph()
     print("Captured complete unload/FEM-contact/load step", flush=True)
-    positions, meshes, body_positions, rows = [], [], [], []
+    positions, body_positions, rows = [], [], []
     start = time.monotonic()
     world = simulation.worlds[0]
     error = None
@@ -93,7 +102,6 @@ def main():
                             f"Particle/slab penetration: {top - pz:.6g} m"
                         )
             state = sim.snapshot()
-            surf = sim.embedding_state.positions.numpy()
             rigid = world.position_data[world.model.soft_vertex_count :].numpy()
             rows.append(
                 dict(
@@ -101,14 +109,12 @@ def main():
                     time_s=state["time"],
                     min_J=float(np.linalg.det(state["F"]).min()),
                     min_particle_z=float(state["x"][:, 2].min()),
-                    min_surface_z=float(surf[:, 2].min()),
                     slab_top=float(rigid[:, 2].max()),
                     contacts=int(world.contact_history.control[1].item()),
                     body_velocity=world.body_velocity[0].tolist(),
                 )
             )
             positions.append(state["x"])
-            meshes.append(surf)
             body_positions.append(rigid)
             if frame % 20 == 0:
                 print(rows[-1], flush=True)
@@ -120,8 +126,6 @@ def main():
         q=np.array(positions),
         group=np.zeros(len(positions[0]), np.int32),
         dt=1 / 60,
-        surface=np.array(meshes),
-        triangles=triangles,
         body=np.array(body_positions),
         body_triangles=body.triangles,
     )
@@ -132,13 +136,10 @@ def main():
         particles=len(sim.x),
         frames=args.frames,
         inner=args.inner,
-        method=f"native joint LocalPCG / {args.normal_form} / DAT with MPM hexahedra",
+        method=f"native joint LocalPCG / {args.normal_form} / DAT with embedded MPM points",
         body_mode=body.mode,
         limitations=[
-            "Elastic fixed-topology material surface",
-            "Common DAT fraction per embedded MPM component",
-            "No plasticity or fracture",
-            "Performance not yet optimized",
+            "Collision resolution depends on the particle and grid spacing.",
         ],
     )
     (args.output / "run.json").write_text(json.dumps(meta, indent=2))

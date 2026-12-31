@@ -1,5 +1,5 @@
 [build-system]
-requires = ["typing-extensions>=4.16", "mypy==2.5.0", "crosshair-tool==0.0.118", "import-linter==2.18", "scikit-build-core>=0.11,<0.12", "nvidia-cutlass-dsl==4.6.1", "numpy>=1.23.5", "cuda-bindings>=13,<14"]
+requires = ["kCuteDSL @ git+https://github.com/HaizhouZ/kcutedsl.git@d6e8b2d56946820da9f4a386dc2c05170d2325c5", "typing-extensions>=4.16", "mypy==2.5.0", "crosshair-tool==0.0.118", "scikit-build-core>=0.11,<0.12", "nvidia-cutlass-dsl==4.6.1", "numpy>=1.23.5", "cuda-bindings>=13,<14"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -8,8 +8,8 @@ version = "0.1.0"
 description = "Precompiled GPU BSR+PCG simulator with dual-state DAT"
 readme = "README.md"
 license = "LicenseRef-MITNC-1.0"
-requires-python = ">=3.11"
-dependencies = ["typing-extensions>=4.16", "numpy>=1.23.5", "nvidia-cutlass-dsl==4.6.1", "cuda-bindings>=13,<14"]
+requires-python = ">=3.12,<3.14"
+dependencies = ["kCuteDSL @ git+https://github.com/HaizhouZ/kcutedsl.git@d6e8b2d56946820da9f4a386dc2c05170d2325c5", "typing-extensions>=4.16", "numpy>=1.23.5", "nvidia-cutlass-dsl==4.6.1", "cuda-bindings>=13,<14"]
 
 [project.optional-dependencies]
 build-kernels = ["nvidia-cutlass-dsl==4.6.1"]
@@ -17,11 +17,11 @@ profiling = ["nvidia-nvtx>=12"]
 viewer = ["viser>=1.1,<2", "scipy>=1.10"]
 diagnostics = ["scipy>=1.10"]
 rod = ["scipy>=1.10"]
-topology = ["scipy>=1.10"]
-test = ["import-linter==2.18", "scipy>=1.10", "pytest>=8", "hypothesis>=6.100,<7"]
-dev = ["build>=1", "ruff>=0.9", "crosshair-tool==0.0.118", "import-linter==2.18"]
+test = ["trimesh>=4", "scipy>=1.10", "pytest>=8", "hypothesis>=6.100,<7"]
+dev = ["build>=1", "basedpyright", "scipy-stubs==1.18.1.0", "ruff>=0.9", "crosshair-tool==0.0.118"]
 docs = ["sphinx>=8,<9", "myst-parser>=4,<5"]
 robot = ["trimesh>=4", "yourdfpy>=0.0.60,<0.1"]
+mjcf = ["trimesh>=4", "mujoco>=3.3,<4"]
 render = ["Pillow>=10"]
 
 [tool.scikit-build]
@@ -38,20 +38,147 @@ sdist.exclude = ["results", "build", "dist", "outputs", "data", ".venv", "**/__p
 mypy_path = ["build/native/types", "src"]
 
 [tool.pyright]
-stubPath = "build/native/types"
-extraPaths = ["src"]
+typeCheckingMode = "strict"
+reportPrivateUsage = "error"
+include = ["src/enjade"]
+extraPaths = ["build/native/types", "src", "tests", "scripts", "examples"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "src/enjade"]
 pythonpath = ["src", "tests", "scripts", "examples"]
 
-[tool.importlinter]
-root_package = "enjade"
-exclude_type_checking_imports = true
+[tool.kcutedsl]
+strict_ci = true
+# Only operator packages are sealed. KA403 rejects CuTe definitions anywhere
+# else in the full production audit, including the host orchestration layers.
+enforced_modules = [
+    "src/enjade/solver/vertex/health",
+    "src/enjade/domains/mpm/mpm_constitutive",
+    "src/enjade/domains/mpm/mpm_limits",
+    "src/enjade/domains/mpm/mpm_slide",
+    "src/enjade/domains/mpm/mpm_state",
+    "src/enjade/domains/mpm/mpm_numeric",
+    "src/enjade/domains/mpm/mpm_contact",
+    "src/enjade/domains/mpm/mpm_boundary",
+    "src/enjade/solver/assembly/bsr/numeric",
+    "src/enjade/solver/assembly/bsr/contact_emit",
+    "src/enjade/solver/preconditioner/multihop_sort",
+    "src/enjade/domains/fem/rod_kernels",
+    "src/enjade/solver/refinement_ops",
+    "src/enjade/solver/preconditioner/galerkin_ops",
+    "src/enjade/solver/assembly/material_history",
+    "src/enjade/domains/rigid/control",
+    "src/enjade/solver/assembly/local_init",
+    "src/enjade/solver/assembly/bsr/columns",
+    "src/enjade/solver/assembly/bsr/retirement",
+    "src/enjade/domains/rigid/body",
+    "src/enjade/interactions/contact/area_weights",
+    "src/enjade/interactions/contact/response_ops",
+    "src/enjade/interactions/contact/publication_ops",
+    "src/enjade/interactions/contact/recovery_ops",
+    "src/enjade/interactions/contact/evaluation_ops",
+    "src/enjade/interactions/contact/initial_overlap",
+    "src/enjade/solver/assembly/bsr/initialization",
+    "src/enjade/solver/assembly/bsr/support",
+    "src/enjade/interactions/contact/reset",
+    "src/enjade/solver/assembly/element_init",
+    "src/enjade/solver/assembly/element_material",
+    "src/enjade/solver/assembly/affine_system",
+    "src/enjade/interactions/joint/joint_ops",
+    "src/enjade/domains/mpm/mpm_sample",
+    "src/enjade/domains/mpm/mpm_pressure",
+    "src/enjade/domains/mpm/mpm_grid_assembly",
+    "src/enjade/domains/mpm/mpm_apic",
+    "src/enjade/domains/mpm/mpm_chords",
+    "src/enjade/domains/fluid/transport_base",
+    "src/enjade/domains/fluid/transport_clear",
+    "src/enjade/domains/fluid/transport_components",
+    "src/enjade/domains/fluid/transport_deposit",
+    "src/enjade/domains/fluid/transport_ledger",
+    "src/enjade/domains/fluid/transport_particles",
+    "src/enjade/domains/fluid/transport_wall",
+    "src/enjade/domains/fluid/transport_height",
+    "src/enjade/domains/fluid/transport_phase",
+    "src/enjade/domains/fluid/transport_rhs",
+    "src/enjade/core/operators/contact_owner",
+    "src/enjade/solver/vertex/refresh",
+    "src/enjade/core/operators/mpm_shell_strain",
+    "src/enjade/solver/vertex/transition",
+    "src/enjade/solver/vertex/state",
+    "src/enjade/solver/vertex/predict",
+    "src/enjade/solver/vertex/body_update",
+    "src/enjade/solver/vertex/complete",
+    "src/enjade/solver/vertex/plane_completion",
+    "src/enjade/solver/vertex/outer_finish",
+    "src/enjade/interactions/fluid_solid/coupling_ops",
+    "src/enjade/interactions/contact/global_ccd_ops",
+    "src/enjade/domains/rigid/affine",
+    "src/enjade/interactions/contact/point_normal_dat",
+    "src/enjade/interactions/contact/wrench_reduce",
+    "src/enjade/core/geometry/wide_bvh",
+    "src/enjade/interactions/contact/bvh",
+    "src/enjade/backend/preparation",
+    "src/enjade/backend/storage",
+    "src/enjade/core/operators/blocks",
+    "src/enjade/core/operators/mpm_shell_predict",
+    "src/enjade/domains/fem/rod_direct",
+    "src/enjade/core/operators/body",
+    "src/enjade/core/operators/affine",
+    "src/enjade/core/operators/rod_pcg",
+    "src/enjade/solver/pcg/grid_product",
+    "src/enjade/solver/pcg/resident_ops",
+    "src/enjade/solver/preconditioner/multihop_setup",
+    "src/enjade/solver/linesearch/finish_search",
+    "src/enjade/solver/pcg/sparse_solver",
 
-[[tool.importlinter.contracts]]
-name = "Simulation inputs and contact cannot import private solver kernels"
-type = "forbidden"
-source_modules = ["enjade.model", "enjade.contact", "enjade.assembly", "enjade.common", "enjade.solver.rod", "enjade.solver.stflip"]
-forbidden_modules = ["enjade.solver.pcg", "enjade.solver.pcg_step", "enjade.solver.resident", "enjade.solver.rod_pcg", "enjade.solver.pressure", "enjade.solver.pcg_vectors"]
-allow_indirect_imports = true
+    "src/enjade/core/layout/mesh_init",
+    "src/enjade/core/geometry/accd",
+    "src/enjade/core/geometry/affine_geometry",
+    "src/enjade/core/geometry/cylinder",
+    "src/enjade/core/geometry/distance",
+    "src/enjade/core/geometry/features",
+    "src/enjade/core/geometry/queries",
+    "src/enjade/core/geometry/simplex",
+    "src/enjade/core/operators/witness",
+    "src/enjade/backend/aot/backend",
+    "src/enjade/backend/device",
+    "src/enjade/backend/math",
+    "src/enjade/backend/views",
+    "src/enjade/core/fields",
+    "src/enjade/core/geometry/indices",
+    "src/enjade/core/geometry/response",
+    "src/enjade/core/layout/body_math",
+    "src/enjade/core/operators/_stflip_math",
+    "src/enjade/core/operators/diagonal",
+    "src/enjade/core/operators/mpm_stencil",
+    "src/enjade/core/operators/pcg_vectors",
+    "src/enjade/domains/fluid/pressure",
+    "src/enjade/domains/fem/elasticity",
+    "src/enjade/execution/recording",
+    "src/enjade/execution/segments",
+    "src/enjade/execution/scheduler/queues",
+    "src/enjade/execution/scheduler/broadphase",
+    "src/enjade/execution/loop_control",
+    "src/enjade/execution/frame_capture",
+    "src/enjade/solver/hybrid_dat/admission",
+    "src/enjade/solver/hybrid_dat/joint_sources",
+    "src/enjade/solver/hybrid_dat/selection",
+    "src/enjade/solver/hybrid_dat/refinement",
+    "src/enjade/solver/hybrid_dat/joint_coverage",
+    "src/enjade/solver/hybrid_dat/joint_rows",
+    "src/enjade/solver/hybrid_dat/joint_commit",
+    "src/enjade/solver/hybrid_dat/joint_offer",
+    "src/enjade/solver/hybrid_dat/joint_resident",
+    "src/enjade/solver/hybrid_dat/joint_primal",
+    "src/enjade/solver/hybrid_dat/pages",
+    "src/enjade/solver/hybrid_dat/scan",
+    "src/enjade/solver/hybrid_dat/refit",
+    "src/enjade/solver/hybrid_dat/traversal",
+    "src/enjade/solver/hybrid_dat/page_filter",
+    "src/enjade/solver/hybrid_dat/pair_filter",
+    "src/enjade/solver/hybrid_dat/coverage",
+    "src/enjade/solver/hybrid_dat/screening",
+    "src/enjade/solver/hybrid_dat/simplex",
+]
+lint_paths = ["src/enjade"]
+test_paths = ["tests"]

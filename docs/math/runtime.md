@@ -93,7 +93,7 @@ This test evaluates a proposed step. It does not supply a global potential
 for the friction law.
 
 **Implementation.** `solver/vertex_kernels.py` computes the prediction.
-`solver/dual_state_step.py` orchestrates `_prepare_frame`,
+`execution/dual_state_step.py` orchestrates `_prepare_frame`,
 `finish_outer` and `commit_frame`. See `solver/dual_state_local_pcg.py`
-for the vertex transitions, `solver/soft_linesearch.py` for `accepts_work`,
-and `solver/_schedule/outer.py` for the terminal solve.
+for the vertex transitions, `solver/linesearch/soft_linesearch.py` for `accepts_work`,
+and `execution/scheduler/outer.py` for the terminal solve.

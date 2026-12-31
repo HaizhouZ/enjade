@@ -18,7 +18,7 @@ Use Linux with an NVIDIA GPU, CUDA Toolkit 13 or later (including nvcc)
 and the tools in the :download:`developer build guide <../build.md>`.
 Put the compilers on PATH and make their shared libraries available to the
 dynamic linker. The build needs a Python 3.13 or newer interpreter. The
-installed package supports Python 3.11 and newer.
+installed package supports Python 3.12 and 3.13.
 
 Check your GPU
 --------------

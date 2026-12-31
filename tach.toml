@@ -1,0 +1,219 @@
+# A World is composed only at the API boundary. A solver never imports a domain.
+source_roots = ["src"]
+exact = true
+forbid_circular_dependencies = true
+ignore_type_checking_imports = false
+
+[[modules]]
+path = "enjade.backend"
+depends_on = []
+
+[[modules]]
+path = "enjade.core"
+depends_on = ["enjade.backend"]
+
+[[modules]]
+path = "enjade.domains.rigid"
+depends_on = ["enjade.core", "enjade.backend"]
+
+[[modules]]
+path = "enjade.domains.fem"
+depends_on = ["enjade.core", "enjade.backend"]
+
+[[modules]]
+path = "enjade.domains.mpm"
+depends_on = ["enjade.core", "enjade.backend"]
+
+[[modules]]
+path = "enjade.domains.fluid"
+depends_on = ["enjade.core", "enjade.backend"]
+
+[[modules]]
+path = "enjade.interactions.contact"
+depends_on = ["enjade.core", "enjade.backend"]
+
+[[modules]]
+path = "enjade.interactions.joint"
+depends_on = ["enjade.core", "enjade.backend"]
+
+[[modules]]
+path = "enjade.interactions.fluid_solid"
+depends_on = ["enjade.core", "enjade.backend"]
+
+[[modules]]
+path = "enjade.solver"
+depends_on = ["enjade.core", "enjade.backend"]
+
+[[modules]]
+path = "enjade.execution"
+depends_on = ["enjade.core", "enjade.backend", "enjade.solver"]
+
+[[modules]]
+path = "enjade.api"
+depends_on = [
+    "enjade.backend", "enjade.core", "enjade.execution", "enjade.solver",
+    "enjade.domains.rigid", "enjade.domains.fem", "enjade.domains.mpm", "enjade.domains.fluid",
+    "enjade.interactions.contact", "enjade.interactions.joint", "enjade.interactions.fluid_solid",
+]
+
+[[modules]]
+path = "enjade"
+depends_on = ["enjade.api"]
+
+# The package root exports the user-facing scene and simulation API only.
+[[interfaces]]
+from = ["enjade.api"]
+expose = [
+    "__all__", "__dir__", "__getattr__",
+    "AffineMaterial", "BodyModel", "ClothCfg", "ClothGridCfg", "ContactModel",
+    "ContactSettings", "CosseratMaterial", "FiberRodCfg", "FibericFEM", "JointModel",
+    "MJCFCfg", "MPMCfg", "MPMClay", "MPMMaterial", "MPMPaper",
+    "MPMRod", "MPMSand", "MPMSettings", "MPMSnow", "MeshCfg",
+    "Model", "PlaneCfg", "Plasticity", "Primitive", "RodCfg",
+    "RodMaterial", "STFLIPCfg", "STFLIPSettings", "SceneCfg", "ShellMaterial",
+    "Simulation", "SimulationCfg", "SolidCfg", "SolidMaterial", "SolverSettings",
+    "Topology", "TriangleMeshCfg", "URDFCfg", "World",
+]
+
+[[interfaces]]
+from = ["enjade.domains.rigid"]
+expose = ["RigidDomain", "rigid.AffineBodiesAlgo", "rigid.RigidBody6DAlgo"]
+
+[[interfaces]]
+from = ["enjade.domains.fem"]
+expose = ["FEMDomain", "rod.RodState", "cloth.rectangular_cloth_mesh"]
+
+[[interfaces]]
+from = ["enjade.domains.mpm"]
+expose = [
+    "MPMDomain", "particles.MPMAlgo", "particles.MPMCfg", "particles.MPMEmbeddingAlgo",
+    "particles.MPMSettings", "particles.MPMMaterial", "particles.MPMPaper", "particles.MPMRod",
+    "particles.MPMClay", "particles.MPMSnow", "particles.MPMSand",
+]
+
+[[interfaces]]
+from = ["enjade.domains.fluid"]
+expose = ["FluidDomain", "stflip.FlowKernels", "stflip.FlowState", "stflip.STFLIPSettings"]
+
+[[interfaces]]
+from = ["enjade.interactions.contact"]
+expose = [
+    "ContactModel", "contact_models", "runtime.ContactAlgo", "runtime.QueryPlanAlgo",
+    "runtime.TreeBuildAlgo", "confinement.ConfinementMonitor",
+]
+
+[[interfaces]]
+from = ["enjade.interactions.joint"]
+expose = ["joint_state.JointAlgo"]
+
+[[interfaces]]
+from = ["enjade.interactions.fluid_solid"]
+expose = ["FluidCoupling"]
+
+[[interfaces]]
+from = ["enjade.solver"]
+expose = [
+    "assembly.bsr.step.AssemblyAlgo", "assembly.local_step.CompactLocalAlgo",
+    "assembly.local_step.PlaneStoreAlgo", "assembly.local_step.CompactLocalData", "assembly.mpm_step.MPMAssemblyAlgo",
+    "hybrid_dat.bind", "hybrid_dat.bind_local_jacobi", "hybrid_dat.dat_refine",
+    "hybrid_dat.dat_search", "hybrid_dat.grid.GridLimits", "hybrid_dat.joint_dat.JointBlockStep",
+    "hybrid_dat.rows.joint_tables", "hybrid_dat.spatial.final_row_capacity",
+    "pcg.pcg_step.PCGAlgo", "pcg.pcg_step.ResidentOperands",
+    "preconditioner.galerkin_step.ClothGalerkin", "preconditioner.galerkin_step.prepare_pd",
+    "refinement.Refinement",
+]
+
+[[interfaces]]
+from = ["enjade.execution"]
+expose = [
+    "device_run.FrameLoop", "device_run.JointBuffers", "contact_wrench.ContactWrench",
+    "trajectory.IndependentJointTrajectories", "episode.ArticulationReset", "device_run.RunRecordingAlgo", "dual_state_step.DualStateSolve",
+    "dual_state_step.TrialLineSearchAlgo", "episode.EpisodeReset", "episode.InitialMotion",
+    "episode.StepCheckpoint", "episode.clear_mesh_history", "episode.selection",
+    "scheduler.assembly.AssemblyPlan", "scheduler.execution.Execution",
+    "scheduler.materials.advance_coupled", "scheduler.materials.reset", "settings.*",
+]
+
+[[interfaces]]
+from = ["enjade.backend"]
+expose = [
+    "runtime", "runtime.Tensor", "runtime.host_array",
+    "aot.dispatch.artifact_directory", "aot.library.load_runtime", "aot.library.load_support",
+    "aot.backend.*", "aot.declarations.*", "device.*", "math", "math.*",
+    "preparation.common.block_sort", "preparation.common.unique_start", "views.*",
+]
+
+[[interfaces]]
+from = ["enjade.core"]
+expose = [
+    "contracts.*", "capabilities.*", "domain.*", "entity.*", "state.*", "fields.*",
+    "geometry.*", "layout.*", "budget.*", "lifecycle.*", "search.*", "prepare", "prepare.*",
+    "data.*", "operators.*", "particle_diagnostics.*",
+]
+
+# An operator namespace grants launch access only to these consumers.
+
+[[interfaces]]
+from = ["enjade.backend"]
+expose = ["aot.dispatch.local_kernels"]
+visibility = ["enjade.api"]
+
+[[interfaces]]
+from = ["enjade.backend"]
+expose = ["aot.dispatch.core_kernels"]
+visibility = ["enjade.api", "enjade.core", "enjade.solver"]
+
+[[interfaces]]
+from = ["enjade.backend"]
+expose = ["aot.dispatch.fem_kernels"]
+visibility = ["enjade.api", "enjade.domains.fem", "enjade.solver"]
+
+[[interfaces]]
+from = ["enjade.backend"]
+expose = ["aot.dispatch.mpm_kernels"]
+visibility = ["enjade.api", "enjade.domains.mpm", "enjade.solver"]
+
+[[interfaces]]
+from = ["enjade.backend"]
+expose = ["aot.dispatch.contact_kernels"]
+visibility = ["enjade.api", "enjade.execution", "enjade.interactions.contact"]
+
+[[interfaces]]
+from = ["enjade.backend"]
+expose = ["aot.dispatch.assembly_setup_kernels", "aot.dispatch.backend_kernels", "aot.dispatch.elasticity_kernels", "aot.dispatch.scheduler_kernels"]
+visibility = ["enjade.core"]
+
+[[interfaces]]
+from = ["enjade.backend"]
+expose = ["aot.dispatch.fluid_kernels"]
+visibility = ["enjade.domains.fluid"]
+
+[[interfaces]]
+from = ["enjade.backend"]
+expose = ["aot.dispatch.fluid_solid_kernels"]
+visibility = ["enjade.domains.fluid", "enjade.interactions.fluid_solid", "enjade.solver"]
+
+[[interfaces]]
+from = ["enjade.backend"]
+expose = ["aot.dispatch.shell_kernels"]
+visibility = ["enjade.domains.mpm"]
+
+[[interfaces]]
+from = ["enjade.backend"]
+expose = ["aot.dispatch.affine_kernels", "aot.dispatch.rigid_kernels"]
+visibility = ["enjade.domains.rigid"]
+
+[[interfaces]]
+from = ["enjade.backend"]
+expose = ["aot.dispatch.control_kernels", "aot.dispatch.dat_kernels", "aot.dispatch.execution_kernels", "aot.dispatch.linesearch_kernels", "aot.dispatch.vertex_kernels"]
+visibility = ["enjade.execution"]
+
+[[interfaces]]
+from = ["enjade.backend"]
+expose = ["aot.dispatch.joint_kernels"]
+visibility = ["enjade.interactions.joint"]
+
+[[interfaces]]
+from = ["enjade.backend"]
+expose = ["aot.dispatch.solver_kernels"]
+visibility = ["enjade.solver"]

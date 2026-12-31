@@ -23,7 +23,7 @@ from enjade import (
     SolverSettings,
     TriangleMeshCfg,
 )
-from enjade.common import runtime as gpu
+from enjade.backend import runtime as gpu
 
 FIXTURES = Path(__file__).parent / "fixtures" / "throughput"
 WARM, FRAMES = 8, 40
@@ -71,7 +71,6 @@ def cloth_scene(scene):
         radius=0.0005,
         soft_contact_width=0.0001,
         friction=0.6,
-        stiffness=100.0,
     )
     fabric = ShellMaterial(thickness=0.001, young=52000, density=400, bending_modulus=0.003 * 1.1 / 50)
     cloth = {}
@@ -153,7 +152,7 @@ def cloth_case(case, out, pcg_radius=0, *, inner=20):
         status = run.launch(FRAMES - WARM).result()
         seconds = time.perf_counter() - start
         check_status(status, FRAMES, n)
-        if any(o.assembly.data.diagnostic.numpy().any() for o in sim._solvers):
+        if any(o.assembly.data.diagnostic.numpy().any() for o in sim.execution.solvers):
             raise RuntimeError("Assembly diagnostic triggered")
         stats = sim.execution_report()
         positions = np.stack([r.positions.numpy() for r in run.records])
@@ -165,7 +164,7 @@ def cloth_case(case, out, pcg_radius=0, *, inner=20):
             np.savez(
                 out / "trajectory.npz",
                 q=positions,
-                trial=np.stack([s.integration.trial.numpy() for s in sim._solvers]),
+                trial=np.stack([s.integration.trial.numpy() for s in sim.execution.solvers]),
                 v=np.stack([w.velocity.numpy() for w in sim.worlds]),
             )
         write(
@@ -287,7 +286,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     files = [
         p
-        for kind in ("artifacts", "pcg_artifacts", "hybrid_dat")
+        for kind in ("artifacts", "pcg_artifacts")
         for p in fold.artifact_directory(kind).glob("*manifest.json")
     ]
     write(

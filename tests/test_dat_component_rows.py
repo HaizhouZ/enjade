@@ -3,14 +3,13 @@
 import numpy as np
 import pytest
 
-from enjade.common import runtime as gpu
-from enjade.contact.dat_joint import bind_program
-from enjade.contact.dat_rows import bind_admission
+from enjade.backend import runtime as gpu
+from enjade.solver.hybrid_dat.dat_rows import bind_admission
 
 
 @pytest.mark.parametrize("limited", [False, True])
-def test_spatial_component_row_scatter(limited):
-    from enjade.solver._schedule.policy import MeshBudget
+def test_spatial_component_row_scatter(limited: bool):
+    from enjade.core.budget import MeshBudget
 
     budget = MeshBudget(1, 128, 1) if limited else None
     # Four disjoint seven-column components, with varying numbers of active
@@ -32,12 +31,18 @@ def test_spatial_component_row_scatter(limited):
     cost[n : n + 9] = 0
     status = gpu.zeros(3, dtype="int32")
     x = gpu.zeros(n)
-    data = [gpu.tensor(v) for v in (bases, a.ravel(), rhs, np.array([m], np.int32), cost)]
-    device, solve = bind_admission(*data, x, status, 8e-7, bind_program, budget=budget)
+    data = [
+        gpu.tensor(v) for v in (bases, a.ravel(), rhs, np.array([m], np.int32), cost)
+    ]
+    device, solve = bind_admission(
+        data[0], data[1], data[2], data[3], data[4], x, status, 8e-7, budget=budget
+    )
     solve()
     assert not status.numpy().any(), device.stats.numpy()
-    solution = x.numpy().reshape(4, 7)
-    np.testing.assert_allclose(solution.sum(1), [3.0, 5.5, 5.5, 5.5], atol=1.0e-6, rtol=0)
+    solution = x.numpy(expected=np.float32).reshape(4, 7)
+    np.testing.assert_allclose(
+        solution.sum(1), [3.0, 5.5, 5.5, 5.5], atol=1.0e-6, rtol=0
+    )
     assert np.max((solution[group] * a[:7].T).sum(1) - rhs) <= 8e-7
 
 
@@ -54,9 +59,17 @@ def test_direct_chain_replay():
     x = gpu.zeros(n)
     data = [
         gpu.tensor(v)
-        for v in (np.zeros(2 * m, np.int32), coeff.ravel(), bounds, np.array([m], np.int32), caps)
+        for v in (
+            np.zeros(2 * m, np.int32),
+            coeff.ravel(),
+            bounds,
+            np.array([m], np.int32),
+            caps,
+        )
     ]
-    graph, solve = bind_admission(*data, x, status, 8e-7, bind_program)
+    graph, solve = bind_admission(
+        data[0], data[1], data[2], data[3], data[4], x, status, 8e-7
+    )
     for k in [1, 2, 4, 0, 2]:
         coeff.fill(0)
         bounds.fill(4)
@@ -103,8 +116,19 @@ def test_direct_disconnected_components():
     packed = np.r_[upper, np.zeros(9, np.float32), np.ones(n, np.float32)]
     status = gpu.zeros(3, dtype="int32")
     x = gpu.zeros(n)
-    data = [gpu.tensor(v) for v in (owners.ravel(), coeff.ravel(), bounds, np.array([m], np.int32), packed)]
-    graph, solve = bind_admission(*data, x, status, 8e-7, bind_program)
+    data = [
+        gpu.tensor(v)
+        for v in (
+            owners.ravel(),
+            coeff.ravel(),
+            bounds,
+            np.array([m], np.int32),
+            packed,
+        )
+    ]
+    graph, solve = bind_admission(
+        data[0], data[1], data[2], data[3], data[4], x, status, 8e-7
+    )
     solve()
     assert not status.numpy().any()
     np.testing.assert_array_equal(x.numpy(), upper / 2)
@@ -123,7 +147,7 @@ def test_small_admission_graph():
     _solve_cycle(35, 40, [(35, 1.0), (40, 0.75), (36, 1.25), (39, 1.5)])
 
 
-def _solve_cycle(n, capacity, cases):
+def _solve_cycle(n: int, capacity: int, cases: list[tuple[int, float]]) -> None:
     status = gpu.zeros(3, dtype="int32")
     x = gpu.zeros(n)
     owners = gpu.empty(2 * capacity, dtype="int32")
@@ -131,10 +155,9 @@ def _solve_cycle(n, capacity, cases):
     rhs = gpu.empty(capacity, dtype="float64")
     live = gpu.zeros(1, dtype="int32")
     caps = gpu.tensor(np.r_[np.ones(n), np.zeros(9), np.ones(n)].astype(np.float32))
-    g, solve = bind_admission(owners, values, rhs, live, caps, x, status, 8e-7, bind_program)
+    g, solve = bind_admission(owners, values, rhs, live, caps, x, status, 8e-7)
     outer = gpu.Graph()
-    with outer.capture():
-        solve()
+    outer.capture(solve)
     assert not g.ready
     for case, (m, b) in enumerate(cases):
         p = np.arange(n)
@@ -160,10 +183,14 @@ def _solve_cycle(n, capacity, cases):
 
 
 @pytest.mark.parametrize("capacity", [257, 1025])
-def test_ordered_rigid_pricing_boundary(capacity):
+def test_ordered_rigid_pricing_boundary(capacity: int, monkeypatch: pytest.MonkeyPatch):
     # The odd cycle has a unique optimum. Duplicate its edges so every
     # retained row is live, including both sides of the single-CTA cutoff.
-    from enjade.contact.dat_simplex import Width, price_rigid
+    from unittest.mock import Mock
+
+    from enjade.backend.aot.dispatch import solver_kernels
+    from enjade.solver.hybrid_dat import dat_rows
+    from enjade.solver.hybrid_dat.simplex.spec import Width
 
     n = 29
     status = gpu.zeros(3, dtype="int32")
@@ -175,29 +202,34 @@ def test_ordered_rigid_pricing_boundary(capacity):
     owners = gpu.tensor(np.stack([p // 7, q // 7], axis=1).astype(np.int32).ravel() * 7)
     values = gpu.empty(14 * capacity, dtype="float64")
     rhs = gpu.empty(capacity, dtype="float64")
-    kernels = []
-
-    def bind(fn, *args, **kwargs):
-        kernels.append(fn)
-        return bind_program(fn, *args, **kwargs)
-
+    bound = Mock(wraps=dat_rows.RowLaunch)
+    monkeypatch.setattr(dat_rows, "RowLaunch", bound)
     admission, solve = bind_admission(
-        owners, values, rhs, live, caps, x, status, 8e-7, bind, ordered_rigid=True,
+        owners,
+        values,
+        rhs,
+        live,
+        caps,
+        x,
+        status,
+        8e-7,
+        ordered_rigid=True,
     )
-    assert kernels.count(price_rigid) == 1
+    price_rigid = solver_kernels().hybrid_dat.simplex.kernel.price_rigid
+    assert sum(call.args[0] is price_rigid for call in bound.call_args_list) == 1
     graph = gpu.Graph()
-    with gpu.concurrent_worlds(), graph.capture():
-        solve()
+    with gpu.concurrent_worlds():
+        graph.capture(solve)
     # A larger reserve must still select compact pricing on small frames.
     # Cross the Direct threshold and return to the small full solver.
-    cases = [(2 * Width, 1.), (2 * Width + 1, .75)]
+    cases = [(2 * Width, 1.0), (2 * Width + 1, 0.75)]
     if capacity > 1024:
-        cases.extend([(1024, 1.), (1025, 1.5)])
+        cases.extend([(1024, 1.0), (1025, 1.5)])
     for m, bound in [*cases, (n, 1.25), (capacity, 1.5)]:
         before = admission.direct_counts.numpy().copy()
         a = np.zeros((14, m), np.float64)
         a[p[:m] % 7, np.arange(m)] = a[7 + q[:m] % 7, np.arange(m)] = 1
-        values[:14 * m].copy_(a.ravel())
+        values[: 14 * m].copy_(a.ravel())
         rhs[:m].copy_(np.full(m, bound))
         live.copy_(np.array([m], np.int32))
         graph.replay()
