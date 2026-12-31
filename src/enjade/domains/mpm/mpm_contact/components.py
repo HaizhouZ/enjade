@@ -19,20 +19,14 @@ class VectorAdd(KernelComponent[ContactSpec]):
 
 class MatrixAdd(KernelComponent[ContactSpec]):
     def __init__(
-        self,
-        spec: ContactSpec,
-        address: Pointer,
-        row_stride: Int64,
-        column_stride: Int64,
+        self, spec: ContactSpec, address: Pointer, row_stride: Int64, column_stride: Int64
     ) -> None:
         super().__init__(spec, address, row_stride, column_stride)
         self._address = address
         self._row_stride = row_stride
         self._column_stride = column_stride
 
-    def __setitem__(
-        self, coord: tuple[int | Integer, int | Integer], value: Float32
-    ) -> None:
+    def __setitem__(self, coord: tuple[int | Integer, int | Integer], value: Float32) -> None:
         row, column = coord
         cute.arch.atomic_add(
             self._address + row * self._row_stride + column * self._column_stride, value

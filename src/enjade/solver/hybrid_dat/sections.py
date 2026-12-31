@@ -49,12 +49,7 @@ class SectionMotion:
         if prefix is None:
             shape = (cutlass.Int32(offset - grid_samples), *shape[1:])
             self.merge = gpu.BoundLaunch(
-                kernels.rows,
-                *args,
-                packed.cute_flat,
-                cutlass.Int32(unit.numel()),
-                stride,
-                *shape,
+                kernels.rows, *args, packed.cute_flat, cutlass.Int32(unit.numel()), stride, *shape
             )
         else:
             # Scalar columns place moving bodies before marker fractions.

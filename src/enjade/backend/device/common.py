@@ -30,11 +30,7 @@ def warp_increment(counter: Addressable, index: int | Integer) -> Integer:
 @common_kernel
 @cute.jit
 def key_lower_bound(
-    keys: GMemRead[U32],
-    order: GMemRead[I32],
-    count: IndexLike,
-    low: IndexLike,
-    high: IndexLike,
+    keys: GMemRead[U32], order: GMemRead[I32], count: IndexLike, low: IndexLike, high: IndexLike
 ) -> IndexLike:
     begin = cutlass.Int32(0)
     end = cutlass.Int32(count)

@@ -247,12 +247,7 @@ class _Segments:
         self.world = 0
 
     def write(
-        self,
-        dst: gpu.Tensor,
-        src: gpu.Tensor | None = None,
-        *,
-        first: int = 0,
-        increment: int = 0,
+        self, dst: gpu.Tensor, src: gpu.Tensor | None = None, *, first: int = 0, increment: int = 0
     ) -> None:
         if not dst.numel():
             return
@@ -294,13 +289,9 @@ class _Segments:
     def ones(self, buf: gpu.Tensor) -> None:
         self.write(buf, first=0x3F800000)  # float32 1
 
-    def mesh_history(
-        self, h: ContactHistoryData[gpu.Tensor], *, snapshot: bool = False
-    ) -> None:
+    def mesh_history(self, h: ContactHistoryData[gpu.Tensor], *, snapshot: bool = False) -> None:
         cap = len(h.free)
-        self.zero(
-            h.control, h.seen, h.state, h.previous, h.numeric_counts, h.corner_masks
-        )
+        self.zero(h.control, h.seen, h.state, h.previous, h.numeric_counts, h.corner_masks)
         for buf in (h.ids, h.rows, h.order_rank, h.response_heads[: 3 * cap]):
             self.write(buf, first=-1)
         self.write(h.free_count, first=cap)
@@ -402,12 +393,7 @@ class _Segments:
             self.write(w.scalars[start : start + position.numel()], position)
         self.write(x.velocity, velocity)
         self.zero(
-            x.force,
-            x.displacement,
-            x.status,
-            w.cursor,
-            w.degrees,
-            solver.assembly.data.diagnostic,
+            x.force, x.displacement, x.status, w.cursor, w.degrees, solver.assembly.data.diagnostic
         )
         if solver.pcg.history is not None:
             self.zero(solver.pcg.history)
@@ -419,13 +405,7 @@ class _Segments:
         initial_motion = solver.initial_motion
         body = batch.rigid_data
         if body is not None:
-            for dest in (
-                body.committed,
-                body.prior,
-                body.trial,
-                body.anchor,
-                body.target,
-            ):
+            for dest in (body.committed, body.prior, body.trial, body.anchor, body.target):
                 self.write(dest, initial_motion.pose)
             self.write(body.velocity, initial_motion.velocity)
             if initial_motion.rotation is not None:
@@ -440,9 +420,7 @@ class _Segments:
             else:
                 self.write(joint.control, io.controls[self.world])
                 for field in range(3):
-                    self.write(
-                        io.planes[field, self.world], io.initial[field, self.world]
-                    )
+                    self.write(io.planes[field, self.world], io.initial[field, self.world])
             self.zero(joint.multiplier, joint.error, joint.response)
         if w.rod is not None:
             self.write(w.rod.nodes, w.rod.initial)
@@ -472,8 +450,7 @@ class _Segments:
             self.write(record.poses[0], start.pose)
         if start.joint is not None:
             self.write(
-                record.controls[0],
-                w.initial_control if io is None else io.controls[self.world],
+                record.controls[0], w.initial_control if io is None else io.controls[self.world]
             )
             self.write(record.joint_states[0], start.joint)
         self.zero(
@@ -549,21 +526,14 @@ class EpisodeReset:
                 solver = sim.execution.solvers[i]
                 motion = solver.initial_motion
                 plan.motion(
-                    w,
-                    sim.runtime_batches[i],
-                    solver,
-                    run.joint_io if run is not None else None,
+                    w, sim.runtime_batches[i], solver, run.joint_io if run is not None else None
                 )
                 if w.rod is not None:
                     plan.zero(w.rod.command_buffer)
                     plan.write(w.rod.load, w.rod.gravity_load)
                 assert w.contact_history is not None
                 plan.contacts(w.contact_history, w.n, solver)
-                plan.zero(
-                    sim.execution.counters[i],
-                    *solver.dat_counters,
-                    *solver.ccd_counters,
-                )
+                plan.zero(sim.execution.counters[i], *solver.dat_counters, *solver.ccd_counters)
             else:
                 plan.zero(w.count)
             if w.flow is not None:
@@ -572,12 +542,7 @@ class EpisodeReset:
                 if run.independent or i == 0:
                     plan.zero(run.state[i])
                 if run.records:
-                    plan.recording(
-                        w,
-                        motion,
-                        run.records[i],
-                        run.joint_io,
-                    )
+                    plan.recording(w, motion, run.records[i], run.joint_io)
         self.table = gpu.tensor(np.asarray(plan.rows, dtype=np.int64))
         self._host_mask = gpu.empty(sim.num_envs, dtype="uint8")
         self.done = gpu.zeros(sim.num_envs, dtype="bool")
@@ -636,22 +601,14 @@ class ArticulationReset:
         self._gravity0 = gpu.empty_like(self.gravity)
         self._mass0 = gpu.empty_like(self.mass)
         plan, defaults = _Segments(), _Segments()
-        for i, (w, batch) in enumerate(
-            zip(sim.worlds, sim.runtime_batches, strict=True)
-        ):
+        for i, (w, batch) in enumerate(zip(sim.worlds, sim.runtime_batches, strict=True)):
             plan.world = defaults.world = i
             body = batch.rigid_data
             assert body is not None
             x = batch.integration
             self.pose[i].copy_(body.committed[0])
             self.velocity[i].zero_()
-            for dest in (
-                body.committed,
-                body.prior,
-                body.anchor,
-                body.trial,
-                body.target,
-            ):
+            for dest in (body.committed, body.prior, body.anchor, body.trial, body.target):
                 plan.write(dest, self.pose[i])
             plan.write(body.velocity, self.velocity[i])
             plan.write(body.rdot, self.rdot[i])
@@ -660,10 +617,7 @@ class ArticulationReset:
             plan.write(x.velocity[0, soft:], self.speeds[i])
             for field in (Field.old_q, Field.inertia, Field.reference):
                 start = int(w.header[field]) + 3 * soft
-                plan.write(
-                    w.scalars[start : start + self.positions[i].numel()],
-                    self.positions[i],
-                )
+                plan.write(w.scalars[start : start + self.positions[i].numel()], self.positions[i])
             for k, src in enumerate((self.qpos[i], self.qpos[i], self.qvel[i])):
                 plan.write(w.joint_state[:, k], src)
             plan.write(run.joint_io.qpos[i], self.qpos[i])
@@ -721,11 +675,7 @@ class ArticulationReset:
                 self.angular[row],
                 self.rdot[row],
             )
-            calls.append(
-                gpu.BoundLaunch(
-                    kernels.reset_joints, *(x.as_cute() for x in joint_args)
-                )
-            )
+            calls.append(gpu.BoundLaunch(kernels.reset_joints, *(x.as_cute() for x in joint_args)))
             if self.positions.shape[1]:
                 # Model.load may leave vertex_body on the host. The world already
                 # owns its device copy for the lifetime of this captured graph.
@@ -742,9 +692,7 @@ class ArticulationReset:
                     self.speeds[row],
                 )
                 calls.append(
-                    gpu.BoundLaunch(
-                        kernels.reset_surface, *(x.as_cute() for x in surface_args)
-                    )
+                    gpu.BoundLaunch(kernels.reset_surface, *(x.as_cute() for x in surface_args))
                 )
         graph = gpu.Graph()
 

@@ -7,9 +7,7 @@ from kCuteDSL.dsl import cute, cutlass
 
 @common_kernel
 @cute.jit
-def atomic_cas(
-    destination: Pointer, expected: int | Integer, value: int | Integer
-) -> Integer:
+def atomic_cas(destination: Pointer, expected: int | Integer, value: int | Integer) -> Integer:
     """Compare and swap through the caller's native device pointer."""
     return cute.arch.atomic_cas(destination, cmp=expected, val=value)
 

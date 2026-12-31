@@ -126,265 +126,61 @@ class ResidentState(KernelComponent[ResidentVectorSpec]):
             ap_ptr,
             *((rod_status_ptr,) if rod_status_ptr is not None else ()),
         )
-        self._layout = layout
-        self._diagnostic = diagnostic
-        self._rows = rows
-        self._meta = meta
-        self._coeff = coeff
-        self._inv = inv
-        self._rhs = rhs
-        self._solution = solution
-        self._r = r
-        self._p = p
-        self._ap = ap
-        self._z = z
-        self._sum = sum
-        self._stats = stats
-        self._history = history
-        self._image = image
-        self._counters = counters
-        self._soft_result = soft_result
-        self._basis = basis
-        self._body_direction = body_direction
-        self._matrix = matrix
-        self._work = work
-        self._lever = lever
-        self._rod_status = rod_status
-        self._cells = cells
-        self._tangent = tangent
-        self._ints = ints
-        self._status = status
-        self._scalars = scalars
-        self._pressure = pressure
-        self._pressure_count = pressure_count
-        self._sections = sections
-        self._k = k
-        self._cached = cached
-        self._longest = longest
-        self._split = split
-        self._cap = cap
-        self._embedded = embedded
-        self._grid_only = grid_only
-        self._sparse = sparse
-        self._shell_rows = shell_rows
-        self._inner = inner
-        self._forward = forward
-        self._record = record
-        self._workers = workers
-        self._dt = dt
-        self._tolerance2 = tolerance2
-        self._tangent_count = tangent_count
-        self._pressure_size = pressure_size
-        self._pressure_count_size = pressure_count_size
+        self.layout = layout
+        self.diagnostic = diagnostic
+        self.rows = rows
+        self.meta = meta
+        self.coeff = coeff
+        self.inv = inv
+        self.rhs = rhs
+        self.solution = solution
+        self.r = r
+        self.p = p
+        self.ap = ap
+        self.z = z
+        self.sum = sum
+        self.stats = stats
+        self.history = history
+        self.image = image
+        self.counters = counters
+        self.soft_result = soft_result
+        self.basis = basis
+        self.body_direction = body_direction
+        self.matrix = matrix
+        self.work = work
+        self.lever = lever
+        self.rod_status = rod_status
+        self.cells = cells
+        self.tangent = tangent
+        self.ints = ints
+        self.status = status
+        self.scalars = scalars
+        self.pressure = pressure
+        self.pressure_count = pressure_count
+        self.sections = sections
+        self.k = k
+        self.cached = cached
+        self.longest = longest
+        self.split = split
+        self.cap = cap
+        self.embedded = embedded
+        self.grid_only = grid_only
+        self.sparse = sparse
+        self.shell_rows = shell_rows
+        self.inner = inner
+        self.forward = forward
+        self.record = record
+        self.workers = workers
+        self.dt = dt
+        self.tolerance2 = tolerance2
+        self.tangent_count = tangent_count
+        self.pressure_size = pressure_size
+        self.pressure_count_size = pressure_count_size
         self._diagnostic_ptr = diagnostic_ptr
         self._sum_ptr = sum_ptr
         self._stats_ptr = stats_ptr
         self._ap_ptr = ap_ptr
-        self._rod_status_ptr = rod_status_ptr
-
-    @property
-    def layout(self) -> GMemRead[I32]:
-        return self._layout
-
-    @property
-    def diagnostic(self) -> GMemReadWrite[I32]:
-        return self._diagnostic
-
-    @property
-    def rows(self) -> GMemRead[I32]:
-        return self._rows
-
-    @property
-    def meta(self) -> GMemRead[I32]:
-        return self._meta
-
-    @property
-    def coeff(self) -> GMemRead[F32]:
-        return self._coeff
-
-    @property
-    def inv(self) -> GMemReadWrite[F32]:
-        return self._inv
-
-    @property
-    def rhs(self) -> GMemReadWrite[F32]:
-        return self._rhs
-
-    @property
-    def solution(self) -> GMemReadWrite[F32]:
-        return self._solution
-
-    @property
-    def r(self) -> GMemReadWrite[F32]:
-        return self._r
-
-    @property
-    def p(self) -> GMemReadWrite[F32]:
-        return self._p
-
-    @property
-    def ap(self) -> GMemReadWrite[F32]:
-        return self._ap
-
-    @property
-    def z(self) -> GMemReadWrite[F32]:
-        return self._z
-
-    @property
-    def sum(self) -> GMemReadWrite[F32]:
-        return self._sum
-
-    @property
-    def stats(self) -> GMemReadWrite[F32]:
-        return self._stats
-
-    @property
-    def history(self) -> GMemReadWrite[F32]:
-        return self._history
-
-    @property
-    def image(self) -> GMemReadWrite[F32]:
-        return self._image
-
-    @property
-    def counters(self) -> GMemReadWrite[I32]:
-        return self._counters
-
-    @property
-    def soft_result(self) -> GMemWrite[F32] | None:
-        return self._soft_result
-
-    @property
-    def basis(self) -> GMemRead[F32] | None:
-        return self._basis
-
-    @property
-    def body_direction(self) -> GMemWrite[F32] | None:
-        return self._body_direction
-
-    @property
-    def matrix(self) -> GMemReadWrite[F64] | None:
-        return self._matrix
-
-    @property
-    def work(self) -> GMemReadWrite[F32 | F64] | None:
-        return self._work
-
-    @property
-    def lever(self) -> GMemRead[F64] | None:
-        return self._lever
-
-    @property
-    def rod_status(self) -> GMemWrite[I32] | None:
-        return self._rod_status
-
-    @property
-    def cells(self) -> GMemRead[I32] | None:
-        return self._cells
-
-    @property
-    def tangent(self) -> GMemRead[F32] | None:
-        return self._tangent
-
-    @property
-    def ints(self) -> GMemRead[I32] | None:
-        return self._ints
-
-    @property
-    def status(self) -> GMemRead[I32] | None:
-        return self._status
-
-    @property
-    def scalars(self) -> GMemRead[F32] | None:
-        return self._scalars
-
-    @property
-    def pressure(self) -> GMemRead[F32] | None:
-        return self._pressure
-
-    @property
-    def pressure_count(self) -> GMemRead[I32] | None:
-        return self._pressure_count
-
-    @property
-    def sections(self) -> Int32:
-        return self._sections
-
-    @property
-    def k(self) -> Int32:
-        return self._k
-
-    @property
-    def cached(self) -> Int32:
-        return self._cached
-
-    @property
-    def longest(self) -> Int32:
-        return self._longest
-
-    @property
-    def split(self) -> Int32:
-        return self._split
-
-    @property
-    def cap(self) -> Int32:
-        return self._cap
-
-    @property
-    def embedded(self) -> Int32:
-        return self._embedded
-
-    @property
-    def grid_only(self) -> Int32:
-        return self._grid_only
-
-    @property
-    def sparse(self) -> Int32:
-        return self._sparse
-
-    @property
-    def shell_rows(self) -> Int32:
-        return self._shell_rows
-
-    @property
-    def inner(self) -> Int32:
-        return self._inner
-
-    @property
-    def forward(self) -> Int32:
-        return self._forward
-
-    @property
-    def record(self) -> Int32:
-        return self._record
-
-    @property
-    def workers(self) -> Int32:
-        return self._workers
-
-    @property
-    def dt(self) -> Float32:
-        return self._dt
-
-    @property
-    def tolerance2(self) -> Float32:
-        return self._tolerance2
-
-    @property
-    def tangent_count(self) -> Int32:
-        return self._tangent_count
-
-    @property
-    def pressure_size(self) -> Int32:
-        return self._pressure_size
-
-    @property
-    def pressure_count_size(self) -> Int32:
-        return self._pressure_count_size
-
-    @property
-    def rod_status_ptr(self) -> Pointer | None:
-        return self._rod_status_ptr
+        self.rod_status_ptr = rod_status_ptr
 
     @cute.jit
     def flag_error(self) -> None:

@@ -12,10 +12,7 @@ from enjade.solver.assembly.bsr.contact_emit.components import SupportFlags
 @common_kernel
 @cute.jit
 def mark_support(
-    flags: SupportFlags,
-    targets: CuteTensorLike,
-    soft: Int32,
-    body_parts: Constexpr[int],
+    flags: SupportFlags, targets: CuteTensorLike, soft: Int32, body_parts: Constexpr[int]
 ) -> None:
     for a in cutlass.range_constexpr(4):
         own = targets[a]

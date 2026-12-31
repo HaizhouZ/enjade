@@ -105,9 +105,7 @@ class DATRefinementAlgo(
             )
         else:
             curve = _require_curve(self.body.curve)
-            self.search_data.coverage = (
-                gpu.zeros_like(curve) if joint or curved_points else curve
-            )
+            self.search_data.coverage = gpu.zeros_like(curve) if joint or curved_points else curve
         search = None
         if contact.mesh_contacts and self.search_data.trees:
             search = SearchPagesAlgo(
@@ -123,18 +121,13 @@ class DATRefinementAlgo(
             )
             self.search_data.Sizes = gpu.zeros((batch_worlds, 2), dtype="int32")
         self.candidates = ContactCandidatesData.allocate(
-            world.candidate_storage[: world.ni + 5 * capacity].view(batch_worlds, -1),
-            capacity,
+            world.candidate_storage[: world.ni + 5 * capacity].view(batch_worlds, -1), capacity
         )
         self.iteration = DATIterationData()
-        self.iteration.Previous = gpu.zeros(
-            (batch_worlds, world.n + len(world.model.bodies))
-        )
+        self.iteration.Previous = gpu.zeros((batch_worlds, world.n + len(world.model.bodies)))
         self.iteration.Next = gpu.ones_like(self.iteration.Previous)
         self.iteration.Caps = gpu.ones_like(self.iteration.Previous)
-        self.jobs = min(
-            (self.search_data.capacity + 127) // 128, max(8, 128 // batch_worlds)
-        )
+        self.jobs = min((self.search_data.capacity + 127) // 128, max(8, 128 // batch_worlds))
         analytic = world.model.analytic_collision
         self.plane_data = contact.plane_data
         self.plane_count = contact.plane_count
@@ -142,9 +135,7 @@ class DATRefinementAlgo(
         threads = 1 << (max(32, self.iteration.Next.shape[1]) - 1).bit_length()
         # The fused analytic plane pass exceeds the block register budget
         # at 1024 threads on SM120. Use the same split as for larger worlds.
-        max_threads = gpu.device_properties(
-            self.iteration.Next.device
-        ).max_threads_per_block
+        max_threads = gpu.device_properties(self.iteration.Next.device).max_threads_per_block
         can_prepare = threads <= (min(512, max_threads) if analytic else max_threads)
         bind = self.bind
         if world.contact_cache is not None:
@@ -196,9 +187,7 @@ class DATRefinementAlgo(
             predict=bool(self.predict or (search is not None and search.predict)),
         )
         self.search_builder = search
-        self.refinement_rounds = (
-            max(0, passes - 1) if contact.mesh_contacts and not joint else 0
-        )
+        self.refinement_rounds = max(0, passes - 1) if contact.mesh_contacts and not joint else 0
         self.search = search.bind(self) if search is not None else {False: (), True: ()}
         self.propagation = ()
         header = bind(self.refinement.header, self.search_data.capacity, refresh=True)
@@ -210,17 +199,12 @@ class DATRefinementAlgo(
             else:
                 self.propagation = (header, publish)
         elif contact.mesh_contacts and not self.schedule.flat_pairs:
-            self.search = {
-                reset: (*calls, header) for reset, calls in self.search.items()
-            }
+            self.search = {reset: (*calls, header) for reset, calls in self.search.items()}
         elif not can_prepare and not self.schedule.flat_pairs:
             self.search = {reset: (header, publish) for reset in (False, True)}
         self.empty_refresh = None
         if not contact.mesh_contacts:
-            self.local_n, self.local_capacity = (
-                contact.local_n,
-                contact.local_capacity,
-            )
+            self.local_n, self.local_capacity = (contact.local_n, contact.local_capacity)
             self.assembly_data = contact.assembly_data
             self.history = contact.history
             self.empty_refresh = bind(
@@ -233,10 +217,7 @@ class DATRefinementAlgo(
 
     @overload
     def bind(
-        self,
-        kernel: gpu.NativeKernel,
-        *scalars: object,
-        refresh: Literal[False] = False,
+        self, kernel: gpu.NativeKernel, *scalars: object, refresh: Literal[False] = False
     ) -> gpu.BoundLaunch: ...
 
     @overload
@@ -331,9 +312,7 @@ class DATRefinementAlgo(
             # Only limiting pairs feed the incidence scan and Jacobi passes.
             # Candidate publication and final motion always execute.
             if gpu.is_current_stream_capturing():
-                with gpu.conditional(
-                    gpu.ConditionalMode.IF, branch, initialize.with_handle
-                ):
+                with gpu.conditional(gpu.ConditionalMode.IF, branch, initialize.with_handle):
                     dispatch()
             else:
                 initialize()
@@ -366,9 +345,7 @@ class DATRefinementAlgo(
         final.search_builder = copy(self.search_builder)
         final.initializers = self.scalar_initializers
         spatial = final.search_builder.bind(final, terminal=True)[True]
-        header = final.bind(
-            final.refinement.header, final.search_data.capacity, refresh=True
-        )
+        header = final.bind(final.refinement.header, final.search_data.capacity, refresh=True)
         final.search = {False: (*spatial, header)}
         return final
 
@@ -440,9 +417,7 @@ class SearchPagesAlgo(_SearchKernels):
         self.pages.search_delta = gpu.zeros((worlds, w.n, width))
         # Cached primitives also store the live endpoints and swept radius.
         # The BVH keeps its own older bounds until the next coverage miss.
-        self.pages.point_motion = gpu.zeros(
-            (worlds, w.n, 11 if w.contact_cache is not None else 4)
-        )
+        self.pages.point_motion = gpu.zeros((worlds, w.n, 11 if w.contact_cache is not None else 4))
         self.pages.search_motion = gpu.zeros((worlds, w.n))
         self.pages.cache_motion = gpu.zeros_like(self.pages.search_motion)
         data.bounds = [gpu.empty((worlds, nodes, 2, 3)) for _, nodes, _ in w.tree_specs]
@@ -467,9 +442,7 @@ class SearchPagesAlgo(_SearchKernels):
         self.pages.control = gpu.zeros(
             (worlds, 8 if w.contact_cache is not None else 6), dtype=gpu.int32
         )
-        self.pages.guard_partial = gpu.empty(
-            (worlds, (w.n + 255) // 256, 2), dtype=gpu.int32
-        )
+        self.pages.guard_partial = gpu.empty((worlds, (w.n + 255) // 256, 2), dtype=gpu.int32)
         self.pages.vertex_dirty = gpu.zeros((worlds, w.n), dtype=gpu.int32)
         self.pages.node_dirty = gpu.zeros(
             (worlds, sum(spec[1] for spec in w.tree_specs)), dtype=gpu.int32
@@ -487,15 +460,11 @@ class SearchPagesAlgo(_SearchKernels):
     ]:
         data = self.pages
         w = data.world
-        tree_calls: dict[bool, list[Callable[[], object]]] = {
-            force: [] for force in (False, True)
-        }
+        tree_calls: dict[bool, list[Callable[[], object]]] = {force: [] for force in (False, True)}
         trees: list[tuple[SearchTreeAlgo, tuple[Callable[[], object], ...]]] = []
         node_offset = 0
         for index, (_, nodes, _) in enumerate(w.tree_specs):
-            tree = SearchTreeAlgo(
-                data, index, node_offset, integration=self.integration
-            )
+            tree = SearchTreeAlgo(data, index, node_offset, integration=self.integration)
             forced, incremental = tree.bind(self.curved, terminal=terminal)
             tree_calls[True].extend(forced)
             tree_calls[False].extend(incremental)
@@ -522,9 +491,7 @@ class SearchPagesAlgo(_SearchKernels):
                 1,
             )
             queue_blocks = max(1, 512 // worlds)
-        guard = SearchCoverageAlgo(
-            self.pages, self.integration, self.history, self.body
-        )
+        guard = SearchCoverageAlgo(self.pages, self.integration, self.history, self.body)
         commit = self.bind_search(
             dat_kernels().pages.kernel.group_commit, jobs, int(self.pages.triangles)
         )
@@ -542,9 +509,7 @@ class SearchPagesAlgo(_SearchKernels):
             # Scatter and page filtering use 128 lanes, scans use one warp.
             jobs = max(1, (blocks + 3) // 4)
             return self.bind_search(
-                dat_kernels().pages.kernel.group_scatter,
-                jobs,
-                int(self.pages.triangles),
+                dat_kernels().pages.kernel.group_scatter, jobs, int(self.pages.triangles)
             )
 
         # The BVHs define the VT and EE producers. Pure analytic worlds have
@@ -563,24 +528,18 @@ class SearchPagesAlgo(_SearchKernels):
                         kind, *(geometry if kind == 0 else (False, False, False))
                     ),
                     detection.predict,
-                    2
-                    if detection.schedule.flat_pairs
-                    else int(w.contact_cache is not None),
+                    2 if detection.schedule.flat_pairs else int(w.contact_cache is not None),
                     blocks,
                     refresh=True,
                 )
                 for kind in scan_kinds
             )
 
-        def bind_queue(
-            blocks: int, *, scan: bool, cached: bool = False
-        ) -> Callable[[], None]:
+        def bind_queue(blocks: int, *, scan: bool, cached: bool = False) -> Callable[[], None]:
             jobs = max(1, (blocks + 3) // 4)
             scatter = None if cached else bind_scatter(blocks)
             select = self.bind_search(
-                dat_kernels().page_filter.kernel.group_filter(
-                    w.model.analytic_collision
-                ),
+                dat_kernels().page_filter.kernel.group_filter(w.model.analytic_collision),
                 jobs,
                 int(self.pages.triangles),
                 self.predict,
@@ -623,9 +582,7 @@ class SearchPagesAlgo(_SearchKernels):
 
         def publish(forced: bool) -> Callable[[], None]:
             return guard.bind_search(
-                dat_kernels().coverage.kernel.coverage_publish,
-                int(forced),
-                guard.prepared,
+                dat_kernels().coverage.kernel.coverage_publish, int(forced), guard.prepared
             )
 
         def rebuild(forced: bool) -> tuple[Callable[[], object], ...]:
@@ -676,10 +633,7 @@ class SearchPagesAlgo(_SearchKernels):
             if schedule is None:
                 # Empty generations have already published their plane caps.
                 # Populated generations reuse the ordinary page filter and DAT.
-                guard.candidates, guard.iteration = (
-                    detection.candidates,
-                    detection.iteration,
-                )
+                guard.candidates, guard.iteration = (detection.candidates, detection.iteration)
                 guard.plane_data = detection.plane_data
                 cached = bind_queue(queue_blocks, scan=True, cached=True)
 
@@ -744,10 +698,7 @@ class SearchPagesAlgo(_SearchKernels):
                     bind_queue(4 * low, scan=True, cached=True),
                     bind_queue(4 * high, scan=True, cached=True),
                 )
-                update = (
-                    check,
-                    cache.incremental(guard, refresh, queues=(*cached, combined)),
-                )
+                update = (check, cache.incremental(guard, refresh, queues=(*cached, combined)))
             return {False: update, True: (*initial, *anchor, combined)}
 
         # General DAT and analytic contacts can request arbitrary reset/scan
@@ -766,15 +717,11 @@ class SearchPagesAlgo(_SearchKernels):
 def _three_stage_passes(
     passes: list[tuple[SearchTreeAlgo, tuple[Callable[[], object], ...]]],
 ) -> list[
-    tuple[
-        SearchTreeAlgo,
-        tuple[Callable[[], object], Callable[[], object], Callable[[], object]],
-    ]
+    tuple[SearchTreeAlgo, tuple[Callable[[], object], Callable[[], object], Callable[[], object]]]
 ]:
     result: list[
         tuple[
-            SearchTreeAlgo,
-            tuple[Callable[[], object], Callable[[], object], Callable[[], object]],
+            SearchTreeAlgo, tuple[Callable[[], object], Callable[[], object], Callable[[], object]]
         ]
     ] = []
     for tree, calls in passes:
@@ -797,20 +744,14 @@ class SearchCoverageAlgo(_SearchKernels):
     plane_data: PlaneStateData[gpu.Tensor] | None = None
 
     @overload
-    def bind_coverage(
-        self, incremental: Literal[True], limit: int
-    ) -> gpu.BoundLaunch: ...
+    def bind_coverage(self, incremental: Literal[True], limit: int) -> gpu.BoundLaunch: ...
 
     @overload
-    def bind_coverage(
-        self, incremental: Literal[False], limit: int
-    ) -> Callable[[], None]: ...
+    def bind_coverage(self, incremental: Literal[False], limit: int) -> Callable[[], None]: ...
 
     def bind_coverage(self, incremental: bool, limit: int) -> Callable[[], None]:
         if incremental:
-            return self.bind_search(
-                self.kernels.publish_incremental, limit, 0, refresh=False
-            )
+            return self.bind_search(self.kernels.publish_incremental, limit, 0, refresh=False)
         return self.bind_search(self.kernels.coverage_publish, 0, self.prepared)
 
 
@@ -891,9 +832,7 @@ class SearchTreeAlgo(_SearchKernels):
             queries = (query,)
         jobs = max(1, (query_count + 127) // 128)
         if w.n <= 1024:
-            jobs = max(
-                jobs, min((int(data.capacity) + 127) // 128, max(1, 128 // worlds))
-            )
+            jobs = max(jobs, min((int(data.capacity) + 127) // 128, max(1, 128 // worlds)))
         grid = w.contact_grid
         if grid and schedule is not None and not terminal:
             grid = schedule.budget.filter_grid(grid)
@@ -933,17 +872,13 @@ class SearchTreeAlgo(_SearchKernels):
                 None
                 if terminal
                 else self.bind_search(
-                    dat_kernels().refit.kernel.grow_leaves(*mode),
-                    self.node_offset,
-                    data.slack,
+                    dat_kernels().refit.kernel.grow_leaves(*mode), self.node_offset, data.slack
                 )
             )
             return self.refit_leaves, grow
 
         counts = data.world.tree_specs[self.index][2][1:]
-        self.Levels, self.LevelRanges = self._pack_levels(
-            data.trees[self.index][1][1:], counts
-        )
+        self.Levels, self.LevelRanges = self._pack_levels(data.trees[self.index][1][1:], counts)
         self.shared = self.fits_shared()
         if self.shared:
             refit = self.bind_search(
@@ -977,14 +912,10 @@ class SearchTreeAlgo(_SearchKernels):
         mode = self.growth_mode
         tail = (self.node_offset, self.data.slack)
         if grid:
-            return self.bind_search(
-                dat_kernels().refit.kernel.grow_leaves(*mode), *tail
-            )
+            return self.bind_search(dat_kernels().refit.kernel.grow_leaves(*mode), *tail)
         if self.shared:
             return self.bind_search(
-                dat_kernels().refit.kernel.refit_wide(*mode, False, False),
-                *tail,
-                self.predict,
+                dat_kernels().refit.kernel.refit_wide(*mode, False, False), *tail, self.predict
             )
         self.Parents = gpu.full(self.Tree.shape[:2], -1, dtype=gpu.int32)
         self.bind_search(dat_kernels().refit.kernel.wide_parents, refresh=False)()
@@ -1007,9 +938,7 @@ class SearchTreeAlgo(_SearchKernels):
             jobs = (count + 15) // 16
             end = len(counts) if max(counts[level:]) <= 16 else level + 1
             calls.append(
-                self.bind_search(
-                    dat_kernels().refit.kernel.refit_levels, level, end, jobs
-                )
+                self.bind_search(dat_kernels().refit.kernel.refit_levels, level, end, jobs)
             )
             if end == len(counts):
                 break

@@ -1,0 +1,1106 @@
+"""Evaluate mesh and plane contact responses and compliance."""
+
+from cutlass.cute import Int32
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, aot_kernel, variants
+from kCuteDSL.core import CuteKernel, GMemRead, GMemWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, I32, CuteStreamLike, CuteTensorLike
+
+from enjade.backend.device.spec import (
+    DYNAMIC_1D,
+    DYNAMIC_2D,
+    DYNAMIC_3D,
+    DYNAMIC_4D,
+    ROW_MAJOR,
+    Addressable,
+)
+from enjade.backend.views.common import leading_slice, local_arrays
+from enjade.core.fields.spec import Field
+from enjade.core.geometry.distance.common import mesh_witness, plane_witness
+from enjade.core.geometry.response.common import mesh_soft_contact_width
+from enjade.interactions.contact.evaluation_ops.common import (
+    axis_compliance,
+    contact_stencil,
+    evaluate_response_values,
+    mesh_axes,
+    publish_contact_inputs,
+    tangent_compliance,
+)
+from enjade.interactions.contact.evaluation_ops.components import DiagnosticFlags
+from enjade.interactions.contact.evaluation_ops.spec import EvaluationSpec
+
+
+@aot_kernel("contact_contact_area_evaluate_planes")
+@variants(
+    EvaluationSpec(0, False),
+    EvaluationSpec(6, False),
+    EvaluationSpec(6, True),
+    EvaluationSpec(12, False),
+    EvaluationSpec(12, True),
+)
+class PlanesKernel(CuteKernel[EvaluationSpec]):
+    @classmethod
+    def default_spec(cls) -> EvaluationSpec:
+        return EvaluationSpec(0, False)
+
+    aot_name = "evaluate_planes"
+
+    def launch_config(self, jobs: int, worlds: int = 1) -> LaunchConfig:
+        assert jobs > 0 and worlds > 0
+        return LaunchConfig(grid=(jobs, worlds, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        arg_assembly_data_bulk_diagonal: Read("float32", DYNAMIC_2D),
+        arg_assembly_data_diagnostic: Write("int32", DYNAMIC_2D, addressable=True),
+        arg_body_basis: Read("float32", DYNAMIC_4D, enabled=self.spec.dofs == 12),
+        arg_body_points: Read("float32", DYNAMIC_3D, enabled=self.spec.dofs == 12),
+        arg_body_trial: Read("float32", DYNAMIC_3D, enabled=self.spec.dofs != 0),
+        arg_integration_integers: Read("int32", DYNAMIC_2D),
+        arg_integration_trial: Read("float32", DYNAMIC_3D),
+        arg_plane_data_active: Read("int32", DYNAMIC_3D),
+        arg_plane_data_compliance: Write("float32", DYNAMIC_3D),
+        arg_plane_data_state: Read("float32", DYNAMIC_4D),
+        arg_plane_data_table: Read("float32", DYNAMIC_3D),
+        arg_plane_data_tangent_compliance: Write("float32", DYNAMIC_4D),
+        arg_plane_vertices: Read("int32", DYNAMIC_1D),
+        stream: CuteStreamLike,
+    ) -> None:
+        arg_body_basis_views: tuple[GMemRead[F32], ...] = (
+            () if arg_body_basis is None else (views.arg_body_basis,)
+        )
+        arg_body_points_views: tuple[GMemRead[F32], ...] = (
+            () if arg_body_points is None else (views.arg_body_points,)
+        )
+        arg_body_trial_views: tuple[GMemRead[F32], ...] = (
+            () if arg_body_trial is None else (views.arg_body_trial,)
+        )
+        worlds = cute.size(arg_integration_trial, mode=[0])
+        n = cute.size(arg_integration_trial, mode=[1])
+        count = cute.size(arg_plane_vertices, mode=[0])
+        diagnostic = DiagnosticFlags(
+            self.spec,
+            arg_assembly_data_diagnostic.iterator,
+            cutlass.Int64(arg_assembly_data_diagnostic.stride[0]),
+        )
+        self.kernel(
+            views.arg_assembly_data_bulk_diagonal,
+            views.arg_assembly_data_diagnostic,
+            arg_body_basis_views,
+            arg_body_points_views,
+            arg_body_trial_views,
+            views.arg_integration_integers,
+            views.arg_integration_trial,
+            views.arg_plane_data_active,
+            views.arg_plane_data_compliance,
+            views.arg_plane_data_state,
+            views.arg_plane_data_table,
+            views.arg_plane_data_tangent_compliance,
+            views.arg_plane_vertices,
+            cute.size(arg_plane_vertices, mode=[0]),
+            cute.size(arg_integration_trial, mode=[1]),
+            cute.size(arg_plane_data_table, mode=[1]),
+            cutlass.Int32(cute.size(arg_body_trial, mode=[2]))
+            if arg_body_trial is not None
+            else cutlass.Int32(0),
+            diagnostic,
+        ).launch(
+            grid=(cute.ceil_div(count if count else n, 128), worlds, 1),
+            block=(128, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        arg_assembly_data_bulk_diagonal: GMemRead[F32],
+        arg_assembly_data_diagnostic: GMemWrite[I32],
+        arg_body_basis_views: tuple[GMemRead[F32], ...],
+        arg_body_points_views: tuple[GMemRead[F32], ...],
+        arg_body_trial_views: tuple[GMemRead[F32], ...],
+        arg_integration_integers: GMemRead[I32],
+        arg_integration_trial: GMemRead[F32],
+        arg_plane_data_active: GMemRead[I32],
+        arg_plane_data_compliance: GMemWrite[F32],
+        arg_plane_data_state: GMemRead[F32],
+        arg_plane_data_table: GMemRead[F32],
+        arg_plane_data_tangent_compliance: GMemWrite[F32],
+        arg_plane_vertices: GMemRead[I32],
+        arg_plane_vertices_extent0: Int32,
+        arg_integration_trial_extent1: Int32,
+        arg_plane_data_table_extent1: Int32,
+        arg_body_trial_extent2: Int32,
+        diagnostic: DiagnosticFlags,
+    ) -> None:
+        arg_body_basis = (
+            arg_body_basis_views[0] if cutlass.const_expr(len(arg_body_basis_views) > 0) else None
+        )
+        arg_body_points = (
+            arg_body_points_views[0] if cutlass.const_expr(len(arg_body_points_views) > 0) else None
+        )
+        arg_body_trial = (
+            arg_body_trial_views[0] if cutlass.const_expr(len(arg_body_trial_views) > 0) else None
+        )
+        arg_mpm_mapped = None
+        arg_mpm_weights = None
+        arg_mpm_layout = None
+        grid_count = cutlass.Int32(0)
+        surface_count = cutlass.Int32(0)
+        if cutlass.const_expr(self.spec.dofs != 0):
+            assert arg_body_trial is not None
+        if cutlass.const_expr(self.spec.dofs == 12):
+            assert arg_body_points is not None and arg_body_basis is not None
+        block = cute.arch.block_idx()[0]
+        world = cute.arch.block_idx()[1]
+        v = block * 128 + cute.arch.thread_idx()[0]
+        count = arg_plane_vertices_extent0
+        if v < (count if count else arg_integration_trial_extent1):
+            if count:
+                v = arg_plane_vertices.load(v)
+            soft = (
+                cutlass.Int32(arg_integration_integers.load((world, Field.soft_vertex_count)))
+                if self.spec.dofs
+                else arg_integration_trial_extent1
+            )
+            for p in cutlass.range(arg_plane_data_table_extent1):
+                arg_plane_data_compliance.store(0.0, (p, v, world))
+                for j in cutlass.range_constexpr(2):
+                    arg_plane_data_tangent_compliance.store(0.0, (p, v, j, world))
+                if arg_plane_data_active.load((p, v, world)) != 0:
+                    ids, weights, points, material = contact_stencil()
+                    (normal,) = local_arrays(1)
+                    point, local = (leading_slice(points, 0), leading_slice(material, 0))
+                    for c in cutlass.range_constexpr(4):
+                        ids[c] = v if c == 0 else -1
+                        weights[c] = cutlass.Float32(c == 0)
+                    for k in cutlass.range_constexpr(3):
+                        normal[k] = arg_plane_data_table.load((world, p, k))
+                    plane_witness(
+                        world,
+                        v,
+                        soft,
+                        self.spec.dofs,
+                        self.spec.analytic,
+                        arg_integration_trial,
+                        arg_body_points,
+                        arg_body_trial,
+                        arg_integration_integers,
+                        arg_plane_data_state,
+                        p,
+                        point,
+                        local,
+                        pose_extent=arg_body_trial_extent2,
+                    )
+                    compliance = axis_compliance(
+                        world,
+                        ids,
+                        weights,
+                        normal,
+                        points,
+                        material,
+                        self.spec.dofs,
+                        arg_assembly_data_bulk_diagonal,
+                        arg_body_basis,
+                        arg_body_trial,
+                        arg_integration_integers,
+                        arg_integration_trial,
+                        arg_mpm_mapped,
+                        arg_mpm_weights,
+                        arg_mpm_layout,
+                        grid_count,
+                        surface_count,
+                        arg_integration_trial_extent1,
+                    )
+                    if cute.math.isfinite(compliance) and compliance >= 0:
+                        arg_plane_data_compliance.store(compliance, (p, v, world))
+                        (tangent,) = local_arrays(1, (2,))
+                        tangent_compliance(
+                            world,
+                            ids,
+                            weights,
+                            normal,
+                            points,
+                            material,
+                            self.spec.dofs,
+                            arg_assembly_data_bulk_diagonal,
+                            arg_body_basis,
+                            arg_body_trial,
+                            arg_integration_integers,
+                            arg_integration_trial,
+                            arg_mpm_mapped,
+                            arg_mpm_weights,
+                            arg_mpm_layout,
+                            grid_count,
+                            surface_count,
+                            arg_integration_trial_extent1,
+                            cutlass.Float32(1),
+                            diagnostic,
+                            tangent,
+                        )
+                        for j in cutlass.range_constexpr(2):
+                            arg_plane_data_tangent_compliance.store(tangent[j], (p, v, j, world))
+                    else:
+                        diagnostic.invalid(world)
+
+
+@aot_kernel("contact_contact_area_evaluate_mesh")
+@variants(
+    EvaluationSpec(0, False),
+    EvaluationSpec(6, False),
+    EvaluationSpec(6, True),
+    EvaluationSpec(12, False),
+    EvaluationSpec(12, True),
+)
+class MeshKernel(CuteKernel[EvaluationSpec]):
+    @classmethod
+    def default_spec(cls) -> EvaluationSpec:
+        return EvaluationSpec(0, False)
+
+    aot_name = "evaluate_mesh"
+
+    def launch_config(self, jobs: int, worlds: int = 1) -> LaunchConfig:
+        assert jobs > 0 and worlds > 0
+        return LaunchConfig(grid=(jobs, worlds, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        arg_area_weight: Read("float32", DYNAMIC_2D),
+        arg_assembly_data_bulk_diagonal: Read("float32", DYNAMIC_2D),
+        arg_assembly_data_diagnostic: Write("int32", DYNAMIC_2D, addressable=True),
+        arg_body_basis: Read("float32", DYNAMIC_4D, enabled=self.spec.dofs == 12),
+        arg_body_points: Read("float32", DYNAMIC_3D, enabled=self.spec.dofs == 12),
+        arg_body_trial: Read("float32", DYNAMIC_3D, enabled=self.spec.dofs != 0),
+        arg_compliance: Write("float32", DYNAMIC_2D),
+        arg_history_data: Read("float32", DYNAMIC_3D),
+        arg_history_ids: Read("int32", DYNAMIC_3D),
+        arg_history_corner_masks: Write("int32", DYNAMIC_2D),
+        arg_history_rows: Read("int32", DYNAMIC_2D),
+        arg_history_state: Read("float32", DYNAMIC_3D),
+        arg_history_weights: Read("float32", DYNAMIC_3D),
+        arg_inputs: Write("float32", DYNAMIC_3D),
+        arg_predictor: Read("float32", DYNAMIC_3D),
+        arg_integration_integers: Read("int32", DYNAMIC_2D),
+        arg_integration_status: Read("int32", DYNAMIC_2D),
+        arg_integration_trial: Read("float32", DYNAMIC_3D),
+        arg_tangent_compliance: Write("float32", DYNAMIC_3D),
+        jobs_limit: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        arg_body_basis_views: tuple[GMemRead[F32], ...] = (
+            () if arg_body_basis is None else (views.arg_body_basis,)
+        )
+        arg_body_points_views: tuple[GMemRead[F32], ...] = (
+            () if arg_body_points is None else (views.arg_body_points,)
+        )
+        arg_body_trial_views: tuple[GMemRead[F32], ...] = (
+            () if arg_body_trial is None else (views.arg_body_trial,)
+        )
+        diagnostic = DiagnosticFlags(
+            self.spec,
+            arg_assembly_data_diagnostic.iterator,
+            cutlass.Int64(arg_assembly_data_diagnostic.stride[0]),
+        )
+        self.kernel(
+            views.arg_area_weight,
+            views.arg_assembly_data_bulk_diagonal,
+            views.arg_assembly_data_diagnostic,
+            arg_body_basis_views,
+            arg_body_points_views,
+            arg_body_trial_views,
+            views.arg_compliance,
+            views.arg_history_data,
+            views.arg_history_ids,
+            views.arg_history_corner_masks,
+            views.arg_history_rows,
+            views.arg_history_state,
+            views.arg_history_weights,
+            views.arg_inputs,
+            views.arg_predictor,
+            views.arg_integration_integers,
+            views.arg_integration_status,
+            views.arg_integration_trial,
+            views.arg_tangent_compliance,
+            cute.size(arg_integration_trial, mode=[1]),
+            cute.size(arg_history_rows, mode=[1]),
+            cute.size(arg_predictor, mode=[1]),
+            cutlass.Int32(cute.size(arg_body_trial, mode=[2]))
+            if arg_body_trial is not None
+            else cutlass.Int32(0),
+            diagnostic,
+        ).launch(
+            grid=(
+                min(cute.ceil_div(cute.size(arg_history_rows, mode=[1]), 128), jobs_limit),
+                cute.size(arg_history_rows, mode=[0]),
+                1,
+            ),
+            block=(128, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        arg_area_weight: GMemRead[F32],
+        arg_assembly_data_bulk_diagonal: GMemRead[F32],
+        arg_assembly_data_diagnostic: GMemWrite[I32],
+        arg_body_basis_views: tuple[GMemRead[F32], ...],
+        arg_body_points_views: tuple[GMemRead[F32], ...],
+        arg_body_trial_views: tuple[GMemRead[F32], ...],
+        arg_compliance: GMemWrite[F32],
+        arg_history_data: GMemRead[F32],
+        arg_history_ids: GMemRead[I32],
+        arg_history_corner_masks: GMemWrite[I32],
+        arg_history_rows: GMemRead[I32],
+        arg_history_state: GMemRead[F32],
+        arg_history_weights: GMemRead[F32],
+        arg_inputs: GMemWrite[F32],
+        arg_predictor: GMemRead[F32],
+        arg_integration_integers: GMemRead[I32],
+        arg_integration_status: GMemRead[I32],
+        arg_integration_trial: GMemRead[F32],
+        arg_tangent_compliance: GMemWrite[F32],
+        arg_integration_trial_extent1: Int32,
+        arg_history_rows_extent1: Int32,
+        arg_predictor_extent1: Int32,
+        arg_body_trial_extent2: Int32,
+        diagnostic: DiagnosticFlags,
+    ) -> None:
+        arg_body_basis = (
+            arg_body_basis_views[0] if cutlass.const_expr(len(arg_body_basis_views) > 0) else None
+        )
+        arg_body_points = (
+            arg_body_points_views[0] if cutlass.const_expr(len(arg_body_points_views) > 0) else None
+        )
+        arg_body_trial = (
+            arg_body_trial_views[0] if cutlass.const_expr(len(arg_body_trial_views) > 0) else None
+        )
+        arg_mpm_mapped = None
+        arg_mpm_weights = None
+        arg_mpm_layout = None
+        grid_count = cutlass.Int32(0)
+        surface_count = cutlass.Int32(0)
+        if cutlass.const_expr(self.spec.dofs != 0):
+            assert arg_body_trial is not None
+        if cutlass.const_expr(self.spec.dofs == 12):
+            assert arg_body_points is not None and arg_body_basis is not None
+        block, world = cute.arch.block_idx()[:2]
+        soft = (
+            cutlass.Int32(arg_integration_integers.load((world, Field.soft_vertex_count)))
+            if self.spec.dofs
+            else arg_integration_trial_extent1
+        )
+        count = min(arg_integration_status.load((world, 1)), arg_history_rows_extent1)
+        for row in cutlass.range(
+            block * 128 + cute.arch.thread_idx()[0], count, cute.arch.grid_dim()[0] * 128
+        ):
+            slot = cutlass.Int32(arg_history_rows.load((world, row)))
+            if slot >= 0:
+                ids, weights, points, material = contact_stencil()
+                (data,) = local_arrays(1, (16,), cutlass.Float32)
+                (state,) = local_arrays(1, (4,), cutlass.Float32)
+                x, normal = local_arrays(2)
+                (response,) = local_arrays(1, (9,), cutlass.Float32)
+                for k in cutlass.range_constexpr(3):
+                    x[k] = 0.0
+                    normal[k] = cutlass.Float32(arg_history_state.load((world, slot, 4 + k)))
+                for c in cutlass.range_constexpr(4):
+                    ids[c] = cutlass.Int32(arg_history_ids.load((world, c, slot)))
+                    weights[c] = cutlass.Float32(arg_history_weights.load((world, c, slot)))
+                    point, local = (leading_slice(points, c), leading_slice(material, c))
+                    if ids[c] >= 0:
+                        mesh_witness(
+                            world,
+                            ids[c],
+                            soft,
+                            self.spec.dofs,
+                            self.spec.analytic,
+                            arg_integration_trial,
+                            arg_body_points,
+                            arg_body_trial,
+                            arg_history_data,
+                            slot,
+                            c,
+                            point,
+                            local,
+                            pose_extent=arg_body_trial_extent2,
+                        )
+                        for k in cutlass.range_constexpr(3):
+                            x[k] += weights[c] * point[k]
+                for k in cutlass.range_constexpr(16):
+                    data[k] = cutlass.Float32(arg_history_data.load((world, k, slot)))
+                for k in cutlass.range_constexpr(3):
+                    data[3 + k] = normal[k]
+                for k in cutlass.range_constexpr(4):
+                    state[k] = cutlass.Float32(arg_history_state.load((world, slot, k)))
+                area = cutlass.Float32(1.0)
+                if (
+                    cutlass.Int32(
+                        arg_integration_integers.load((world, Field.contact_area_enabled))
+                    )
+                    != 0
+                ):
+                    area = cutlass.Float32(arg_area_weight.load((world, slot)))
+                (axes,) = local_arrays(1, (3,))
+                if cutlass.const_expr(self.spec.dofs == 12):
+                    assert arg_body_basis is not None
+                    mesh_axes(
+                        world,
+                        ids,
+                        weights,
+                        normal,
+                        material,
+                        arg_assembly_data_bulk_diagonal,
+                        arg_body_basis,
+                        arg_integration_integers,
+                        soft,
+                        axes,
+                    )
+                    compliance = axes[0]
+                else:
+                    compliance = axis_compliance(
+                        world,
+                        ids,
+                        weights,
+                        normal,
+                        points,
+                        material,
+                        self.spec.dofs,
+                        arg_assembly_data_bulk_diagonal,
+                        arg_body_basis,
+                        arg_body_trial,
+                        arg_integration_integers,
+                        arg_integration_trial,
+                        arg_mpm_mapped,
+                        arg_mpm_weights,
+                        arg_mpm_layout,
+                        grid_count,
+                        surface_count,
+                        arg_integration_trial_extent1,
+                    )
+                arg_compliance.store(area * compliance, (world, slot))
+                response.fill(0.0)
+                if compliance > 0 and area > 0 and cute.math.isfinite(compliance):
+                    (st,) = local_arrays(1, (2,))
+                    if cutlass.const_expr(self.spec.dofs == 12):
+                        for j in cutlass.range_constexpr(2):
+                            st[j] = area * axes[j + 1]
+                            if not cute.math.isfinite(st[j]) or st[j] < 0:
+                                diagnostic.invalid(world)
+                    else:
+                        tangent_compliance(
+                            world,
+                            ids,
+                            weights,
+                            normal,
+                            points,
+                            material,
+                            self.spec.dofs,
+                            arg_assembly_data_bulk_diagonal,
+                            arg_body_basis,
+                            arg_body_trial,
+                            arg_integration_integers,
+                            arg_integration_trial,
+                            arg_mpm_mapped,
+                            arg_mpm_weights,
+                            arg_mpm_layout,
+                            grid_count,
+                            surface_count,
+                            arg_integration_trial_extent1,
+                            area,
+                            diagnostic,
+                            st,
+                        )
+                    for j in cutlass.range_constexpr(2):
+                        arg_tangent_compliance.store(st[j], (world, slot, j))
+                    (raw,) = local_arrays(1, (4,))
+                    raw.fill(0.0)
+                    if arg_predictor_extent1 == 8:
+                        arg_predictor_active = arg_predictor.load((world, 7, slot)) > 0
+                        if arg_predictor_active:
+                            raw[3] = 1.0
+                            for k in cutlass.range_constexpr(4):
+                                old = cutlass.Float32(
+                                    arg_predictor.load((world, 3 + k, slot))
+                                ).bitcast(cutlass.Int32)
+                                if ids[k] != old or ids[k] >= soft:
+                                    raw[3] = 0.0
+                            for k in cutlass.range_constexpr(3):
+                                raw[k] = arg_predictor.load((world, k, slot))
+                    evaluate_response_values(
+                        x,
+                        data,
+                        state,
+                        cutlass.Float32(arg_history_state.load((world, slot, 7))),
+                        response,
+                        cutlass.Int32(
+                            arg_integration_integers.load((world, Field.contact_normal_form))
+                        ),
+                        area * compliance,
+                        st,
+                        mesh_soft_contact_width(arg_integration_integers, world, ids, weights),
+                        raw,
+                    )
+                    response.store(response.load() * area)
+                elif not cute.math.isfinite(compliance) or compliance < 0:
+                    diagnostic.invalid(world)
+                publish_contact_inputs(
+                    response,
+                    world,
+                    slot,
+                    soft,
+                    arg_history_ids,
+                    arg_history_corner_masks,
+                    arg_history_weights,
+                    arg_inputs,
+                )
+
+
+@aot_kernel("contact_mpm_response_evaluate_planes")
+@variants(
+    EvaluationSpec(0, False),
+    EvaluationSpec(6, False),
+    EvaluationSpec(6, True),
+    EvaluationSpec(12, False),
+    EvaluationSpec(12, True),
+)
+class MpmPlanesKernel(CuteKernel[EvaluationSpec]):
+    @classmethod
+    def default_spec(cls) -> EvaluationSpec:
+        return EvaluationSpec(0, False)
+
+    aot_name = "evaluate_mpm_planes"
+
+    def launch_config(self, jobs: int, worlds: int = 1) -> LaunchConfig:
+        assert jobs > 0 and worlds > 0
+        return LaunchConfig(grid=(jobs, worlds, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        arg_mpm_mapped: Read("int32", DYNAMIC_2D),
+        arg_mpm_weights: Read("float32", DYNAMIC_2D),
+        arg_mpm_grid_ids: Read("int32", DYNAMIC_1D),
+        arg_mpm_layout: Read("int32", DYNAMIC_1D),
+        arg_assembly_data_bulk_diagonal: Read("float32", DYNAMIC_2D),
+        arg_assembly_data_diagnostic: Write("int32", DYNAMIC_2D, addressable=True),
+        arg_body_basis: Read("float32", DYNAMIC_4D, enabled=self.spec.dofs == 12),
+        arg_body_points: Read("float32", DYNAMIC_3D, enabled=self.spec.dofs == 12),
+        arg_body_trial: Read("float32", DYNAMIC_3D, enabled=self.spec.dofs != 0),
+        arg_integration_integers: Read("int32", DYNAMIC_2D),
+        arg_integration_trial: Read("float32", DYNAMIC_3D),
+        arg_plane_data_active: Read("int32", DYNAMIC_3D),
+        arg_plane_data_compliance: Write("float32", DYNAMIC_3D),
+        arg_plane_data_state: Read("float32", DYNAMIC_4D),
+        arg_plane_data_table: Read("float32", DYNAMIC_3D),
+        arg_plane_data_tangent_compliance: Write("float32", DYNAMIC_4D),
+        arg_plane_vertices: Read("int32", DYNAMIC_1D),
+        stream: CuteStreamLike,
+    ) -> None:
+        arg_body_basis_views: tuple[GMemRead[F32], ...] = (
+            () if arg_body_basis is None else (views.arg_body_basis,)
+        )
+        arg_body_points_views: tuple[GMemRead[F32], ...] = (
+            () if arg_body_points is None else (views.arg_body_points,)
+        )
+        arg_body_trial_views: tuple[GMemRead[F32], ...] = (
+            () if arg_body_trial is None else (views.arg_body_trial,)
+        )
+        worlds = cute.size(arg_integration_trial, mode=[0])
+        n = cute.size(arg_integration_trial, mode=[1])
+        count = cute.size(arg_plane_vertices, mode=[0])
+        diagnostic = DiagnosticFlags(
+            self.spec,
+            arg_assembly_data_diagnostic.iterator,
+            cutlass.Int64(arg_assembly_data_diagnostic.stride[0]),
+        )
+        self.kernel(
+            views.arg_mpm_mapped,
+            views.arg_mpm_weights,
+            views.arg_mpm_grid_ids,
+            views.arg_mpm_layout,
+            views.arg_assembly_data_bulk_diagonal,
+            views.arg_assembly_data_diagnostic,
+            arg_body_basis_views,
+            arg_body_points_views,
+            arg_body_trial_views,
+            views.arg_integration_integers,
+            views.arg_integration_trial,
+            views.arg_plane_data_active,
+            views.arg_plane_data_compliance,
+            views.arg_plane_data_state,
+            views.arg_plane_data_table,
+            views.arg_plane_data_tangent_compliance,
+            views.arg_plane_vertices,
+            cute.size(arg_plane_vertices, mode=[0]),
+            cute.size(arg_integration_trial, mode=[1]),
+            cute.size(arg_plane_data_table, mode=[1]),
+            cutlass.Int32(cute.size(arg_body_trial, mode=[2]))
+            if arg_body_trial is not None
+            else cutlass.Int32(0),
+            cute.size(arg_mpm_grid_ids, mode=[0]),
+            cute.size(arg_mpm_mapped, mode=[0]),
+            diagnostic,
+        ).launch(
+            grid=(cute.ceil_div(count if count else n, 128), worlds, 1),
+            block=(128, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        arg_mpm_mapped: GMemRead[I32],
+        arg_mpm_weights: GMemRead[F32],
+        arg_mpm_grid_ids: GMemRead[I32],
+        arg_mpm_layout: GMemRead[I32],
+        arg_assembly_data_bulk_diagonal: GMemRead[F32],
+        arg_assembly_data_diagnostic: GMemWrite[I32],
+        arg_body_basis_views: tuple[GMemRead[F32], ...],
+        arg_body_points_views: tuple[GMemRead[F32], ...],
+        arg_body_trial_views: tuple[GMemRead[F32], ...],
+        arg_integration_integers: GMemRead[I32],
+        arg_integration_trial: GMemRead[F32],
+        arg_plane_data_active: GMemRead[I32],
+        arg_plane_data_compliance: GMemWrite[F32],
+        arg_plane_data_state: GMemRead[F32],
+        arg_plane_data_table: GMemRead[F32],
+        arg_plane_data_tangent_compliance: GMemWrite[F32],
+        arg_plane_vertices: GMemRead[I32],
+        arg_plane_vertices_extent0: Int32,
+        arg_integration_trial_extent1: Int32,
+        arg_plane_data_table_extent1: Int32,
+        arg_body_trial_extent2: Int32,
+        grid_count: Int32,
+        surface_count: Int32,
+        diagnostic: DiagnosticFlags,
+    ) -> None:
+        arg_body_basis = (
+            arg_body_basis_views[0] if cutlass.const_expr(len(arg_body_basis_views) > 0) else None
+        )
+        arg_body_points = (
+            arg_body_points_views[0] if cutlass.const_expr(len(arg_body_points_views) > 0) else None
+        )
+        arg_body_trial = (
+            arg_body_trial_views[0] if cutlass.const_expr(len(arg_body_trial_views) > 0) else None
+        )
+        if cutlass.const_expr(self.spec.dofs != 0):
+            assert arg_body_trial is not None
+        if cutlass.const_expr(self.spec.dofs == 12):
+            assert arg_body_points is not None and arg_body_basis is not None
+        block = cute.arch.block_idx()[0]
+        world = cute.arch.block_idx()[1]
+        v = block * 128 + cute.arch.thread_idx()[0]
+        count = arg_plane_vertices_extent0
+        if v < (count if count else arg_integration_trial_extent1):
+            if count:
+                v = arg_plane_vertices.load(v)
+            soft = (
+                cutlass.Int32(arg_integration_integers.load((world, Field.soft_vertex_count)))
+                if self.spec.dofs
+                else arg_integration_trial_extent1
+            )
+            for p in cutlass.range(arg_plane_data_table_extent1):
+                arg_plane_data_compliance.store(0.0, (p, v, world))
+                for j in cutlass.range_constexpr(2):
+                    arg_plane_data_tangent_compliance.store(0.0, (p, v, j, world))
+                if arg_plane_data_active.load((p, v, world)) != 0:
+                    ids, weights, points, material = contact_stencil()
+                    (normal,) = local_arrays(1)
+                    point, local = (leading_slice(points, 0), leading_slice(material, 0))
+                    for c in cutlass.range_constexpr(4):
+                        ids[c] = v if c == 0 else -1
+                        weights[c] = cutlass.Float32(c == 0)
+                    for k in cutlass.range_constexpr(3):
+                        normal[k] = arg_plane_data_table.load((world, p, k))
+                    plane_witness(
+                        world,
+                        v,
+                        soft,
+                        self.spec.dofs,
+                        self.spec.analytic,
+                        arg_integration_trial,
+                        arg_body_points,
+                        arg_body_trial,
+                        arg_integration_integers,
+                        arg_plane_data_state,
+                        p,
+                        point,
+                        local,
+                        pose_extent=arg_body_trial_extent2,
+                    )
+                    compliance = axis_compliance(
+                        world,
+                        ids,
+                        weights,
+                        normal,
+                        points,
+                        material,
+                        self.spec.dofs,
+                        arg_assembly_data_bulk_diagonal,
+                        arg_body_basis,
+                        arg_body_trial,
+                        arg_integration_integers,
+                        arg_integration_trial,
+                        arg_mpm_mapped,
+                        arg_mpm_weights,
+                        arg_mpm_layout,
+                        grid_count,
+                        surface_count,
+                        arg_integration_trial_extent1,
+                    )
+                    if cute.math.isfinite(compliance) and compliance >= 0:
+                        arg_plane_data_compliance.store(compliance, (p, v, world))
+                        (tangent,) = local_arrays(1, (2,))
+                        tangent_compliance(
+                            world,
+                            ids,
+                            weights,
+                            normal,
+                            points,
+                            material,
+                            self.spec.dofs,
+                            arg_assembly_data_bulk_diagonal,
+                            arg_body_basis,
+                            arg_body_trial,
+                            arg_integration_integers,
+                            arg_integration_trial,
+                            arg_mpm_mapped,
+                            arg_mpm_weights,
+                            arg_mpm_layout,
+                            grid_count,
+                            surface_count,
+                            arg_integration_trial_extent1,
+                            cutlass.Float32(1),
+                            diagnostic,
+                            tangent,
+                        )
+                        for j in cutlass.range_constexpr(2):
+                            arg_plane_data_tangent_compliance.store(tangent[j], (p, v, j, world))
+                    else:
+                        diagnostic.invalid(world)
+
+
+@aot_kernel("contact_mpm_response_evaluate_mesh")
+@variants(
+    EvaluationSpec(0, False),
+    EvaluationSpec(6, False),
+    EvaluationSpec(6, True),
+    EvaluationSpec(12, False),
+    EvaluationSpec(12, True),
+)
+class MpmMeshKernel(CuteKernel[EvaluationSpec]):
+    @classmethod
+    def default_spec(cls) -> EvaluationSpec:
+        return EvaluationSpec(0, False)
+
+    aot_name = "evaluate_mpm_mesh"
+
+    def launch_config(self, jobs: int, worlds: int = 1) -> LaunchConfig:
+        assert jobs > 0 and worlds > 0
+        return LaunchConfig(grid=(jobs, worlds, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        arg_area_weight: Read("float32", DYNAMIC_2D),
+        arg_mpm_mapped: Read("int32", DYNAMIC_2D),
+        arg_mpm_weights: Read("float32", DYNAMIC_2D),
+        arg_mpm_grid_ids: Read("int32", DYNAMIC_1D),
+        arg_mpm_layout: Read("int32", DYNAMIC_1D),
+        arg_assembly_data_bulk_diagonal: Read("float32", DYNAMIC_2D),
+        arg_assembly_data_diagnostic: Write("int32", DYNAMIC_2D, addressable=True),
+        arg_body_basis: Read("float32", DYNAMIC_4D, enabled=self.spec.dofs == 12),
+        arg_body_points: Read("float32", DYNAMIC_3D, enabled=self.spec.dofs == 12),
+        arg_body_trial: Read("float32", DYNAMIC_3D, enabled=self.spec.dofs != 0),
+        arg_compliance: Write("float32", DYNAMIC_2D),
+        arg_history_data: Read("float32", DYNAMIC_3D),
+        arg_history_ids: Read("int32", DYNAMIC_3D),
+        arg_history_corner_masks: Write("int32", DYNAMIC_2D),
+        arg_history_rows: Read("int32", DYNAMIC_2D),
+        arg_history_state: Read("float32", DYNAMIC_3D),
+        arg_history_weights: Read("float32", DYNAMIC_3D),
+        arg_inputs: Write("float32", DYNAMIC_3D),
+        arg_predictor: Read("float32", DYNAMIC_3D),
+        arg_integration_integers: Read("int32", DYNAMIC_2D),
+        arg_integration_status: Read("int32", DYNAMIC_2D),
+        arg_integration_trial: Read("float32", DYNAMIC_3D),
+        arg_tangent_compliance: Write("float32", DYNAMIC_3D),
+        jobs_limit: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        arg_body_basis_views: tuple[GMemRead[F32], ...] = (
+            () if arg_body_basis is None else (views.arg_body_basis,)
+        )
+        arg_body_points_views: tuple[GMemRead[F32], ...] = (
+            () if arg_body_points is None else (views.arg_body_points,)
+        )
+        arg_body_trial_views: tuple[GMemRead[F32], ...] = (
+            () if arg_body_trial is None else (views.arg_body_trial,)
+        )
+        diagnostic = DiagnosticFlags(
+            self.spec,
+            arg_assembly_data_diagnostic.iterator,
+            cutlass.Int64(arg_assembly_data_diagnostic.stride[0]),
+        )
+        self.kernel(
+            views.arg_area_weight,
+            views.arg_mpm_mapped,
+            views.arg_mpm_weights,
+            views.arg_mpm_grid_ids,
+            views.arg_mpm_layout,
+            views.arg_assembly_data_bulk_diagonal,
+            views.arg_assembly_data_diagnostic,
+            arg_body_basis_views,
+            arg_body_points_views,
+            arg_body_trial_views,
+            views.arg_compliance,
+            views.arg_history_data,
+            views.arg_history_ids,
+            views.arg_history_corner_masks,
+            views.arg_history_rows,
+            views.arg_history_state,
+            views.arg_history_weights,
+            views.arg_inputs,
+            views.arg_predictor,
+            views.arg_integration_integers,
+            views.arg_integration_status,
+            views.arg_integration_trial,
+            views.arg_tangent_compliance,
+            cute.size(arg_integration_trial, mode=[1]),
+            cute.size(arg_history_rows, mode=[1]),
+            cute.size(arg_predictor, mode=[1]),
+            cutlass.Int32(cute.size(arg_body_trial, mode=[2]))
+            if arg_body_trial is not None
+            else cutlass.Int32(0),
+            cute.size(arg_mpm_grid_ids, mode=[0]),
+            cute.size(arg_mpm_mapped, mode=[0]),
+            diagnostic,
+        ).launch(
+            grid=(
+                min(cute.ceil_div(cute.size(arg_history_rows, mode=[1]), 128), jobs_limit),
+                cute.size(arg_history_rows, mode=[0]),
+                1,
+            ),
+            block=(128, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        arg_area_weight: GMemRead[F32],
+        arg_mpm_mapped: GMemRead[I32],
+        arg_mpm_weights: GMemRead[F32],
+        arg_mpm_grid_ids: GMemRead[I32],
+        arg_mpm_layout: GMemRead[I32],
+        arg_assembly_data_bulk_diagonal: GMemRead[F32],
+        arg_assembly_data_diagnostic: GMemWrite[I32],
+        arg_body_basis_views: tuple[GMemRead[F32], ...],
+        arg_body_points_views: tuple[GMemRead[F32], ...],
+        arg_body_trial_views: tuple[GMemRead[F32], ...],
+        arg_compliance: GMemWrite[F32],
+        arg_history_data: GMemRead[F32],
+        arg_history_ids: GMemRead[I32],
+        arg_history_corner_masks: GMemWrite[I32],
+        arg_history_rows: GMemRead[I32],
+        arg_history_state: GMemRead[F32],
+        arg_history_weights: GMemRead[F32],
+        arg_inputs: GMemWrite[F32],
+        arg_predictor: GMemRead[F32],
+        arg_integration_integers: GMemRead[I32],
+        arg_integration_status: GMemRead[I32],
+        arg_integration_trial: GMemRead[F32],
+        arg_tangent_compliance: GMemWrite[F32],
+        arg_integration_trial_extent1: Int32,
+        arg_history_rows_extent1: Int32,
+        arg_predictor_extent1: Int32,
+        arg_body_trial_extent2: Int32,
+        grid_count: Int32,
+        surface_count: Int32,
+        diagnostic: DiagnosticFlags,
+    ) -> None:
+        arg_body_basis = (
+            arg_body_basis_views[0] if cutlass.const_expr(len(arg_body_basis_views) > 0) else None
+        )
+        arg_body_points = (
+            arg_body_points_views[0] if cutlass.const_expr(len(arg_body_points_views) > 0) else None
+        )
+        arg_body_trial = (
+            arg_body_trial_views[0] if cutlass.const_expr(len(arg_body_trial_views) > 0) else None
+        )
+        if cutlass.const_expr(self.spec.dofs != 0):
+            assert arg_body_trial is not None
+        if cutlass.const_expr(self.spec.dofs == 12):
+            assert arg_body_points is not None and arg_body_basis is not None
+        block, world = cute.arch.block_idx()[:2]
+        soft = (
+            cutlass.Int32(arg_integration_integers.load((world, Field.soft_vertex_count)))
+            if self.spec.dofs
+            else arg_integration_trial_extent1
+        )
+        count = min(arg_integration_status.load((world, 1)), arg_history_rows_extent1)
+        for row in cutlass.range(
+            block * 128 + cute.arch.thread_idx()[0], count, cute.arch.grid_dim()[0] * 128
+        ):
+            slot = cutlass.Int32(arg_history_rows.load((world, row)))
+            if slot >= 0:
+                ids, weights, points, material = contact_stencil()
+                (data,) = local_arrays(1, (16,), cutlass.Float32)
+                (state,) = local_arrays(1, (4,), cutlass.Float32)
+                x, normal = local_arrays(2)
+                (response,) = local_arrays(1, (9,), cutlass.Float32)
+                for k in cutlass.range_constexpr(3):
+                    x[k] = 0.0
+                    normal[k] = cutlass.Float32(arg_history_state.load((world, slot, 4 + k)))
+                for c in cutlass.range_constexpr(4):
+                    ids[c] = cutlass.Int32(arg_history_ids.load((world, c, slot)))
+                    weights[c] = cutlass.Float32(arg_history_weights.load((world, c, slot)))
+                    point, local = (leading_slice(points, c), leading_slice(material, c))
+                    if ids[c] >= 0:
+                        mesh_witness(
+                            world,
+                            ids[c],
+                            soft,
+                            self.spec.dofs,
+                            self.spec.analytic,
+                            arg_integration_trial,
+                            arg_body_points,
+                            arg_body_trial,
+                            arg_history_data,
+                            slot,
+                            c,
+                            point,
+                            local,
+                            pose_extent=arg_body_trial_extent2,
+                        )
+                        for k in cutlass.range_constexpr(3):
+                            x[k] += weights[c] * point[k]
+                for k in cutlass.range_constexpr(16):
+                    data[k] = cutlass.Float32(arg_history_data.load((world, k, slot)))
+                for k in cutlass.range_constexpr(3):
+                    data[3 + k] = normal[k]
+                for k in cutlass.range_constexpr(4):
+                    state[k] = cutlass.Float32(arg_history_state.load((world, slot, k)))
+                area = cutlass.Float32(1.0)
+                if (
+                    cutlass.Int32(
+                        arg_integration_integers.load((world, Field.contact_area_enabled))
+                    )
+                    != 0
+                ):
+                    area = cutlass.Float32(arg_area_weight.load((world, slot)))
+                (axes,) = local_arrays(1, (3,))
+                if cutlass.const_expr(False):
+                    assert arg_body_basis is not None
+                    mesh_axes(
+                        world,
+                        ids,
+                        weights,
+                        normal,
+                        material,
+                        arg_assembly_data_bulk_diagonal,
+                        arg_body_basis,
+                        arg_integration_integers,
+                        soft,
+                        axes,
+                    )
+                    compliance = axes[0]
+                else:
+                    compliance = axis_compliance(
+                        world,
+                        ids,
+                        weights,
+                        normal,
+                        points,
+                        material,
+                        self.spec.dofs,
+                        arg_assembly_data_bulk_diagonal,
+                        arg_body_basis,
+                        arg_body_trial,
+                        arg_integration_integers,
+                        arg_integration_trial,
+                        arg_mpm_mapped,
+                        arg_mpm_weights,
+                        arg_mpm_layout,
+                        grid_count,
+                        surface_count,
+                        arg_integration_trial_extent1,
+                    )
+                arg_compliance.store(area * compliance, (world, slot))
+                response.fill(0.0)
+                if compliance > 0 and area > 0 and cute.math.isfinite(compliance):
+                    (st,) = local_arrays(1, (2,))
+                    if cutlass.const_expr(False):
+                        for j in cutlass.range_constexpr(2):
+                            st[j] = area * axes[j + 1]
+                            if not cute.math.isfinite(st[j]) or st[j] < 0:
+                                diagnostic.invalid(world)
+                    else:
+                        tangent_compliance(
+                            world,
+                            ids,
+                            weights,
+                            normal,
+                            points,
+                            material,
+                            self.spec.dofs,
+                            arg_assembly_data_bulk_diagonal,
+                            arg_body_basis,
+                            arg_body_trial,
+                            arg_integration_integers,
+                            arg_integration_trial,
+                            arg_mpm_mapped,
+                            arg_mpm_weights,
+                            arg_mpm_layout,
+                            grid_count,
+                            surface_count,
+                            arg_integration_trial_extent1,
+                            area,
+                            diagnostic,
+                            st,
+                        )
+                    for j in cutlass.range_constexpr(2):
+                        arg_tangent_compliance.store(st[j], (world, slot, j))
+                    (raw,) = local_arrays(1, (4,))
+                    raw.fill(0.0)
+                    if arg_predictor_extent1 == 8:
+                        arg_predictor_active = arg_predictor.load((world, 7, slot)) > 0
+                        if arg_predictor_active:
+                            raw[3] = 1.0
+                            for k in cutlass.range_constexpr(4):
+                                old = cutlass.Float32(
+                                    arg_predictor.load((world, 3 + k, slot))
+                                ).bitcast(cutlass.Int32)
+                                if ids[k] != old or ids[k] >= soft:
+                                    raw[3] = 0.0
+                            for k in cutlass.range_constexpr(3):
+                                raw[k] = arg_predictor.load((world, k, slot))
+                    evaluate_response_values(
+                        x,
+                        data,
+                        state,
+                        cutlass.Float32(arg_history_state.load((world, slot, 7))),
+                        response,
+                        cutlass.Int32(
+                            arg_integration_integers.load((world, Field.contact_normal_form))
+                        ),
+                        area * compliance,
+                        st,
+                        mesh_soft_contact_width(arg_integration_integers, world, ids, weights),
+                        raw,
+                    )
+                    response.store(response.load() * area)
+                elif not cute.math.isfinite(compliance) or compliance < 0:
+                    diagnostic.invalid(world)
+                publish_contact_inputs(
+                    response,
+                    world,
+                    slot,
+                    soft,
+                    arg_history_ids,
+                    arg_history_corner_masks,
+                    arg_history_weights,
+                    arg_inputs,
+                )

@@ -13,7 +13,5 @@ class StepMinimum[S: KernelSpec](KernelComponent[S]):
         super().__init__(spec, storage)
         self._storage = storage
 
-    def __setitem__(
-        self, key: tuple[Integer, int | Integer], value: float | Float
-    ) -> None:
+    def __setitem__(self, key: tuple[Integer, int | Integer], value: float | Float) -> None:
         cute.arch.atomic_fmin(element_ptr(self._storage, *key), value)

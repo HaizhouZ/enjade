@@ -21,9 +21,7 @@ def matches(value: object, expected: type | tuple[type, ...]) -> bool:
     return isinstance(value, expected)
 
 
-def setting_value(
-    value: object, expected: type | tuple[type, ...], message: str
-) -> None:
+def setting_value(value: object, expected: type | tuple[type, ...], message: str) -> None:
     """Validate a configuration value, preserving the public ValueError contract."""
     if isinstance(value, expected):
         return
@@ -46,9 +44,7 @@ def _has_channel[State](self: Domain[State], channel: str) -> bool:
     return channel in self.channels and channel in self.fields
 
 
-def _owns_samples[State](
-    self: Domain[State], result: MotionSamples, channel: str
-) -> bool:
+def _owns_samples[State](self: Domain[State], result: MotionSamples, channel: str) -> bool:
     return result is self.fields[channel]
 
 
@@ -72,9 +68,7 @@ class Domain[State](ContractBase):
             n = len(self._fields[e.field].positions)
             if e.span.step not in (None, 1):
                 raise ValueError("Entity storage must be contiguous")
-            local_range(
-                e.span.start or 0, n if e.span.stop is None else e.span.stop, 0, n
-            )
+            local_range(e.span.start or 0, n if e.span.stop is None else e.span.stop, 0, n)
 
     @abstractmethod
     def _motion(self, state: State) -> Mapping[str, MotionSamples]: ...

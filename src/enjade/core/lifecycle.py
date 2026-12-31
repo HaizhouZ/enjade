@@ -111,9 +111,7 @@ class CaptureKey:
 
     @classmethod
     def record(cls, sim: CaptureOwner):
-        return cls(
-            sim.capture_generation, sim.assembled_revisions, sim.capture_settings
-        )
+        return cls(sim.capture_generation, sim.assembled_revisions, sim.capture_settings)
 
     def current(self, sim: CaptureOwner):
         return (
@@ -135,9 +133,7 @@ class OwnedGraph[Owner: GraphOwner](gpu.Graph):
         # directly on a saved handle. Native graph arguments are raw pointers.
         owner = self._owner()
         if owner is None or owner.graph is not self:
-            raise RuntimeError(
-                "CUDA graph invalidated by a change of owner or bindings"
-            )
+            raise RuntimeError("CUDA graph invalidated by a change of owner or bindings")
         try:
             self._acquire(owner)
             super().replay()

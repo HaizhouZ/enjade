@@ -11,9 +11,7 @@ from enjade.solver.hybrid_dat.refit.spec import GrowthSpec
 
 
 class AncestorUpdates(KernelComponent[GrowthSpec]):
-    def __init__(
-        self, spec: GrowthSpec, boxes: Addressable, dirty: Addressable
-    ) -> None:
+    def __init__(self, spec: GrowthSpec, boxes: Addressable, dirty: Addressable) -> None:
         super().__init__(spec, boxes, dirty)
         self._boxes = boxes
         self._dirty = dirty
@@ -28,9 +26,7 @@ class AncestorUpdates(KernelComponent[GrowthSpec]):
         lo: CuteTensorLike,
         hi: CuteTensorLike,
     ) -> None:
-        cute.arch.atomic_or(
-            element_ptr(self._dirty, world, offset + node), cutlass.Int32(1)
-        )
+        cute.arch.atomic_or(element_ptr(self._dirty, world, offset + node), cutlass.Int32(1))
         if outside != 0:
             for k in cutlass.range_constexpr(3):
                 # Negative IEEE floats are ordered by reversed unsigned bits.
@@ -42,13 +38,11 @@ class AncestorUpdates(KernelComponent[GrowthSpec]):
                     cute.arch.atomic_min(cute.recast_ptr(a, dtype=cutlass.Int32), low)
                 else:
                     cute.arch.atomic_max(
-                        cute.recast_ptr(a, dtype=cutlass.Uint32),
-                        low.bitcast(cutlass.Uint32),
+                        cute.recast_ptr(a, dtype=cutlass.Uint32), low.bitcast(cutlass.Uint32)
                     )
                 if high >= 0:
                     cute.arch.atomic_max(cute.recast_ptr(b, dtype=cutlass.Int32), high)
                 else:
                     cute.arch.atomic_min(
-                        cute.recast_ptr(b, dtype=cutlass.Uint32),
-                        high.bitcast(cutlass.Uint32),
+                        cute.recast_ptr(b, dtype=cutlass.Uint32), high.bitcast(cutlass.Uint32)
                     )

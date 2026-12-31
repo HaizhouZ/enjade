@@ -74,19 +74,13 @@ def generate(manifest: Inventory, *, type_stub: bool = False):
                 tuple((p["name"], p["type"]) for p in entry["runtime_parameters"]),
             )
             if key in protocol_types:
-                call_types[(entry["operation"], tuple(entry["choices"]))] = (
-                    protocol_types[key]
-                )
+                call_types[(entry["operation"], tuple(entry["choices"]))] = protocol_types[key]
                 continue
             call_type = entry["entry"].title().replace("_", "") + "Kernel"
             parameters = ", ".join(
                 parameter["name"]
                 + ": "
-                + (
-                    "NativeStream"
-                    if parameter["type"] == "cuda.CUstream"
-                    else parameter["type"]
-                )
+                + ("NativeStream" if parameter["type"] == "cuda.CUstream" else parameter["type"])
                 for parameter in entry["runtime_parameters"]
             )
             arguments = ", " + parameters if parameters else ""
@@ -119,8 +113,7 @@ def generate(manifest: Inventory, *, type_stub: bool = False):
     classes: list[str] = []
     entries = list(manifest["kernels"].values())
     indices = {
-        (entry["operation"], tuple(entry["choices"])): index
-        for index, entry in enumerate(entries)
+        (entry["operation"], tuple(entry["choices"])): index for index, entry in enumerate(entries)
     }
 
     def emit(node: Namespace, path: tuple[str, ...] = ()) -> tuple[str, str]:
@@ -136,13 +129,10 @@ def generate(manifest: Inventory, *, type_stub: bool = False):
                 continue
             operation, signature, categorical, variants = value
             variant_types = [
-                call_types.get((operation, tuple(choice)), "NativeKernel")
-                for choice in variants
+                call_types.get((operation, tuple(choice)), "NativeKernel") for choice in variants
             ]
             call_type = " | ".join(dict.fromkeys(variant_types))
-            remaining = [
-                i for i in range(len(signature["parameters"])) if i not in categorical
-            ]
+            remaining = [i for i in range(len(signature["parameters"])) if i not in categorical]
             parameters: list[str] = []
             for i in remaining:
                 parameter = signature["parameters"][i]
@@ -169,8 +159,7 @@ def generate(manifest: Inventory, *, type_stub: bool = False):
             if type_stub and len(set(variant_types)) > 1:
                 for choice, variant_type in zip(variants, variant_types, strict=True):
                     selected_parameters = ", ".join(
-                        f"{signature['parameters'][i]}: Literal[{choice[i]!r}]"
-                        for i in remaining
+                        f"{signature['parameters'][i]}: Literal[{choice[i]!r}]" for i in remaining
                     )
                     methods.extend(
                         (
@@ -179,21 +168,15 @@ def generate(manifest: Inventory, *, type_stub: bool = False):
                         )
                     )
                 methods.append("    @overload")
-            methods.append(
-                f"    def {name}(self, {', '.join(parameters)}) -> {call_type}:"
-            )
-            for index, (choices, condition) in enumerate(
-                zip(variants, conditions, strict=True)
-            ):
+            methods.append(f"    def {name}(self, {', '.join(parameters)}) -> {call_type}:")
+            for index, (choices, condition) in enumerate(zip(variants, conditions, strict=True)):
                 field = f"_{name}_{index}"
                 if not type_stub:
                     fields.append(f"    {field}: {variant_types[index]}")
                 initializers.append(
                     f"{field}=library.kernels[{indices[(operation, tuple(choices))]}]"
                 )
-                methods.extend(
-                    (f"        if {condition}:", f"            return self.{field}")
-                )
+                methods.extend((f"        if {condition}:", f"            return self.{field}"))
             methods.append(
                 f"        raise ValueError('Unsupported native configuration for {'.'.join((*path, name))}')"
             )
@@ -219,9 +202,7 @@ def generate(manifest: Inventory, *, type_stub: bool = False):
 
     _, initialization = emit(tree)
     typing_names = (
-        "Literal, Protocol, overload"
-        if any("@overload" in c for c in classes)
-        else "Protocol"
+        "Literal, Protocol, overload" if any("@overload" in c for c in classes) else "Protocol"
     )
     # Dispatch uses ordinal slots. Include every native symbol, including
     # variants sharing the same generated call protocol.

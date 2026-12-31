@@ -149,10 +149,7 @@ class RodCfg:
         from enjade.core.layout.cosserat import CosseratRod
 
         return CosseratRod(
-            self.centerline,
-            material=self.material,
-            pinned=self.pinned,
-            frames=self.frames,
+            self.centerline, material=self.material, pinned=self.pinned, frames=self.frames
         )
 
 
@@ -198,11 +195,7 @@ def _compile_fem(cfg: MeshCfg | ClothCfg | FiberRodCfg | SolidCfg, name: str) ->
         return _compile.mesh(name=name, **inputs)
     if isinstance(cfg, FiberRodCfg):
         return _compile.fiber_rod(
-            cfg.material,
-            cfg.centerline,
-            pinned=cfg.pinned,
-            plasticity=cfg.plasticity,
-            name=name,
+            cfg.material, cfg.centerline, pinned=cfg.pinned, plasticity=cfg.plasticity, name=name
         )
     if isinstance(cfg, ClothCfg):
         position = np.asarray(cfg.position, dtype=np.float32)
@@ -224,9 +217,7 @@ def _compile_fem(cfg: MeshCfg | ClothCfg | FiberRodCfg | SolidCfg, name: str) ->
             raise ValueError(f"{name}: vertices must have shape (N, 3)")
         pins = cfg.pinned_vertices
         if cfg.pin_where is not None:
-            if (
-                len(pins) if isinstance(pins, gpu.Tensor) else np.asarray(pins).size
-            ) > 0:
+            if (len(pins) if isinstance(pins, gpu.Tensor) else np.asarray(pins).size) > 0:
                 raise ValueError("Choose pin_where or pinned_vertices")
             with allow_host_comm(
                 reason="Evaluate user pin mask on the rest positions before upload"
@@ -238,9 +229,7 @@ def _compile_fem(cfg: MeshCfg | ClothCfg | FiberRodCfg | SolidCfg, name: str) ->
             if not len(pins):
                 raise ValueError(f"{name}: pin_where selected no vertices")
         if cfg.prescribed_collider and len(np.unique(pins)) != len(vertices):
-            raise ValueError(
-                f"{name}: a prescribed collider requires every vertex to be pinned"
-            )
+            raise ValueError(f"{name}: a prescribed collider requires every vertex to be pinned")
         model = _compile.shell(
             cfg.material,
             translate(vertices, position),
@@ -257,11 +246,7 @@ def _compile_fem(cfg: MeshCfg | ClothCfg | FiberRodCfg | SolidCfg, name: str) ->
             model.data.particle_flags.fill_(2)
         return model
     model = _compile.solid(
-        cfg.material,
-        cfg.vertices,
-        cfg.tets,
-        name=name,
-        pinned_vertices=cfg.pinned_vertices,
+        cfg.material, cfg.vertices, cfg.tets, name=name, pinned_vertices=cfg.pinned_vertices
     )
     model.plasticity = cfg.plasticity
     return model
@@ -339,9 +324,7 @@ class SceneCfg:
         mesh = None
         if self.fem is not None or self.cloth or self.solids or self.robot:
             mesh = self._mesh_model(scene_planes, contact)
-        if mesh is None and not (
-            self.rods or self.mpm or self.fluids or self.obstacles
-        ):
+        if mesh is None and not (self.rods or self.mpm or self.fluids or self.obstacles):
             raise ValueError("Configure at least one scene object")
         from enjade.execution.settings import SimulationCfg
 
@@ -360,9 +343,7 @@ class SceneCfg:
                     or x.shape[1] != 3
                     or (v is not None and x.shape != v.shape)
                 ):
-                    raise ValueError(
-                        "Expected matching nonempty fluid positions and velocities"
-                    )
+                    raise ValueError("Expected matching nonempty fluid positions and velocities")
                 velocities.append(v)
             velocity = None
             if any(v is not None for v in velocities):
@@ -373,9 +354,7 @@ class SceneCfg:
                     ]
                 )
             fluid = STFLIPCfg(
-                settings=fluid.settings,
-                positions=np.concatenate(positions),
-                velocities=velocity,
+                settings=fluid.settings, positions=np.concatenate(positions), velocities=velocity
             )
         explicit = cfg is not None
         if cfg is None:
@@ -384,9 +363,7 @@ class SceneCfg:
                 if fluid is None
                 else SimulationCfg(dt=fluid.settings.dt, gravity=fluid.settings.gravity)
             )
-        settings = next(
-            (s.settings for s in self.mpm.values() if s.settings is not None), None
-        )
+        settings = next((s.settings for s in self.mpm.values() if s.settings is not None), None)
         if (
             settings is not None
             and explicit
@@ -394,9 +371,7 @@ class SceneCfg:
                 cfg.dt != settings.dt
                 or (
                     cfg.gravity is not None
-                    and not np.allclose(
-                        cfg.gravity, settings.gravity, rtol=0, atol=1e-9
-                    )
+                    and not np.allclose(cfg.gravity, settings.gravity, rtol=0, atol=1e-9)
                 )
             )
         ):
@@ -443,18 +418,12 @@ class SceneCfg:
         mesh.fluid = fluid
         mesh.assets = dict.fromkeys(mesh.object_ranges, "fem")
         mesh.sample_ranges = {}
-        for kind, group in (
-            ("rod", self.rods),
-            ("mpm", self.mpm),
-            ("fluid", self.fluids),
-        ):
+        for kind, group in (("rod", self.rods), ("mpm", self.mpm), ("fluid", self.fluids)):
             start = 0
             for key, obj in group.items():
                 values = obj.centerline if isinstance(obj, RodCfg) else obj.positions
                 stop = start + (
-                    len(values)
-                    if isinstance(values, gpu.Tensor)
-                    else len(np.asarray(values))
+                    len(values) if isinstance(values, gpu.Tensor) else len(np.asarray(values))
                 )
                 mesh.assets[key] = kind
                 mesh.sample_ranges[key] = (start, stop)
@@ -462,28 +431,20 @@ class SceneCfg:
         return mesh
 
     def _mesh_model(self, scene_planes: gpu.Tensor, contact: ContactSettings):
-        objects = (
-            {"fem": self.fem} if self.fem is not None else {**self.cloth, **self.solids}
-        )
+        objects = {"fem": self.fem} if self.fem is not None else {**self.cloth, **self.solids}
         robot = None
         if self.robot is not None:
             from enjade.api.robot import load_mjcf, load_urdf
 
             options = {
-                f.name: getattr(self.robot, f.name)
-                for f in fields(self.robot)
-                if f.name != "path"
+                f.name: getattr(self.robot, f.name) for f in fields(self.robot) if f.name != "path"
             }
             loader = load_mjcf if isinstance(self.robot, MJCFCfg) else load_urdf
             robot = loader(self.robot.path, **options)
         if not objects:
             assert robot is not None
             result = _compile.robot(robot)
-            result.planes, result.contact, result.name = (
-                scene_planes,
-                contact,
-                self.name,
-            )
+            result.planes, result.contact, result.name = (scene_planes, contact, self.name)
             result.validate()
             return result
 
@@ -491,11 +452,7 @@ class SceneCfg:
         offsets = np.cumsum([0, *(len(model.rest) for model in models)])
         if len(models) == 1:
             result = models[0]
-            result.planes, result.contact, result.name = (
-                scene_planes,
-                contact,
-                self.name,
-            )
+            result.planes, result.contact, result.name = (scene_planes, contact, self.name)
         else:
             law = models[0].plasticity
             if any(m.plasticity != law for m in models[1:]):
@@ -503,9 +460,7 @@ class SceneCfg:
             with allow_host_comm(reason="Combine host mesh offsets before upload"):
                 result = _compile.from_data(
                     concatenate([m.rest for m in models]),
-                    _compile.concatenate_data(
-                        [m.data for m in models], offsets[:-1].tolist()
-                    ),
+                    _compile.concatenate_data([m.data for m in models], offsets[:-1].tolist()),
                     scene_planes,
                     contact,
                     self.name,
@@ -513,9 +468,7 @@ class SceneCfg:
             result.plasticity = law
         result.object_ranges = {
             name: (int(start), int(stop))
-            for name, start, stop in zip(
-                objects, offsets[:-1], offsets[1:], strict=True
-            )
+            for name, start, stop in zip(objects, offsets[:-1], offsets[1:], strict=True)
         }
         result.validate()
         return _compile.robot(robot, result) if robot is not None else result
@@ -529,13 +482,9 @@ class SceneCfg:
                 or not np.isfinite(normal).all()
                 or not np.isfinite(plane.offset)
             ):
-                raise ValueError(
-                    f"{name}: expected a finite offset and a nonzero normal"
-                )
+                raise ValueError(f"{name}: expected a finite offset and a nonzero normal")
             length = np.linalg.norm(normal)
             if not np.isfinite(length) or length <= 0:
-                raise ValueError(
-                    f"{name}: plane normal must have nonzero finite length"
-                )
+                raise ValueError(f"{name}: plane normal must have nonzero finite length")
             plane_rows.append(np.r_[normal, plane.offset])
         return np.asarray(plane_rows, dtype=np.float32).reshape(-1, 4)

@@ -18,6 +18,5 @@ def record_row(
 ) -> None:
     if index < count * width:
         target.store(
-            source.load((0, index // width, index % width)),
-            (frame, index // width, index % width),
+            source.load((0, index // width, index % width)), (frame, index // width, index % width)
         )

@@ -1,0 +1,531 @@
+"""Publish staged contact responses and allocate live history slots."""
+
+from cutlass.cute import Int32
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, aot_kernel, variants
+from kCuteDSL.core import CuteKernel, GMemRead, GMemReadWrite, GMemWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, I32, CuteStreamLike, CuteTensorLike
+
+from enjade.backend.device.spec import DYNAMIC_1D, DYNAMIC_2D, DYNAMIC_3D, ROW_MAJOR, Addressable
+from enjade.core.operators.blocks.common import retire_rows_typed
+from enjade.core.operators.blocks.components import (
+    RetirementControl,
+    RetirementCounter,
+    RetirementStatus,
+)
+from enjade.core.operators.blocks.spec import RetirementSpec
+from enjade.interactions.contact.publication_ops.common import (
+    publish_fused_rows,
+    response_birth_rows,
+)
+from enjade.interactions.contact.publication_ops.components import FreeCounter, PublicationAtomics
+from enjade.interactions.contact.publication_ops.spec import PublishSpec, RoundPublishSpec
+
+
+@aot_kernel("contact_contact_area_response_publish_fused")
+@variants(PublishSpec(False, False), PublishSpec(True, False), PublishSpec(False, True))
+class ResponsePublishFusedKernel(CuteKernel[PublishSpec]):
+    @classmethod
+    def default_spec(cls) -> PublishSpec:
+        return PublishSpec(False, False)
+
+    aot_name = "response_publish_fused"
+
+    def launch_config(self, jobs: int, worlds: int = 1) -> LaunchConfig:
+        assert jobs > 0 and worlds > 0
+        return LaunchConfig(grid=(jobs, worlds, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        arg_body_prior: Read("float32", DYNAMIC_3D, enabled=self.spec.analytic),
+        arg_degrees: Write("int32", DYNAMIC_2D, addressable=True),
+        arg_history_births: ReadWrite("int32", DYNAMIC_2D),
+        arg_history_control: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        arg_history_data: ReadWrite("float32", DYNAMIC_3D),
+        arg_history_ids: ReadWrite("int32", DYNAMIC_3D),
+        arg_history_keys: ReadWrite("int32", DYNAMIC_3D),
+        arg_history_response_geometry: ReadWrite("float32", DYNAMIC_3D, addressable=True),
+        arg_history_response_heads: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        arg_history_rows: ReadWrite("int32", DYNAMIC_2D),
+        arg_history_seen: ReadWrite("int32", DYNAMIC_2D),
+        arg_history_state: ReadWrite("float32", DYNAMIC_3D),
+        arg_history_weights: ReadWrite("float32", DYNAMIC_3D),
+        arg_integration_integers: Read("int32", DYNAMIC_2D),
+        arg_integration_scalars: Read("float32", DYNAMIC_2D),
+        arg_integration_settings: Read("float32", DYNAMIC_2D),
+        arg_integration_status: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        publish_jobs: Int32,
+        first: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        arg_body_prior_views: tuple[GMemRead[F32], ...] = (
+            () if arg_body_prior is None else (views.arg_body_prior,)
+        )
+        atomics = PublicationAtomics(
+            self.spec,
+            arg_degrees.iterator,
+            arg_history_control.iterator,
+            arg_integration_status.iterator,
+            arg_history_response_heads.iterator,
+            arg_history_response_geometry.iterator,
+            cutlass.Int64(arg_degrees.stride[0]),
+            cutlass.Int64(arg_history_control.stride[0]),
+            cutlass.Int64(arg_integration_status.stride[0]),
+            cutlass.Int64(arg_history_response_heads.stride[0]),
+            cute.size(arg_history_response_heads, mode=[1]),
+            cutlass.Int64(arg_history_response_geometry.stride[0]),
+            cutlass.Int64(arg_history_response_geometry.stride[1]),
+        )
+        self.kernel(
+            arg_body_prior_views,
+            views.arg_degrees,
+            views.arg_history_births,
+            views.arg_history_control,
+            views.arg_history_data,
+            views.arg_history_ids,
+            views.arg_history_keys,
+            views.arg_history_response_geometry,
+            views.arg_history_response_heads,
+            views.arg_history_rows,
+            views.arg_history_seen,
+            views.arg_history_state,
+            views.arg_history_weights,
+            views.arg_integration_integers,
+            views.arg_integration_scalars,
+            views.arg_integration_settings,
+            views.arg_integration_status,
+            publish_jobs,
+            first,
+            cute.size(arg_history_response_geometry, mode=[1]),
+            cute.size(arg_history_rows, mode=[1]),
+            cute.size(arg_history_data, mode=[1]),
+            cutlass.Int32(cute.size(arg_body_prior, mode=[2]))
+            if arg_body_prior is not None
+            else cutlass.Int32(0),
+            atomics,
+        ).launch(
+            grid=(publish_jobs, cute.size(arg_integration_status, mode=[0]), 1),
+            block=(128, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        arg_body_prior_views: tuple[GMemRead[F32], ...],
+        arg_degrees: GMemWrite[I32],
+        arg_history_births: GMemReadWrite[I32],
+        arg_history_control: GMemReadWrite[I32],
+        arg_history_data: GMemReadWrite[F32],
+        arg_history_ids: GMemReadWrite[I32],
+        arg_history_keys: GMemReadWrite[I32],
+        arg_history_response_geometry: GMemReadWrite[F32],
+        arg_history_response_heads: GMemReadWrite[I32],
+        arg_history_rows: GMemReadWrite[I32],
+        arg_history_seen: GMemReadWrite[I32],
+        arg_history_state: GMemReadWrite[F32],
+        arg_history_weights: GMemReadWrite[F32],
+        arg_integration_integers: GMemRead[I32],
+        arg_integration_scalars: GMemRead[F32],
+        arg_integration_settings: GMemRead[F32],
+        arg_integration_status: GMemReadWrite[I32],
+        publish_jobs: Int32,
+        first: Int32,
+        geometry_capacity: Int32,
+        row_capacity: Int32,
+        data_extent: Int32,
+        pose_extent: Int32,
+        atomics: PublicationAtomics[PublishSpec],
+    ) -> None:
+        arg_body_prior = (
+            arg_body_prior_views[0] if cutlass.const_expr(len(arg_body_prior_views) > 0) else None
+        )
+        publish_fused_rows(
+            self.spec.analytic,
+            self.spec.cloth_fb,
+            arg_body_prior,
+            arg_history_births,
+            arg_history_control,
+            arg_history_data,
+            arg_history_ids,
+            arg_history_keys,
+            arg_history_response_geometry,
+            arg_history_response_heads,
+            arg_history_rows,
+            arg_history_seen,
+            arg_history_state,
+            arg_history_weights,
+            arg_integration_integers,
+            arg_integration_scalars,
+            arg_integration_settings,
+            arg_integration_status,
+            publish_jobs,
+            first,
+            atomics,
+            geometry_capacity,
+            row_capacity,
+            data_extent,
+            pose_extent,
+        )
+
+
+@aot_kernel("contact_contact_area_response_birth")
+@variants(PublishSpec(False, False), PublishSpec(True, False), PublishSpec(False, True))
+class ResponseBirthKernel(CuteKernel[PublishSpec]):
+    @classmethod
+    def default_spec(cls) -> PublishSpec:
+        return PublishSpec(False, False)
+
+    aot_name = "response_birth"
+
+    def launch_config(self, jobs: int, worlds: int = 1) -> LaunchConfig:
+        assert jobs > 0 and worlds > 0
+        return LaunchConfig(grid=(jobs, worlds, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        arg_body_prior: Read("float32", DYNAMIC_3D, enabled=self.spec.analytic),
+        arg_degrees: Write("int32", DYNAMIC_2D, addressable=True),
+        arg_history_births: ReadWrite("int32", DYNAMIC_2D),
+        arg_history_control: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        arg_history_data: ReadWrite("float32", DYNAMIC_3D),
+        arg_history_free: Read("int32", DYNAMIC_2D),
+        arg_history_free_count: ReadWrite("int32", DYNAMIC_1D, addressable=True),
+        arg_history_ids: ReadWrite("int32", DYNAMIC_3D),
+        arg_history_keys: ReadWrite("int32", DYNAMIC_3D),
+        arg_history_response_geometry: ReadWrite("float32", DYNAMIC_3D, addressable=True),
+        arg_history_response_heads: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        arg_history_rows: ReadWrite("int32", DYNAMIC_2D),
+        arg_history_seen: ReadWrite("int32", DYNAMIC_2D),
+        arg_history_state: ReadWrite("float32", DYNAMIC_3D),
+        arg_history_weights: ReadWrite("float32", DYNAMIC_3D),
+        arg_integration_integers: Read("int32", DYNAMIC_2D),
+        arg_integration_scalars: Read("float32", DYNAMIC_2D),
+        arg_integration_settings: Read("float32", DYNAMIC_2D),
+        arg_integration_status: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        birth_jobs: Int32,
+        first: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        arg_body_prior_views: tuple[GMemRead[F32], ...] = (
+            () if arg_body_prior is None else (views.arg_body_prior,)
+        )
+        atomics = PublicationAtomics(
+            self.spec,
+            arg_degrees.iterator,
+            arg_history_control.iterator,
+            arg_integration_status.iterator,
+            arg_history_response_heads.iterator,
+            arg_history_response_geometry.iterator,
+            cutlass.Int64(arg_degrees.stride[0]),
+            cutlass.Int64(arg_history_control.stride[0]),
+            cutlass.Int64(arg_integration_status.stride[0]),
+            cutlass.Int64(arg_history_response_heads.stride[0]),
+            cute.size(arg_history_response_heads, mode=[1]),
+            cutlass.Int64(arg_history_response_geometry.stride[0]),
+            cutlass.Int64(arg_history_response_geometry.stride[1]),
+        )
+        free_counter = FreeCounter(
+            self.spec,
+            arg_history_free_count.iterator,
+            cutlass.Int64(arg_history_free_count.stride[0]),
+        )
+        self.kernel(
+            arg_body_prior_views,
+            views.arg_degrees,
+            views.arg_history_births,
+            views.arg_history_control,
+            views.arg_history_data,
+            views.arg_history_free,
+            views.arg_history_free_count,
+            views.arg_history_ids,
+            views.arg_history_keys,
+            views.arg_history_response_geometry,
+            views.arg_history_response_heads,
+            views.arg_history_rows,
+            views.arg_history_seen,
+            views.arg_history_state,
+            views.arg_history_weights,
+            views.arg_integration_integers,
+            views.arg_integration_scalars,
+            views.arg_integration_settings,
+            views.arg_integration_status,
+            birth_jobs,
+            first,
+            cute.size(arg_history_response_geometry, mode=[1]),
+            cute.size(arg_history_data, mode=[1]),
+            cutlass.Int32(cute.size(arg_body_prior, mode=[2]))
+            if arg_body_prior is not None
+            else cutlass.Int32(0),
+            cute.size(arg_history_keys, mode=[2]),
+            atomics,
+            free_counter,
+        ).launch(
+            grid=(birth_jobs, cute.size(arg_integration_status, mode=[0]), 1),
+            block=(128, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        arg_body_prior_views: tuple[GMemRead[F32], ...],
+        arg_degrees: GMemWrite[I32],
+        arg_history_births: GMemReadWrite[I32],
+        arg_history_control: GMemReadWrite[I32],
+        arg_history_data: GMemReadWrite[F32],
+        arg_history_free: GMemRead[I32],
+        arg_history_free_count: GMemReadWrite[I32],
+        arg_history_ids: GMemReadWrite[I32],
+        arg_history_keys: GMemReadWrite[I32],
+        arg_history_response_geometry: GMemReadWrite[F32],
+        arg_history_response_heads: GMemReadWrite[I32],
+        arg_history_rows: GMemReadWrite[I32],
+        arg_history_seen: GMemReadWrite[I32],
+        arg_history_state: GMemReadWrite[F32],
+        arg_history_weights: GMemReadWrite[F32],
+        arg_integration_integers: GMemRead[I32],
+        arg_integration_scalars: GMemRead[F32],
+        arg_integration_settings: GMemRead[F32],
+        arg_integration_status: GMemReadWrite[I32],
+        birth_jobs: Int32,
+        first: Int32,
+        geometry_capacity: Int32,
+        data_extent: Int32,
+        pose_extent: Int32,
+        key_capacity: Int32,
+        atomics: PublicationAtomics[PublishSpec],
+        free_counter: FreeCounter[PublishSpec],
+    ) -> None:
+        arg_body_prior = (
+            arg_body_prior_views[0] if cutlass.const_expr(len(arg_body_prior_views) > 0) else None
+        )
+        response_birth_rows(
+            self.spec.analytic,
+            self.spec.cloth_fb,
+            arg_body_prior,
+            arg_history_births,
+            arg_history_control,
+            arg_history_data,
+            arg_history_free,
+            free_counter,
+            arg_history_ids,
+            arg_history_keys,
+            arg_history_response_geometry,
+            arg_history_response_heads,
+            arg_history_rows,
+            arg_history_seen,
+            arg_history_state,
+            arg_history_weights,
+            arg_integration_integers,
+            arg_integration_scalars,
+            arg_integration_settings,
+            arg_integration_status,
+            birth_jobs,
+            first,
+            atomics,
+            geometry_capacity,
+            data_extent,
+            pose_extent,
+            key_capacity,
+        )
+
+
+@aot_kernel("contact_contact_area_round_publish")
+@variants(RoundPublishSpec(True))
+class RoundPublishKernel(CuteKernel[RoundPublishSpec]):
+    @classmethod
+    def default_spec(cls) -> RoundPublishSpec:
+        return RoundPublishSpec(True)
+
+    aot_name = "round_publish"
+
+    def launch_config(self, worlds: int) -> LaunchConfig:
+        assert worlds > 0
+        return LaunchConfig(grid=(worlds, 1, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        arg_body_prior: Read("float32", DYNAMIC_3D),
+        arg_degrees: Write("int32", DYNAMIC_2D, addressable=True),
+        arg_history_births: ReadWrite("int32", DYNAMIC_2D),
+        arg_history_control: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        arg_history_data: ReadWrite("float32", DYNAMIC_3D),
+        arg_history_ids: ReadWrite("int32", DYNAMIC_3D),
+        arg_history_keys: ReadWrite("int32", DYNAMIC_3D),
+        arg_history_response_geometry: ReadWrite("float32", DYNAMIC_3D, addressable=True),
+        arg_history_response_heads: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        arg_history_rows: ReadWrite("int32", DYNAMIC_2D),
+        arg_history_seen: ReadWrite("int32", DYNAMIC_2D),
+        arg_history_state: ReadWrite("float32", DYNAMIC_3D),
+        arg_history_weights: ReadWrite("float32", DYNAMIC_3D),
+        arg_integration_integers: Read("int32", DYNAMIC_2D),
+        arg_integration_scalars: Read("float32", DYNAMIC_2D),
+        arg_integration_settings: Read("float32", DYNAMIC_2D),
+        arg_integration_status: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        arg_assembly_data_contact_sources: Write("int32", DYNAMIC_2D),
+        arg_history_order_rank: ReadWrite("int32", DYNAMIC_2D),
+        arg_history_previous: Read("int32", DYNAMIC_2D),
+        arg_history_free: ReadWrite("int32", DYNAMIC_2D),
+        arg_history_free_count: ReadWrite("int32", DYNAMIC_1D, addressable=True),
+        first: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        atomics = PublicationAtomics(
+            self.spec,
+            arg_degrees.iterator,
+            arg_history_control.iterator,
+            arg_integration_status.iterator,
+            arg_history_response_heads.iterator,
+            arg_history_response_geometry.iterator,
+            cutlass.Int64(arg_degrees.stride[0]),
+            cutlass.Int64(arg_history_control.stride[0]),
+            cutlass.Int64(arg_integration_status.stride[0]),
+            cutlass.Int64(arg_history_response_heads.stride[0]),
+            cute.size(arg_history_response_heads, mode=[1]),
+            cutlass.Int64(arg_history_response_geometry.stride[0]),
+            cutlass.Int64(arg_history_response_geometry.stride[1]),
+        )
+        free_counter = FreeCounter(
+            self.spec,
+            arg_history_free_count.iterator,
+            cutlass.Int64(arg_history_free_count.stride[0]),
+        )
+        retire_status = RetirementStatus(RetirementSpec(), arg_integration_status.iterator)
+        retire_counter = RetirementCounter(RetirementSpec(), arg_history_free_count.iterator)
+        retire_control = RetirementControl(RetirementSpec(), arg_history_control.iterator)
+        self.kernel(
+            *operands,
+            cute.size(arg_history_response_geometry, mode=[1]),
+            cute.size(arg_history_rows, mode=[1]),
+            cute.size(arg_history_data, mode=[1]),
+            cute.size(arg_body_prior, mode=[2]),
+            cute.size(arg_history_keys, mode=[2]),
+            cute.size(arg_history_ids, mode=[2]),
+            cute.size(arg_history_control, mode=[1]),
+            atomics,
+            free_counter,
+            retire_status,
+            retire_counter,
+            retire_control,
+        ).launch(
+            grid=(cute.size(arg_integration_status, mode=[0]), 1, 1),
+            block=(128, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        arg_body_prior: GMemRead[F32],
+        arg_degrees: GMemWrite[I32],
+        arg_history_births: GMemReadWrite[I32],
+        arg_history_control: GMemReadWrite[I32],
+        arg_history_data: GMemReadWrite[F32],
+        arg_history_ids: GMemReadWrite[I32],
+        arg_history_keys: GMemReadWrite[I32],
+        arg_history_response_geometry: GMemReadWrite[F32],
+        arg_history_response_heads: GMemReadWrite[I32],
+        arg_history_rows: GMemReadWrite[I32],
+        arg_history_seen: GMemReadWrite[I32],
+        arg_history_state: GMemReadWrite[F32],
+        arg_history_weights: GMemReadWrite[F32],
+        arg_integration_integers: GMemRead[I32],
+        arg_integration_scalars: GMemRead[F32],
+        arg_integration_settings: GMemRead[F32],
+        arg_integration_status: GMemReadWrite[I32],
+        arg_assembly_data_contact_sources: GMemWrite[I32],
+        arg_history_order_rank: GMemReadWrite[I32],
+        arg_history_previous: GMemRead[I32],
+        arg_history_free: GMemReadWrite[I32],
+        arg_history_free_count: GMemReadWrite[I32],
+        first: Int32,
+        geometry_capacity: Int32,
+        row_capacity: Int32,
+        data_extent: Int32,
+        pose_extent: Int32,
+        key_capacity: Int32,
+        id_capacity: Int32,
+        control_width: Int32,
+        atomics: PublicationAtomics[RoundPublishSpec],
+        free_counter: FreeCounter[RoundPublishSpec],
+        retire_status: RetirementStatus,
+        retire_counter: RetirementCounter,
+        retire_control: RetirementControl,
+    ) -> None:
+        publish_fused_rows(
+            self.spec.analytic,
+            False,
+            arg_body_prior,
+            arg_history_births,
+            arg_history_control,
+            arg_history_data,
+            arg_history_ids,
+            arg_history_keys,
+            arg_history_response_geometry,
+            arg_history_response_heads,
+            arg_history_rows,
+            arg_history_seen,
+            arg_history_state,
+            arg_history_weights,
+            arg_integration_integers,
+            arg_integration_scalars,
+            arg_integration_settings,
+            arg_integration_status,
+            cutlass.Int32(1),
+            first,
+            atomics,
+            geometry_capacity,
+            row_capacity,
+            data_extent,
+            pose_extent,
+        )
+        cute.arch.sync_threads()
+        retired_status: GMemWrite[I32] = GMemWrite(retire_status, alignment_bytes=4)
+        retired_count: GMemRead[I32] = GMemRead(retire_counter, alignment_bytes=4)
+        retire_rows_typed(
+            arg_assembly_data_contact_sources,
+            arg_history_control,
+            arg_history_order_rank,
+            arg_history_previous,
+            arg_history_seen,
+            arg_history_free,
+            retired_status,
+            retired_count,
+            retire_control,
+            control_width,
+            id_capacity,
+        )
+        cute.arch.sync_threads()
+        response_birth_rows(
+            self.spec.analytic,
+            False,
+            arg_body_prior,
+            arg_history_births,
+            arg_history_control,
+            arg_history_data,
+            arg_history_free,
+            free_counter,
+            arg_history_ids,
+            arg_history_keys,
+            arg_history_response_geometry,
+            arg_history_response_heads,
+            arg_history_rows,
+            arg_history_seen,
+            arg_history_state,
+            arg_history_weights,
+            arg_integration_integers,
+            arg_integration_scalars,
+            arg_integration_settings,
+            arg_integration_status,
+            cutlass.Int32(1),
+            first,
+            atomics,
+            geometry_capacity,
+            data_extent,
+            pose_extent,
+            key_capacity,
+        )

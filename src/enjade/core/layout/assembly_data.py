@@ -14,9 +14,7 @@ TensorT = TypeVar("TensorT", Tensor, cute.Tensor)
 
 
 @dataclass
-class PlaneHistoryData[TensorT: (Tensor, cute.Tensor)](
-    StateRecord, lifetime=Lifetime.WORLD
-):
+class PlaneHistoryData[TensorT: (Tensor, cute.Tensor)](StateRecord, lifetime=Lifetime.WORLD):
     state: TensorT = field(init=False)
     active: TensorT = field(init=False)
     previous_normals: TensorT = field(init=False)

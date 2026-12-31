@@ -7,10 +7,7 @@ from enjade.backend import runtime as gpu
 
 
 def rectangular_cloth_mesh(
-    origin: npt.ArrayLike,
-    *,
-    n: object = 11,
-    size: float = 0.05,
+    origin: npt.ArrayLike, *, n: object = 11, size: float = 0.05
 ) -> tuple[gpu.Tensor, gpu.Tensor]:
     """Alternating triangle grid in metres, with material-independent geometry."""
     if (

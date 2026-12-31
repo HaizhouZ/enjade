@@ -9,11 +9,7 @@ from enjade.solver.vertex.health.spec import HealthSpec
 
 class HealthFlags(KernelComponent[HealthSpec]):
     def __init__(
-        self,
-        spec: HealthSpec,
-        address: Pointer,
-        world_stride: Int32,
-        field_stride: Int32,
+        self, spec: HealthSpec, address: Pointer, world_stride: Int32, field_stride: Int32
     ) -> None:
         super().__init__(spec, address, world_stride, field_stride)
         self._address = address
@@ -23,6 +19,5 @@ class HealthFlags(KernelComponent[HealthSpec]):
     @cute.jit
     def mark(self, world: Int32) -> None:
         cute.arch.atomic_or(
-            self._address + world * self._world_stride + 2 * self._field_stride,
-            cutlass.Int32(2),
+            self._address + world * self._world_stride + 2 * self._field_stride, cutlass.Int32(2)
         )

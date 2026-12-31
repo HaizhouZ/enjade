@@ -51,11 +51,7 @@ class PlaneCompletion(KernelComponent[PlaneCompletionSpec]):
             flags,
         )
         self.integers, self.scalars = integers, scalars
-        self.active, self.previous_normals, self.recovered = (
-            active,
-            previous_normals,
-            recovered,
-        )
+        self.active, self.previous_normals, self.recovered = (active, previous_normals, recovered)
         self.state, self.table, self.pose, self.prior = state, table, pose, prior
         self.planes, self.pose_extent, self.prior_extent, self.flags = (
             planes,
@@ -94,13 +90,7 @@ class PlaneCompletion(KernelComponent[PlaneCompletionSpec]):
         eligible = cutlass.Boolean(
             cutlass.Int32(I.load((0, Field.collision_vertex_mask))) == 0
             or cutlass.Int32(
-                I.load(
-                    (
-                        world,
-                        cutlass.Int32(I.load((0, Field.collision_vertex_mask)))
-                        + vertex,
-                    )
-                )
+                I.load((world, cutlass.Int32(I.load((0, Field.collision_vertex_mask))) + vertex))
             )
             > 0
         )
@@ -109,67 +99,36 @@ class PlaneCompletion(KernelComponent[PlaneCompletionSpec]):
             assert Pose is not None and Prior is not None
             meta = cutlass.Int32(I.load((world, Field.shape_geometry)))
             shape = cutlass.Int32(
-                I.load(
-                    (
-                        world,
-                        cutlass.Int32(I.load((world, meta + S.plane_map))) + 2 * vertex,
-                    )
-                )
+                I.load((world, cutlass.Int32(I.load((world, meta + S.plane_map))) + 2 * vertex))
             )
             eligible = eligible if shape == -1 else shape >= 0
         if eligible:
             for plane in cutlass.range(planes):
                 st = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
-                was_active = cutlass.Int32(
-                    arg_plane_active.load((plane, vertex, world))
-                )
+                was_active = cutlass.Int32(arg_plane_active.load((plane, vertex, world)))
                 for k in cutlass.range_constexpr(4):
-                    st[k] = cutlass.Float32(
-                        arg_plane_state.load((plane, vertex, k, world))
-                    )
+                    st[k] = cutlass.Float32(arg_plane_state.load((plane, vertex, k, world)))
                 body = cutlass.Int32(-1)
                 point, previous, local = local_arrays(3)
                 for k in cutlass.range_constexpr(3):
                     point[k] = cutlass.Float32(position[k])
                     previous[k] = cutlass.Float32(
-                        F.load(
-                            (
-                                world,
-                                cutlass.Int32(I.load((0, Field.old_q)))
-                                + 3 * vertex
-                                + k,
-                            )
-                        )
+                        F.load((world, cutlass.Int32(I.load((0, Field.old_q))) + 3 * vertex + k))
                     )
                 if cutlass.const_expr(Pose is not None):
                     assert Pose is not None and Prior is not None
                     shape_active = shape >= 0
                     if shape_active:
                         body = cutlass.Int32(
-                            I.load(
-                                (
-                                    world,
-                                    cutlass.Int32(I.load((0, Field.vertex_body)))
-                                    + vertex,
-                                )
-                            )
+                            I.load((world, cutlass.Int32(I.load((0, Field.vertex_body))) + vertex))
                         )
-                        if (
-                            cutlass.Float32(
-                                arg_plane_state.load((plane, vertex, 7, world))
-                            )
-                            > 0
-                        ):
+                        if cutlass.Float32(arg_plane_state.load((plane, vertex, 7, world))) > 0:
                             for k in cutlass.range_constexpr(3):
                                 local[k] = cutlass.Float32(
                                     arg_plane_state.load((plane, vertex, 4 + k, world))
                                 )
-                            transform_point(
-                                Pose, world, body, local, point, self.pose_extent
-                            )
-                            transform_point(
-                                Prior, world, body, local, previous, self.prior_extent
-                            )
+                            transform_point(Pose, world, body, local, point, self.pose_extent)
+                            transform_point(Prior, world, body, local, previous, self.prior_extent)
                 if not prediction:
                     table, active = (arg_plane_table, arg_plane_active)
                     if cutlass.Int32(active.load((plane, vertex, world))) != 0:
@@ -177,35 +136,19 @@ class PlaneCompletion(KernelComponent[PlaneCompletionSpec]):
                             st[k] = cutlass.Float32(
                                 arg_plane_recovered.load((plane, vertex, k, world))
                             )
-                            if not abs(cutlass.Float32(st[k])) < cutlass.Float32(
-                                float("inf")
-                            ):
+                            if not abs(cutlass.Float32(st[k])) < cutlass.Float32(float("inf")):
                                 self.flags.set(world, cutlass.Int32(2))
                 sample_live = cutlass.Boolean(eligible)
                 if cutlass.const_expr(Pose is not None):
                     assert Pose is not None and Prior is not None
                     shape_active = shape >= 0
                     if shape_active:
-                        normal = cute.make_rmem_tensor(
-                            cute.make_layout((3,)), cutlass.Float32
-                        )
-                        available = cute.make_rmem_tensor(
-                            cute.make_layout((1,)), cutlass.Int32
-                        )
+                        normal = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+                        available = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Int32)
                         for k in cutlass.range_constexpr(3):
-                            normal[k] = cutlass.Float32(
-                                arg_plane_table.load((world, plane, k))
-                            )
+                            normal[k] = cutlass.Float32(arg_plane_table.load((world, plane, k)))
                         plane_sample(
-                            I,
-                            F,
-                            Pose,
-                            world,
-                            vertex,
-                            normal,
-                            local,
-                            available,
-                            self.pose_extent,
+                            I, F, Pose, world, vertex, normal, local, available, self.pose_extent
                         )
                         sample_live = cutlass.Int32(available[0]) > 0
                         arg_plane_state.store(
@@ -214,24 +157,13 @@ class PlaneCompletion(KernelComponent[PlaneCompletionSpec]):
                         if sample_live:
                             for k in cutlass.range_constexpr(3):
                                 arg_plane_state.store(
-                                    cutlass.Float32(local[k]),
-                                    (plane, vertex, 4 + k, world),
+                                    cutlass.Float32(local[k]), (plane, vertex, 4 + k, world)
                                 )
-                            transform_point(
-                                Pose, world, body, local, point, self.pose_extent
-                            )
-                            transform_point(
-                                Prior, world, body, local, previous, self.prior_extent
-                            )
+                            transform_point(Pose, world, body, local, point, self.pose_extent)
+                            transform_point(Prior, world, body, local, previous, self.prior_extent)
                 table, active = (arg_plane_table, arg_plane_active)
                 thickness = cutlass.Float32(
-                    F.load(
-                        (
-                            world,
-                            cutlass.Int32(I.load((0, Field.collision_thickness)))
-                            + vertex,
-                        )
-                    )
+                    F.load((world, cutlass.Int32(I.load((0, Field.collision_thickness))) + vertex))
                 )
                 boundary = (
                     plane_boundary(
@@ -257,18 +189,14 @@ class PlaneCompletion(KernelComponent[PlaneCompletionSpec]):
                         if Pose is not None
                         else cutlass.Float32(position[k])
                     )
-                    dist += (
-                        cutlass.Float32(table.load((world, plane, k)))
-                        * current_position
-                    )
+                    dist += cutlass.Float32(table.load((world, plane, k))) * current_position
                 contact_eligible = (
                     cutlass.Int32(I.load((0, Field.collision_vertex_mask))) == 0
                     or cutlass.Int32(
                         I.load(
                             (
                                 world,
-                                cutlass.Int32(I.load((0, Field.collision_vertex_mask)))
-                                + vertex,
+                                cutlass.Int32(I.load((0, Field.collision_vertex_mask))) + vertex,
                             )
                         )
                     )
@@ -282,19 +210,14 @@ class PlaneCompletion(KernelComponent[PlaneCompletionSpec]):
                     and (
                         cutlass.Int32(
                             I.load(
-                                (
-                                    world,
-                                    cutlass.Int32(I.load((0, Field.particle_flags)))
-                                    + vertex,
-                                )
+                                (world, cutlass.Int32(I.load((0, Field.particle_flags))) + vertex)
                             )
                         )
                         & 1
                         != 0
                         or (
                             cutlass.Int32(I.load((0, Field.body_count))) > 0
-                            and vertex
-                            >= cutlass.Int32(I.load((0, Field.soft_vertex_count)))
+                            and vertex >= cutlass.Int32(I.load((0, Field.soft_vertex_count)))
                         )
                     )
                     and (dist <= admission or (not prediction and was_active != 0))
@@ -308,9 +231,7 @@ class PlaneCompletion(KernelComponent[PlaneCompletionSpec]):
                             if prediction != 0
                             else cutlass.Float32(table.load((world, plane, k)))
                         )
-                        refresh_normal[k] = cutlass.Float32(
-                            table.load((world, plane, k))
-                        )
+                        refresh_normal[k] = cutlass.Float32(table.load((world, plane, k)))
                     mu = cutlass.Float32(table.load((world, plane, 8)))
                     warmstart_force(
                         st,
@@ -335,6 +256,4 @@ class PlaneCompletion(KernelComponent[PlaneCompletionSpec]):
                     or cutlass.Int32(arg_plane_active.load((plane, vertex, world))) != 0
                 ):
                     for k in cutlass.range_constexpr(4):
-                        arg_plane_state.store(
-                            cutlass.Float32(st[k]), (plane, vertex, k, world)
-                        )
+                        arg_plane_state.store(cutlass.Float32(st[k]), (plane, vertex, k, world))

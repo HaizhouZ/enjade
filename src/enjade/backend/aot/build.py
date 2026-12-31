@@ -17,12 +17,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, get_args
 
 if TYPE_CHECKING:
-    from enjade.backend.aot.bindings import (
-        Export,
-        Inventory,
-        Manifest,
-        Operation,
-    )
+    from enjade.backend.aot.bindings import Export, Inventory, Manifest, Operation
 
 from kCuteDSL.aot import AotCompiler, AotSpec
 from kCuteDSL.config import KCuteConfig
@@ -89,10 +84,7 @@ class NativeCompiler(AotCompiler):
         # 4-byte alignment. Preserve the declared alignment for each raw pointer.
         inputs = iter(
             native_pointer(
-                cutlass.Uint8,
-                0,
-                cute.AddressSpace.gmem,
-                assumed_align=spec.assumed_align,
+                cutlass.Uint8, 0, cute.AddressSpace.gmem, assumed_align=spec.assumed_align
             )
             if spec.dtype == "pointer" and spec.enabled
             else tensor
@@ -163,11 +155,7 @@ class NativeExport:
                 raise TypeError(f"Optional scalar {name} in {self.symbol}")
             args.append({"name": name, "type": kind + (" | None" if optional else "")})
         expected = [
-            (
-                t.name,
-                "cute.Pointer" if t.dtype == "pointer" else "cute.Tensor",
-                t.optional,
-            )
+            (t.name, "cute.Pointer" if t.dtype == "pointer" else "cute.Tensor", t.optional)
             for t in self.signature.tensors
         ]
         if tensors != expected or args[-1]["type"] != "cuda.CUstream":
@@ -177,9 +165,7 @@ class NativeExport:
             for name in self.axes
         }, args
 
-    def compile(
-        self, directory: Path, architecture: str, grid_sync: Path | None
-    ) -> None:
+    def compile(self, directory: Path, architecture: str, grid_sync: Path | None) -> None:
         abi = self.signature
         abi = replace(
             abi,
@@ -208,9 +194,7 @@ class NativeExport:
             return abi
 
         target_type: type[CuteKernel[KernelSpec]] = type(
-            f"{self.symbol}ExportKernel",
-            (type(self.owner),),
-            {"aot_signature": target_signature},
+            f"{self.symbol}ExportKernel", (type(self.owner),), {"aot_signature": target_signature}
         )
         target = target_type(self.owner.spec)
         with native_launch_abi(target.launch):
@@ -231,14 +215,10 @@ def operator_exports(module: ModuleType):
             (symbol, spec, cls(spec))
             for symbol, spec in resolve_kernel_variants(cls, base_symbol=base_symbol)
         ]
-        entries = [
-            (symbol, spec, op, op.aot_signature()) for symbol, spec, op in variants
-        ]
+        entries = [(symbol, spec, op, op.aot_signature()) for symbol, spec, op in variants]
         names = {abi.name for _, _, _, abi in entries}
         if owners & names or len(names) not in (1, len(entries)):
-            raise ValueError(
-                f"Inconsistent operator family in {module.__name__}: {names}"
-            )
+            raise ValueError(f"Inconsistent operator family in {module.__name__}: {names}")
         owners.update(names)
         family = len(names) == 1 and bool(getattr(cls, "__kcutedsl_variants__", ()))
         for symbol, spec, op, abi in entries:
@@ -268,21 +248,14 @@ def _modules() -> list[str]:
 
     root = Path(__file__).resolve().parents[2]
     project = root.parent.parent
-    packages = {
-        (project / name).resolve()
-        for name in KCuteConfig.load(project).enforced_modules
-    }
-    if not packages or any(
-        not path.is_dir() or not path.is_relative_to(root) for path in packages
-    ):
+    packages = {(project / name).resolve() for name in KCuteConfig.load(project).enforced_modules}
+    if not packages or any(not path.is_dir() or not path.is_relative_to(root) for path in packages):
         raise ValueError("Missing or invalid kCuteDSL operator packages")
     kernels = {path for path in root.rglob("kernel.py")}
     unsealed = {path.parent for path in kernels} - packages
     if unsealed:
         raise ValueError(f"Unregistered kernel packages: {sorted(unsealed)}")
-    modules = sorted(
-        ".".join(path.relative_to(root).with_suffix("").parts) for path in kernels
-    )
+    modules = sorted(".".join(path.relative_to(root).with_suffix("").parts) for path in kernels)
     owners = [import_module("enjade." + name) for name in modules]
     registered = set(AOT_REGISTRY.values())
     for owner in owners:
@@ -313,12 +286,8 @@ def _inventory(modules: Sequence[str], directory: Path | None = None) -> Invento
             library = directory / (module_name.replace(".", "_") + ".so")
             contents = library.read_bytes()
             metadata = len(contents), hashlib.sha256(contents).hexdigest()
-            exported = subprocess.check_output(
-                ["nm", "-D", "--defined-only", library], text=True
-            )
-            symbols = {
-                line.split()[-1] for line in exported.splitlines() if line.strip()
-            }
+            exported = subprocess.check_output(["nm", "-D", "--defined-only", library], text=True)
+            symbols = {line.split()[-1] for line in exported.splitlines() if line.strip()}
         for entry in native_exports(module_name):
             choices, symbol = entry.choices, entry.symbol
             params, parameters = entry.abi()
@@ -338,9 +307,7 @@ def _inventory(modules: Sequence[str], directory: Path | None = None) -> Invento
                 }
             operations[operation]["variants"].append(choices)
             if symbol in kernels:
-                raise ValueError(
-                    f"Native symbol exported by multiple modules: {symbol}"
-                )
+                raise ValueError(f"Native symbol exported by multiple modules: {symbol}")
             exported_kernel: Export = {
                 "entry": symbol,
                 "operation": operation,
@@ -390,9 +357,7 @@ def write_declarations(directory: Path, modules: Sequence[str] | None = None):
         if header.startswith("# bindings-sha256: ") and body == declaration:
             return
     write_changed(
-        target,
-        "# Source declarations only; not proof of a compiled AOT build.\n"
-        + declaration,
+        target, "# Source declarations only; not proof of a compiled AOT build.\n" + declaration
     )
 
 
@@ -406,9 +371,7 @@ def main() -> None:
     mode.add_argument("--declarations", action="store_true")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--depfile", type=Path)
-    parser.add_argument(
-        "--shard", nargs=2, metavar=("INDEX", "COUNT"), type=int, default=(0, 1)
-    )
+    parser.add_argument("--shard", nargs=2, metavar=("INDEX", "COUNT"), type=int, default=(0, 1))
     parser.add_argument("--architecture")
     parser.add_argument("--grid-sync", type=Path)
     args = parser.parse_args()
@@ -421,10 +384,7 @@ def main() -> None:
                 write_declarations(args.output, modules)
             print(
                 json.dumps(
-                    {
-                        name: [entry.symbol for entry in native_exports(name)]
-                        for name in modules
-                    }
+                    {name: [entry.symbol for entry in native_exports(name)] for name in modules}
                 )
             )
         else:
@@ -438,9 +398,7 @@ def main() -> None:
         write_declarations(args.output, args.modules)
         return
     if not args.architecture:
-        parser.error(
-            "--architecture is required for compilation and manifest generation"
-        )
+        parser.error("--architecture is required for compilation and manifest generation")
     if args.manifest:
         if not args.modules:
             parser.error("--manifest requires --modules")

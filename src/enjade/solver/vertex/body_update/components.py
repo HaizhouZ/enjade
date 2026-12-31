@@ -40,11 +40,7 @@ class BodyUpdate(KernelComponent[BodyUpdateSpec]):
         status_view: GMemRead[I32] = GMemRead(status, alignment_bytes=4)
         super().__init__(
             spec,
-            *(
-                (arg_body_assembly_diagnostic,)
-                if arg_body_assembly_diagnostic is not None
-                else ()
-            ),
+            *((arg_body_assembly_diagnostic,) if arg_body_assembly_diagnostic is not None else ()),
             *(
                 (arg_body_assembly_displacement,)
                 if arg_body_assembly_displacement is not None
@@ -52,21 +48,13 @@ class BodyUpdate(KernelComponent[BodyUpdateSpec]):
             ),
             *((arg_body_data_anchor,) if arg_body_data_anchor is not None else ()),
             *((arg_body_data_basis,) if arg_body_data_basis is not None else ()),
-            *(
-                (arg_body_data_committed,)
-                if arg_body_data_committed is not None
-                else ()
-            ),
+            *((arg_body_data_committed,) if arg_body_data_committed is not None else ()),
             *((arg_body_data_factor,) if arg_body_data_factor is not None else ()),
             *((arg_body_data_force,) if arg_body_data_force is not None else ()),
             *((arg_body_data_inertia,) if arg_body_data_inertia is not None else ()),
             *((arg_body_data_mode,) if arg_body_data_mode is not None else ()),
             *((arg_body_data_motion,) if arg_body_data_motion is not None else ()),
-            *(
-                (arg_body_data_parameters,)
-                if arg_body_data_parameters is not None
-                else ()
-            ),
+            *((arg_body_data_parameters,) if arg_body_data_parameters is not None else ()),
             *((arg_body_data_params,) if arg_body_data_params is not None else ()),
             *((arg_body_data_prior,) if arg_body_data_prior is not None else ()),
             *((arg_body_data_rdot,) if arg_body_data_rdot is not None else ()),
@@ -148,10 +136,7 @@ class BodyUpdate(KernelComponent[BodyUpdateSpec]):
                     self.arg_body_assembly_diagnostic,
                 )
             else:
-                assert (
-                    self.arg_body_data_params is not None
-                    and self.arg_body_data_rdot is not None
-                )
+                assert self.arg_body_data_params is not None and self.arg_body_data_rdot is not None
                 advance_body(
                     self.spec.phase,
                     body,

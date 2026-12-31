@@ -1,0 +1,292 @@
+"""Affine energy and initialization operations."""
+
+from __future__ import annotations
+
+from cutlass.cute import Float32, Int32
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, aot_kernel, variants
+from kCuteDSL.core import CuteKernel, GMemRead, GMemReadWrite, GMemWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, I32, CuteStreamLike, CuteTensorLike
+
+from enjade.backend.device.spec import DYNAMIC_1D, DYNAMIC_2D, DYNAMIC_3D, DYNAMIC_4D, ROW_MAJOR
+from enjade.backend.math.spec import RealLike
+from enjade.backend.views.common import local_arrays
+from enjade.core.layout.body_math.common import quaternion_matrix
+from enjade.core.operators.affine.common import update_affine
+from enjade.domains.rigid.affine.common import mass_entry, orthogonality, second_moment
+from enjade.domains.rigid.affine.spec import AffineSpec, StateSpec
+
+
+@aot_kernel("model_affine_energy")
+class EnergyKernel(CuteKernel[AffineSpec]):
+    default_spec = AffineSpec
+
+    aot_name = "energy"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        assert n > 0
+        return LaunchConfig(grid=((n + 31) // 32, 1, 1), block=(32, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        State: Read("float32", DYNAMIC_2D),
+        Target: Read("float32", DYNAMIC_2D),
+        Parameters: Read("float32", DYNAMIC_2D),
+        Energy: Write("float32", DYNAMIC_1D),
+        Gradient: Write("float32", DYNAMIC_2D),
+        Hessian: Write("float32", DYNAMIC_3D),
+        Positive: Write("float32", DYNAMIC_3D),
+        dt: RealLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(State, mode=[0])
+        if n > 0:
+            self.kernel(
+                views.State,
+                views.Target,
+                views.Parameters,
+                views.Energy,
+                views.Gradient,
+                views.Hessian,
+                views.Positive,
+                cutlass.Float32(dt),
+                cute.size(State, mode=[0]),
+            ).launch(grid=(cute.ceil_div(n, 32), 1, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        State: GMemRead[F32],
+        Target: GMemRead[F32],
+        Parameters: GMemRead[F32],
+        Energy: GMemWrite[F32],
+        Gradient: GMemWrite[F32],
+        Hessian: GMemWrite[F32],
+        Positive: GMemWrite[F32],
+        dt: Float32,
+        state_extent0: Int32,
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        body = _block * 32 + cute.arch.thread_idx()[0]
+        if body < state_extent0:
+            state = cute.make_rmem_tensor(cute.make_layout((12,)), cutlass.Float32)
+            inertia, moment = local_arrays(2, (3, 3))
+            energy = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
+            gradient = cute.make_rmem_tensor(cute.make_layout((12,)), cutlass.Float32)
+            exact, positive = local_arrays(2, (12, 12))
+            for a in cutlass.range(12):
+                state[a] = State.load((body, a))
+            for i in cutlass.range_constexpr(3):
+                for j in cutlass.range_constexpr(3):
+                    inertia[i, j] = Parameters.load((body, 1 + 3 * i + j))
+            second_moment(inertia, moment)
+            orthogonality(state, Parameters.load((body, 10)), energy, gradient, exact, positive)
+            for a in cutlass.range(12):
+                for b in cutlass.range(12):
+                    mass = mass_entry(Parameters.load((body, 0)), moment, a, b) / (dt * dt)
+                    delta = cutlass.Float32(State.load((body, b))) - cutlass.Float32(
+                        Target.load((body, b))
+                    )
+                    gradient[a] += mass * delta
+                    energy[0] += 0.5 * (state[a] - Target.load((body, a))) * mass * delta
+                    Hessian.store(exact[a, b] + mass, (body, a, b))
+                    Positive.store(positive[a, b] + mass, (body, a, b))
+                Gradient.store(gradient[a], (body, a))
+            Energy.store(energy[0], body)
+
+
+@aot_kernel("model_affine_initialize_affine")
+class InitializeAffineKernel(CuteKernel[AffineSpec]):
+    default_spec = AffineSpec
+
+    aot_name = "initialize_affine"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        assert n > 0
+        return LaunchConfig(grid=((n + 31) // 32, 1, 1), block=(32, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        initial_pose: Read("float32", DYNAMIC_3D),
+        initial_twist: Read("float32", DYNAMIC_3D),
+        committed: Write("float32", DYNAMIC_3D),
+        prior: Write("float32", DYNAMIC_3D),
+        trial: Write("float32", DYNAMIC_3D),
+        anchor: Write("float32", DYNAMIC_3D),
+        target: Write("float32", DYNAMIC_3D),
+        inertia: Write("float32", DYNAMIC_3D),
+        motion: Write("float32", DYNAMIC_3D),
+        velocity: Write("float32", DYNAMIC_3D),
+        basis: Write("float32", DYNAMIC_4D),
+        factor: Write("float32", DYNAMIC_2D),
+        ranges: Read("int32", DYNAMIC_1D),
+        chunks: Write("int32", DYNAMIC_2D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(initial_pose, mode=[0]) * cute.size(initial_pose, mode=[1])
+        if n > 0:
+            self.kernel(
+                *operands, cute.size(initial_pose, mode=[1]), cute.size(initial_pose, mode=[0])
+            ).launch(grid=(cute.ceil_div(n, 32), 1, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        initial_pose: GMemRead[F32],
+        initial_twist: GMemRead[F32],
+        committed: GMemWrite[F32],
+        prior: GMemWrite[F32],
+        trial: GMemWrite[F32],
+        anchor: GMemWrite[F32],
+        target: GMemWrite[F32],
+        inertia: GMemWrite[F32],
+        motion: GMemWrite[F32],
+        velocity: GMemWrite[F32],
+        basis: GMemWrite[F32],
+        factor: GMemWrite[F32],
+        ranges: GMemRead[I32],
+        chunks: GMemWrite[I32],
+        initial_pose_extent1: Int32,
+        initial_pose_extent0: Int32,
+    ) -> None:
+        block = cute.arch.block_idx()[0]
+        task = block * 32 + cute.arch.thread_idx()[0]
+        body_count = initial_pose_extent1
+        w, body = (task // body_count, task % body_count)
+        if w < initial_pose_extent0:
+            q = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
+            A = cute.make_rmem_tensor(
+                cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32
+            )
+            for i in cutlass.range_constexpr(4):
+                q[i] = initial_pose.load((w, body, 3 + i))
+            quaternion_matrix(q, A)
+            for a in cutlass.range_constexpr(12):
+                i, column = (a % 3, a // 3 - 1)
+                value = initial_pose.load((w, body, i)) if a < 3 else A[i, max(0, column)]
+                committed.store(value, (w, body, a))
+                prior.store(value, (w, body, a))
+                trial.store(value, (w, body, a))
+                anchor.store(value, (w, body, a))
+                target.store(value, (w, body, a))
+                inertia.store(value, (w, body, a))
+                motion.store(0.0, (w, body, a))
+                if a < 3:
+                    velocity.store(initial_twist.load((w, body, i)), (w, body, a))
+                else:
+                    j, k = ((i + 1) % 3, (i + 2) % 3)
+                    velocity.store(
+                        initial_twist.load((w, body, 3 + j)) * A[k, column]
+                        - initial_twist.load((w, body, 3 + k)) * A[j, column],
+                        (w, body, a),
+                    )
+            for a in cutlass.range_constexpr(12):
+                for b in cutlass.range_constexpr(12):
+                    basis.store(cutlass.Float32(a == b), (w, body, a, b))
+            factor.store(1.0, (w, body))
+            if w == 0:
+                for at in cutlass.range(
+                    cutlass.Int32(ranges.load(body)), cutlass.Int32(ranges.load(body + 1)), 1
+                ):
+                    chunks.store(body, (at, 0))
+                    chunks.store(at, (at, 1))
+
+
+@aot_kernel("model_affine_state")
+@variants(StateSpec(1), StateSpec(2), StateSpec(3), StateSpec(4))
+class StateKernel(CuteKernel[StateSpec]):
+    @classmethod
+    def default_spec(cls) -> StateSpec:
+        return StateSpec(1)
+
+    aot_name = "state"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        assert n > 0
+        return LaunchConfig(grid=((n + 31) // 32, 1, 1), block=(32, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        committed: ReadWrite("float32", DYNAMIC_3D),
+        prior: ReadWrite("float32", DYNAMIC_3D),
+        anchor: ReadWrite("float32", DYNAMIC_3D),
+        trial: ReadWrite("float32", DYNAMIC_3D),
+        target: Read("float32", DYNAMIC_3D),
+        velocity: ReadWrite("float32", DYNAMIC_3D),
+        inertia: Write("float32", DYNAMIC_3D),
+        force: Read("float32", DYNAMIC_3D),
+        parameters: Read("float32", DYNAMIC_3D),
+        mode_tensor: Read("int32", DYNAMIC_1D),
+        basis: Read("float32", DYNAMIC_4D),
+        factor: ReadWrite("float32", DYNAMIC_2D),
+        motion: ReadWrite("float32", DYNAMIC_3D),
+        integers: Read("int32", DYNAMIC_2D),
+        scalars: Read("float32", DYNAMIC_2D),
+        status: Read("int32", DYNAMIC_2D),
+        gravity: Read("float32", DYNAMIC_2D),
+        displacement: Read("float32", DYNAMIC_3D),
+        diagnostic: Read("int32", DYNAMIC_2D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(trial, mode=[0]) * cute.size(trial, mode=[1])
+        if n > 0:
+            self.kernel(*operands, cute.size(trial, mode=[0]), cute.size(trial, mode=[1])).launch(
+                grid=(cute.ceil_div(n, 32), 1, 1), block=(32, 1, 1), stream=stream
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        committed: GMemReadWrite[F32],
+        prior: GMemReadWrite[F32],
+        anchor: GMemReadWrite[F32],
+        trial: GMemReadWrite[F32],
+        target: GMemRead[F32],
+        velocity: GMemReadWrite[F32],
+        inertia: GMemWrite[F32],
+        force: GMemRead[F32],
+        parameters: GMemRead[F32],
+        mode_tensor: GMemRead[I32],
+        basis: GMemRead[F32],
+        factor: GMemReadWrite[F32],
+        motion: GMemReadWrite[F32],
+        integers: GMemRead[I32],
+        scalars: GMemRead[F32],
+        status: GMemRead[I32],
+        gravity: GMemRead[F32],
+        displacement: GMemRead[F32],
+        diagnostic: GMemRead[I32],
+        trial_extent0: Int32,
+        trial_extent1: Int32,
+    ) -> None:
+        task = cute.arch.block_idx()[0] * 32 + cute.arch.thread_idx()[0]
+        body_count = trial_extent1
+        world, body = (task // body_count, task % body_count)
+        if world < trial_extent0:
+            update_affine(
+                self.spec.mode,
+                world,
+                body,
+                committed,
+                prior,
+                anchor,
+                trial,
+                target,
+                velocity,
+                inertia,
+                force,
+                parameters,
+                mode_tensor,
+                basis,
+                factor,
+                motion,
+                integers,
+                scalars,
+                status,
+                gravity,
+                displacement,
+                diagnostic,
+            )

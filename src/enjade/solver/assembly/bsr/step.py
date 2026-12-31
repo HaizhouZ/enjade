@@ -18,11 +18,7 @@ if TYPE_CHECKING:
     from numpy.typing import DTypeLike
 
     from enjade.core.budget import MeshBudget
-    from enjade.core.capabilities import (
-        SectionEmbedding,
-        SectionParticles,
-        SectionSettings,
-    )
+    from enjade.core.capabilities import SectionEmbedding, SectionParticles, SectionSettings
     from enjade.core.data import IntegrationData, MPMGridData
     from enjade.core.geometry.contact import ContactModel
     from enjade.core.layout.assembly_data import PlaneStateData
@@ -52,9 +48,7 @@ if TYPE_CHECKING:
         def weights(self) -> gpu.Tensor: ...
 
     class MPMBulkView(Protocol):
-        def bind(
-            self, budget: MeshBudget, *, prepare: bool
-        ) -> tuple[gpu.BoundLaunch, ...]: ...
+        def bind(self, budget: MeshBudget, *, prepare: bool) -> tuple[gpu.BoundLaunch, ...]: ...
 
     class SectionView(Protocol):
         @property
@@ -166,9 +160,7 @@ if TYPE_CHECKING:
     class AssemblyPreparation(Protocol):
         def material_plan(
             self,
-            local: CompactLocalData[
-                gpu.Tensor, int, CompactMaterialData[gpu.Tensor, int]
-            ],
+            local: CompactLocalData[gpu.Tensor, int, CompactMaterialData[gpu.Tensor, int]],
             world: AssemblyWorld,
         ) -> MaterialConnectivityData[gpu.Tensor]: ...
 
@@ -254,10 +246,7 @@ if TYPE_CHECKING:
     class AssemblyOptions(TypedDict, total=False):
         contact_history: ContactHistoryData[gpu.Tensor] | None
         contact_inputs: gpu.Tensor | None
-        local: (
-            CompactLocalData[gpu.Tensor, int, CompactMaterialData[gpu.Tensor, int]]
-            | None
-        )
+        local: CompactLocalData[gpu.Tensor, int, CompactMaterialData[gpu.Tensor, int]] | None
         plane: PlaneStateData[gpu.Tensor] | None
         cursor: gpu.Tensor | None
         degrees: gpu.Tensor | None
@@ -364,15 +353,11 @@ class AssemblyAlgo:
             from enjade.core.layout.joint_data import JointData
 
             rows = int(body is not None and self.data.body_dofs == 6)
-            joints = JointData.empty_topology(
-                self.data.bodies, rows, plan.rows.view(-1)
-            )
+            joints = JointData.empty_topology(self.data.bodies, rows, plan.rows.view(-1))
             # The mixed numeric kernel has the same joint inputs even
             # when the FEM tail contains no rigid rows.
             if body is not None or mixed_grid:
-                joints.cross = gpu.zeros(
-                    (1, rows, self.data.body_dofs, self.data.body_dofs)
-                )
+                joints.cross = gpu.zeros((1, rows, self.data.body_dofs, self.data.body_dofs))
                 joints.partial = gpu.zeros(
                     (1, rows, self.data.body_dofs * (self.data.body_dofs + 3) // 2)
                 )
@@ -397,9 +382,7 @@ class AssemblyAlgo:
             self.data.solution = self.data.displacement
             self._initialize_matrix(world, nodes)
 
-    def _initialize_contacts(
-        self, scratch: ScratchAllocator, *, dense: bool = False
-    ) -> None:
+    def _initialize_contacts(self, scratch: ScratchAllocator, *, dense: bool = False) -> None:
         """Contact incidence uses geometric vertices even with compact solve rows."""
         geometry_n, cap = self.local.n, self.local.cap
         self.data.contact_pool = 1 << ((8 * cap).bit_length() - 1)
@@ -408,23 +391,15 @@ class AssemblyAlgo:
         self.data.contact_sources = scratch(
             "contact_sources", (1, 8 * cap), gpu.int32, sparse=cap >= 1 << 18
         )
-        self.data.reserve = scratch(
-            "contact_reserve", (4 * geometry_n,), gpu.int32, preserve=True
-        )
-        self.data.contact_ends = scratch(
-            "contact_ends", (1, geometry_n), gpu.int32, preserve=True
-        )
+        self.data.reserve = scratch("contact_reserve", (4 * geometry_n,), gpu.int32, preserve=True)
+        self.data.contact_ends = scratch("contact_ends", (1, geometry_n), gpu.int32, preserve=True)
         # Reset segments use whole words even for a one-contact pool.
         size = 2 * self.data.contact_pool // 8
         arena = scratch("contact_arena", (max(4, size),), gpu.int8, preserve=True)
         self.data.arena = arena[:size]
         stream = gpu.current_stream().native_handle
         solver_kernels().assembly.bsr.initialization.kernel.assembly_bsr_runtime_arena(
-            self.data.arena.as_cute(0),
-            False,
-            geometry_n * reserve,
-            self.data.contact_pool,
-            stream,
+            self.data.arena.as_cute(0), False, geometry_n * reserve, self.data.contact_pool, stream
         )
         self.initial_arena = arena, arena.clone()
         self.initial_reserve, self.dense_rows = reserve, dense
@@ -448,17 +423,13 @@ class AssemblyAlgo:
         sparse: bool = False,
     ) -> None:
         if coefficients > (1 << 29):
-            raise ValueError(
-                "BSR coefficient addresses exceed the encoded reference range"
-            )
+            raise ValueError("BSR coefficient addresses exceed the encoded reference range")
         data = self.data
         data.capacity = capacity
         data.rows = scratch("matrix_rows", (4 * nodes + 1,), gpu.int32, preserve=True)
         # Metadata and coefficients are filled by the solve, never by a
         # speculative rebind. Keep sparse tails demand-paged during rollback.
-        data.metadata = scratch(
-            "matrix_metadata", (capacity, 2), gpu.int32, sparse=sparse
-        )
+        data.metadata = scratch("matrix_metadata", (capacity, 2), gpu.int32, sparse=sparse)
         data.coefficients = scratch("coefficients", (coefficients,), sparse=sparse)
         data.inverse = scratch("inverse", (3 * nodes, data.body_dofs))
         data.rhs = scratch("rhs", (3 * nodes,))
@@ -478,32 +449,23 @@ class AssemblyAlgo:
         capacity = min(nodes * nodes, len(plan.columns) + links + rigid**2)
         if capacity < nodes * nodes:
             required = (
-                plan.static_capacity
-                + 2 * links
-                + rigid * (1 << (max(8, rigid) - 1).bit_length())
+                plan.static_capacity + 2 * links + rigid * (1 << (max(8, rigid) - 1).bit_length())
             )
             capacity = min(nodes * nodes, 1 << (required - 1).bit_length())
         words = (nodes + 31) // 32
         # For rows with 2-32 warp tiles, append one occupancy mask.
         scratch = world.scratch
         self.data.bits = scratch(
-            "matrix_bits",
-            (nodes, words + int(32 < words <= 1024)),
-            gpu.uint32,
-            preserve=True,
+            "matrix_bits", (nodes, words + int(32 < words <= 1024)), gpu.uint32, preserve=True
         )
-        self.data.degrees = scratch(
-            "matrix_degrees", (nodes,), gpu.int32, preserve=True
-        )
+        self.data.degrees = scratch("matrix_degrees", (nodes,), gpu.int32, preserve=True)
         # The arena reserves worst-case fill. Back only touched pages for
         # large matrices, without reducing the addressable row capacity.
         sparse_arena = capacity >= 1 << 20
         coefficient_count = 6 * capacity + (
             (9 * (self.data.tasks + nodes * (nodes - soft)) + 1) & ~1
         )
-        self._allocate_bsr(
-            scratch, nodes, capacity, coefficient_count, sparse=sparse_arena
-        )
+        self._allocate_bsr(scratch, nodes, capacity, coefficient_count, sparse=sparse_arena)
         self.data.active = scratch("matrix_active", (soft + 1,), gpu.int32)
         stream = gpu.current_stream().native_handle
         bits = self.data.bits.as_cute(1)
@@ -532,18 +494,14 @@ class AssemblyAlgo:
         )
         unit = min(8, self.data.row_pool)
         arena_size = 2 if capacity == nodes * nodes else 2 * self.data.row_pool // unit
-        self.data.row_arena = scratch(
-            "matrix_arena", (arena_size,), gpu.int8, preserve=True
-        )
+        self.data.row_arena = scratch("matrix_arena", (arena_size,), gpu.int8, preserve=True)
         solver_kernels().assembly.bsr.initialization.kernel.assembly_bsr_runtime_arena(
             self.data.row_arena.as_cute(0), True, 0, self.data.row_pool, stream
         )
         # Dense row strides touch pages across the entire managed arena even
         # for a sparse pattern. Let prefix grow rows together from offset zero;
         # the full pool remains available for a tight repack on overflow.
-        self._initialize_contacts(
-            scratch, dense=capacity == nodes * nodes and not sparse_arena
-        )
+        self._initialize_contacts(scratch, dense=capacity == nodes * nodes and not sparse_arena)
         self.data.static_work = min(
             capacity,
             len(plan.columns)
@@ -656,12 +614,7 @@ class AssemblyAlgo:
             bits,
             None if indices_only else self.data.degrees.as_cute(0),
         )
-        self.refresh = (
-            self.call_reset,
-            self.call_counts,
-            self.call_emit,
-            self.call_order,
-        )
+        self.refresh = (self.call_reset, self.call_counts, self.call_emit, self.call_order)
         self.bind_factors()
         if not indices_only:
             self._bind_numeric(history, cursor, bits, body_parts)
@@ -882,11 +835,7 @@ class AssemblyAlgo:
             data.rows.as_cute(0),
             data.metadata.as_cute(1),
             data.coefficients.as_cute(0),
-            *(
-                (data.contact_ends.as_cute(1), data.contact_sources.as_cute(1))
-                if contacts
-                else ()
-            ),
+            *((data.contact_ends.as_cute(1), data.contact_sources.as_cute(1)) if contacts else ()),
             data.rhs.as_cute(0),
             data.residual.as_cute(2),
             *(

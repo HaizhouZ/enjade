@@ -39,9 +39,7 @@ if TYPE_CHECKING:
         def data(self) -> _LocalGeometryData: ...
 
     class _LocalPreparation[BatchT](Protocol):
-        def compact_plan(
-            self, batch: BatchT
-        ) -> CompactMaterialData[gpu.Tensor, int]: ...
+        def compact_plan(self, batch: BatchT) -> CompactMaterialData[gpu.Tensor, int]: ...
 
     class _LocalWorld[BatchT](Protocol):
         n: int
@@ -133,9 +131,7 @@ class PlaneStoreAlgo:
             1, *history.previous_normals.shape
         )
         self.data.table = gpu.empty((batch.size, self.planes, 22), device="cuda")
-        self.data.tangent_compliance = gpu.zeros(
-            (self.planes, w.n, 2, batch.size), device="cuda"
-        )
+        self.data.tangent_compliance = gpu.zeros((self.planes, w.n, 2, batch.size), device="cuda")
         self.data.compliance = gpu.zeros((self.planes, w.n, batch.size), device="cuda")
         self.data.counts = gpu.zeros((batch.size,), dtype=gpu.int32, device="cuda")
         w.plane_table = self.data.table[0]
@@ -189,9 +185,7 @@ class CompactLocalAlgo:
         ne0 = len(w.model.data.tri_indices)
         ne1 = len(w.model.data.edge_indices)
         self.data.error = (
-            self.data.plan.material_error.clone()
-            if ne0 or ne1
-            else gpu.zeros(1, dtype=gpu.int32)
+            self.data.plan.material_error.clone() if ne0 or ne1 else gpu.zeros(1, dtype=gpu.int32)
         )
         self.data.prior0 = w.scratch("triangle_prior", (ne0, W, 4))
         self.data.prior1 = w.scratch("edge_prior", (ne1, W, 2))

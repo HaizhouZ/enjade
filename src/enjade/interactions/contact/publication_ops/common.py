@@ -13,10 +13,7 @@ from enjade.core.geometry.features.common import feature_ids
 from enjade.core.geometry.features.components import ContactGeometryData
 from enjade.core.geometry.response.common import warmstart_force
 from enjade.core.layout.body_math.common import pose_matrix
-from enjade.interactions.contact.publication_ops.components import (
-    FreeCounter,
-    PublicationAtomics,
-)
+from enjade.interactions.contact.publication_ops.components import FreeCounter, PublicationAtomics
 from enjade.interactions.contact.response_ops.common import contact_radius
 
 
@@ -42,12 +39,7 @@ def publish_geometry[S: KernelSpec](
     data_extent: int | Integer,
     pose_extent: int | Integer,
 ) -> None:
-    ids, weights, normal, local_points = (
-        pair.ids,
-        pair.weights,
-        pair.normal,
-        pair.points,
-    )
+    ids, weights, normal, local_points = (pair.ids, pair.weights, pair.normal, pair.points)
     assert ids is not None
     rho = contact_radius(ids, weights, world, settings, integers, scalars, cloth_fb)
     (history_packet,) = local_arrays(1, (8,), cutlass.Float32)
@@ -95,9 +87,7 @@ def publish_geometry[S: KernelSpec](
                 if corner == 0 or (
                     corner == 1
                     and history_keys.load((world, 1, slot))
-                    >= integers.load(
-                        (world, integers.load((world, Field.contact_features)) + 2)
-                    )
+                    >= integers.load((world, integers.load((world, Field.contact_features)) + 2))
                 ):
                     body = integers.load(
                         (world, integers.load((world, Field.vertex_body)) + vertex)
@@ -121,9 +111,7 @@ def publish_geometry[S: KernelSpec](
             if cutlass.const_expr(local_points is not None):
                 assert local_points is not None
                 for k in cutlass.range_constexpr(3):
-                    history_data.store(
-                        local_points[corner, k], (world, 20 + 3 * corner + k, slot)
-                    )
+                    history_data.store(local_points[corner, k], (world, 20 + 3 * corner + k, slot))
     for k in cutlass.range_constexpr(3):
         history_data.store(weighted_old[k], (world, k, slot))
         history_packet[4 + k] = normal[k]
@@ -131,9 +119,7 @@ def publish_geometry[S: KernelSpec](
         for a in cutlass.range_constexpr(3):
             for b in cutlass.range_constexpr(3):
                 if b >= a:
-                    history_data.store(
-                        normal[a] * normal[b], (world, 6 + sym_index(a, b, 3), slot)
-                    )
+                    history_data.store(normal[a] * normal[b], (world, 6 + sym_index(a, b, 3), slot))
     history_data.store(mu, (world, 12, slot))
     history_data.store(
         eta / cutlass.Float32(scalars.load((world, integers.load((world, Field.dt))))),
@@ -177,10 +163,7 @@ def match_slot[S: KernelSpec](
                 edge = integers.load((world, Field.surface_edge_indices)) + 4 * (
                     carrier - integers.load((world, features))
                 )
-                left0, left1 = (
-                    integers.load((world, edge + 2)),
-                    integers.load((world, edge + 3)),
-                )
+                left0, left1 = (integers.load((world, edge + 2)), integers.load((world, edge + 3)))
             old = previous_ids.load((world, 0, slot))
             old_left = old == left0 or old == left1
             new_left = ids[0] == left0 or ids[0] == left1
@@ -267,10 +250,7 @@ def publish_response[S: KernelSpec](
             )
         born = 0 if cutlass.const_expr(allocation is None) else 1
         if (
-            a
-            >= integers.load(
-                (world, integers.load((world, Field.contact_features)) + 2)
-            )
+            a >= integers.load((world, integers.load((world, Field.contact_features)) + 2))
             if cutlass.const_expr(analytic)
             else False
         ):
@@ -358,9 +338,7 @@ def publish_fused_rows[S: KernelSpec](
     count = min(heads.load((world, 4 * row_capacity)), row_capacity)
     if block == 0:
         status.store(count, (world, 1))
-    for row in cutlass.range(
-        block * 128 + cute.arch.thread_idx()[0], count, jobs * 128
-    ):
+    for row in cutlass.range(block * 128 + cute.arch.thread_idx()[0], count, jobs * 128):
         publish_response(
             world,
             row,
@@ -399,7 +377,7 @@ def response_birth_rows[S: KernelSpec](
     births: GMemReadWrite[I32],
     control: GMemReadWrite[I32],
     data: GMemReadWrite[F32],
-    free: GMemRead[I32],
+    free: GMemRead[I32] | GMemReadWrite[I32],
     free_count: FreeCounter[S],
     ids: GMemReadWrite[I32],
     keys: GMemReadWrite[I32],

@@ -520,9 +520,9 @@ def test_multihop_two_block_cache_matches_streaming():
         pcg.history.zero_()
         counters.zero_()
         kernels = programs().solver.pcg.sparse_solver.kernel
-        stream = (
-            kernels.solver_pcg_adaptive_hop if adaptive else kernels.solver_pcg_multihop
-        )(6, 0, 7)
+        stream = (kernels.solver_pcg_adaptive if adaptive else kernels.solver_pcg_pcg)(
+            6, 0, 7, 0, False
+        )
         gpu.BoundLaunch.from_arguments(stream, pcg.solve_arguments)()
         for x, y in zip(expected, (a.solution, pcg.history, counters), strict=True):
             np.testing.assert_array_equal(x, y.numpy())

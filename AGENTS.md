@@ -5,7 +5,8 @@ This repository uses **kCuteDSL** (strong-typed, OOP-first, Design-by-Contract f
 ## 1. Trust Boundary & Core Rules
 - **Trust Boundary**: `kCuteDSL` governs business OOP architecture, ownership/permissions, module boundaries, and AOT/CUDA-Graph hygiene — **not** CuTe DSL hardware internals. Call `TiledCopy`, `TiledMma`, `Swizzle`, TMA, WGMMA, `tcgen05`, `SmemAllocator`, and `@cute.extern` directly inside `CuteKernel` / `KernelComponent`.
 - **Module Classification (Decide Before Writing Code)**:
-  - **New GPU operator**: MUST run `uv run kcutedsl new-op <name> --dest src --register` (or create canonical `spec/workspace/components/kernel.py` + register in `[tool.kcutedsl].enforced_modules`). Standard Spec/AOT/Hypothesis tests run automatically via the `pytest11` plugin — no boilerplate test files needed.
+  - **Operator sources**: Edit and track `kernel.py.in`. CMake runs `python scripts/generate_kernels.py` before checking and compiling the expanded `kernel.py`. For standalone checks, regenerate first. See [operator declarations](docs/build.md#operator-declarations).
+  - **New GPU operator**: MUST run `uv run kcutedsl new-op <name> --dest src --register` (or create canonical `spec/workspace/components/kernel.py` + register in `[tool.kcutedsl].enforced_modules`). Convert the scaffold to a tracked template before building. Standard Spec/AOT/Hypothesis tests run automatically via the `pytest11` plugin — no boilerplate test files needed.
   - **Shared low-level GPU primitive**: MUST live in `common.py` inside a sealed module and be decorated with `@common_kernel` + `@cute.kernel`/`@cute.jit`.
   - **Host orchestration / multi-domain glue**: lives outside `enforced_modules` with zero `@cute.kernel`/`@cute.jit` (`KA403`), calling operators only through public `tach.toml` interfaces.
 - **Canonical OOP Layers** (inside every sealed operator module):
@@ -34,6 +35,7 @@ This repository uses **kCuteDSL** (strong-typed, OOP-first, Design-by-Contract f
 
 ## 3. Unified Verification Gate (Never Bypass CI or `--no-verify`)
 ```bash
+uv run python scripts/generate_kernels.py
 # Fast incremental loop (auto-format + stop on first failure + next_command):
 uv run kcutedsl check --changed --fix --stop-on-fail --format json
 # Full pre-commit / CI gate:

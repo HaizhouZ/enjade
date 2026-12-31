@@ -10,11 +10,7 @@ from enjade.backend.views.common import leading_slice, local_arrays
 from enjade.core.fields.spec import Field
 from enjade.core.geometry.distance.common import search_bound, vertex_shape
 from enjade.core.geometry.features.components import MotionBoundsData
-from enjade.core.geometry.wide_bvh.common import (
-    body_box_bound,
-    leaf_vertex,
-    update_leaf_dop,
-)
+from enjade.core.geometry.wide_bvh.common import body_box_bound, leaf_vertex, update_leaf_dop
 from enjade.solver.hybrid_dat.refit.components import AncestorUpdates
 
 
@@ -30,9 +26,7 @@ def dirty_leaf(
     changed = cutlass.Int32(0)
     for h in cutlass.range_constexpr(3 if kind == 0 else 2):
         vertex = leaf_vertex(I, kind, primitive, h)
-        changed = max(
-            changed, cutlass.Int32(arg_data_vertex_dirty.load((state.world, vertex)))
-        )
+        changed = max(changed, cutlass.Int32(arg_data_vertex_dirty.load((state.world, vertex))))
     return changed
 
 
@@ -121,14 +115,10 @@ def grow_leaf_geometry(
     positions: CuteTensorLike,
 ) -> int | Integer:
     positions = leading_slice(positions, state.world)
-    update_leaf_dop(
-        kind, primitive, state, positions, None, 0, dop, False, slack, body_box
-    )
+    update_leaf_dop(kind, primitive, state, positions, None, 0, dop, False, slack, body_box)
     outside = cutlass.Int32(0)
     for k in cutlass.range_constexpr(3):
-        lo[k], hi[k] = leaf_interval(
-            state, kind, primitive, k, positions, None, 0, body_box
-        )
+        lo[k], hi[k] = leaf_interval(state, kind, primitive, k, positions, None, 0, body_box)
         if lo[k] < box[node, 0, k] or hi[k] > box[node, 1, k]:
             outside = 1
         lo[k] -= slack
@@ -196,15 +186,11 @@ def wide_parent(
         for step in cutlass.range_constexpr(3):
             lower = min(
                 lower,
-                cute.arch.shuffle_sync_down(
-                    lower, 4 >> step, mask=mask, mask_and_clamp=0x181F
-                ),
+                cute.arch.shuffle_sync_down(lower, 4 >> step, mask=mask, mask_and_clamp=0x181F),
             )
             upper = max(
                 upper,
-                cute.arch.shuffle_sync_down(
-                    upper, 4 >> step, mask=mask, mask_and_clamp=0x181F
-                ),
+                cute.arch.shuffle_sync_down(upper, 4 >> step, mask=mask, mask_and_clamp=0x181F),
             )
         if lane == 0:
             # Monotone leaf growth makes the union monotone between resets.
@@ -253,10 +239,7 @@ def grow_path(
         node = arg_Leaf.load((world, item))
         primitive = arg_Tree.load((world, node, 3))
         changed = dirty_leaf(
-            bounds_state,
-            kind,
-            primitive,
-            arg_data_vertex_dirty=arg_data_vertex_dirty,
+            bounds_state, kind, primitive, arg_data_vertex_dirty=arg_data_vertex_dirty
         )
         if changed != 0:
             lo, hi = local_arrays(2)

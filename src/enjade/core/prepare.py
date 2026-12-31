@@ -12,11 +12,7 @@ type Scratch = Callable[[str, tuple[int, ...], str], gpu.Tensor]
 
 class OrderAlgo:
     def __init__(
-        self,
-        keys: gpu.Tensor,
-        *,
-        out: gpu.Tensor | None = None,
-        scratch: Scratch | None = None,
+        self, keys: gpu.Tensor, *, out: gpu.Tensor | None = None, scratch: Scratch | None = None
     ) -> None:
         n = keys.shape[0]
         packed = keys.ndim == 1
@@ -33,9 +29,7 @@ class OrderAlgo:
         kernels = backend_kernels().preparation.kernel
         self.call_block = kernels.order_block_64 if packed else kernels.order_block_32
         if passes:
-            self.call_merge = (
-                kernels.order_merge_64 if packed else kernels.order_merge_32
-            )
+            self.call_merge = kernels.order_merge_64 if packed else kernels.order_merge_32
 
     def __call__(self) -> None:
         n = len(self.result)
@@ -92,11 +86,7 @@ class ScanAlgo:
         self.values = values.view(-1) if multirow else values
         self.result = values if inplace else gpu.empty_like(values)
         self.flat_result = (
-            self.values
-            if inplace
-            else self.result.view(-1)
-            if multirow
-            else self.result
+            self.values if inplace else self.result.view(-1) if multirow else self.result
         )
         shape = ((n + 127) // 128,) if rows == 1 else (rows, (n + 127) // 128)
         self.prefix = None
@@ -106,9 +96,7 @@ class ScanAlgo:
                 if scratch is None
                 else scratch(f"scan_totals_{level}", shape, gpu.int32)
             )
-            self.prefix = ScanAlgo(
-                totals, inplace=True, scratch=scratch, level=level + 1
-            )
+            self.prefix = ScanAlgo(totals, inplace=True, scratch=scratch, level=level + 1)
         kernels = backend_kernels().preparation.kernel
         self.call_local = None
         self.call_add = None
@@ -119,11 +107,7 @@ class ScanAlgo:
         if self.prefix is None:
             if inplace:
                 self.call_local = gpu.BoundLaunch(
-                    kernels.scan_inplace_single,
-                    out.cute_pointer,
-                    rows,
-                    n,
-                    out.strides[0],
+                    kernels.scan_inplace_single, out.cute_pointer, rows, n, out.strides[0]
                 )
             else:
                 self.call_local = gpu.BoundLaunch(
@@ -210,11 +194,7 @@ def unique(
 
     # With scratch, consume these views before the next unique operation.
     def rows(name: str) -> gpu.Tensor:
-        return (
-            gpu.empty(n, dtype=gpu.int32)
-            if scratch is None
-            else scratch(name, (n,), gpu.int32)
-        )
+        return gpu.empty(n, dtype=gpu.int32) if scratch is None else scratch(name, (n,), gpu.int32)
 
     representatives = rows("unique_representatives")
     inverse = rows("unique_inverse")

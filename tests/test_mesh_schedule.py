@@ -681,13 +681,13 @@ def test_spatial_surface_lifetime(monkeypatch: pytest.MonkeyPatch):
     calls = Mock(wraps=spatial.RowLaunch)
     monkeypatch.setattr(spatial, "RowLaunch", calls)
     sim = make(n=3, joint=True)
-    prepare = solver_kernels().hybrid_dat.joint_sources.kernel.prepare_point_modes
+    pack = solver_kernels().hybrid_dat.joint_sources.kernel.spatial_pack_cached_velocity
 
     def bound_sources() -> list[SpatialSourceRows]:
         return [
             SpatialSourceRows._make(call.args[1 : 1 + len(SpatialSourceRows._fields)])
             for call in calls.call_args_list
-            if call.args[0] is prepare
+            if call.args[0] is pack
         ]
 
     sources = bound_sources()

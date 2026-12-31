@@ -44,9 +44,7 @@ def retain_row(
     if row < _cap:
         ordinal = arg_pages_Counts.load((w, primary, cutlass.Int32(1)))
         for k in cutlass.range_constexpr(4):
-            arg_pages_Raw.store(
-                cutlass.Int32(arg_pages_Canonical.load((w, e, k))), (w, row, k)
-            )
+            arg_pages_Raw.store(cutlass.Int32(arg_pages_Canonical.load((w, e, k))), (w, row, k))
         arg_pages_Queue.store(primary, (w, row, 0))
         arg_pages_Queue.store(ordinal, (w, row, 1))
     else:
@@ -76,9 +74,7 @@ def retain_clean_page(
     if lane < arg_pages_Pages.load((w, page, 2)):
         e = page * 16 + lane
         (ids,) = local_arrays(1, (4,), cutlass.Int32)
-        kind, left, right = page_pair(
-            primary, arg_pages_Canonical.load((w, e, 3)), triangles
-        )
+        kind, left, right = page_pair(primary, arg_pages_Canonical.load((w, e, 3)), triangles)
         mesh_ids(I, kind, left, right, ids)
         changed = cutlass.Int32(0)
         for k in cutlass.range_constexpr(4):

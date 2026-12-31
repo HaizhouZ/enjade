@@ -17,9 +17,7 @@ def read3(data: GMemRead[F32] | GMemReadWrite[F32], i: int | Integer) -> TensorS
 
 @common_kernel
 @cute.jit
-def write3(
-    data: GMemWrite[F32] | GMemReadWrite[F32], i: int | Integer, x: TensorSSA
-) -> None:
+def write3(data: GMemWrite[F32] | GMemReadWrite[F32], i: int | Integer, x: TensorSSA) -> None:
     for k in cutlass.range_constexpr(3):
         data.store(x[k], 3 * i + k)
 
@@ -63,16 +61,12 @@ from enjade.interactions.fluid_solid.coupling_ops.workspace import CouplingWorks
 @common_kernel
 @cute.jit
 def read64(data: GMemRead[F64] | GMemReadWrite[F64], i: int | Integer) -> TensorSSA:
-    return vec(
-        data.load(3 * i), data.load(3 * i + 1), data.load(3 * i + 2), cutlass.Float64
-    )
+    return vec(data.load(3 * i), data.load(3 * i + 1), data.load(3 * i + 2), cutlass.Float64)
 
 
 @common_kernel
 @cute.jit
-def write64(
-    data: GMemWrite[F64] | GMemReadWrite[F64], i: int | Integer, x: TensorSSA
-) -> None:
+def write64(data: GMemWrite[F64] | GMemReadWrite[F64], i: int | Integer, x: TensorSSA) -> None:
     for k in cutlass.range_constexpr(3):
         data.store(x[k], 3 * i + k)
 
@@ -100,10 +94,7 @@ def sum64(v: Float64, workspace: CouplingWorkspace) -> Float64:
 @cute.jit
 def sum3(v: TensorSSA, workspace: CouplingWorkspace) -> TensorSSA:
     return vec(
-        sum64(v[0], workspace),
-        sum64(v[1], workspace),
-        sum64(v[2], workspace),
-        cutlass.Float64,
+        sum64(v[0], workspace), sum64(v[1], workspace), sum64(v[2], workspace), cutlass.Float64
     )
 
 
@@ -117,9 +108,7 @@ def inertia_solve(matrix: CuteTensorLike, rhs: TensorSSA) -> TensorSSA:
     for _ in range(8):
         for p in cutlass.range_constexpr(3):
             q, r = ((p + 1) % 3, (p + 2) % 3)
-            if abs(matrix[p, q]) > cutlass.Float64(1e-15) * (
-                matrix[p, p] + matrix[q, q]
-            ):
+            if abs(matrix[p, q]) > cutlass.Float64(1e-15) * (matrix[p, p] + matrix[q, q]):
                 tau = 0.5 * (matrix[q, q] - matrix[p, p]) / matrix[p, q]
                 t = cute.math.copysign(cutlass.Float64(1), tau) / (
                     abs(tau) + cute.math.sqrt(1.0 + tau * tau)
@@ -137,14 +126,10 @@ def inertia_solve(matrix: CuteTensorLike, rhs: TensorSSA) -> TensorSSA:
                     u, v = (axes[p, k], axes[q, k])
                     axes[p, k], axes[q, k] = (u * c - v * s, u * s + v * c)
     x = vec(0, 0, 0, cutlass.Float64)
-    threshold = cutlass.Float64(1e-07) * max(
-        matrix[0, 0], max(matrix[1, 1], matrix[2, 2])
-    )
+    threshold = cutlass.Float64(1e-07) * max(matrix[0, 0], max(matrix[1, 1], matrix[2, 2]))
     for k in cutlass.range_constexpr(3):
         axis = vec(axes[k, 0], axes[k, 1], axes[k, 2], cutlass.Float64)
         projected = dot(axis, rhs)
-        scale = (
-            projected / matrix[k, k] if matrix[k, k] > threshold else cutlass.Float64(0)
-        )
+        scale = projected / matrix[k, k] if matrix[k, k] > threshold else cutlass.Float64(0)
         x = x + axis * scale
     return x

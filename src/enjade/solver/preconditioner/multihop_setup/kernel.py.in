@@ -1,0 +1,189 @@
+"""Launch sparse approximate inverse setup."""
+
+from cutlass.cute import Int32
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, aot_kernel, variants
+from kCuteDSL.core import CuteKernel, GMemRead, GMemReadWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, I32, CuteStreamLike, CuteTensorLike
+
+from enjade.backend.device.spec import DYNAMIC_1D, ROW_MAJOR, Addressable
+from enjade.solver.preconditioner.multihop_setup.common import factor_row, find_slot, unpack_row
+from enjade.solver.preconditioner.multihop_setup.components import SetupAtomics
+from enjade.solver.preconditioner.multihop_setup.spec import MultihopSetupSpec
+
+
+@aot_kernel("solver_multihop_unpack")
+@variants(
+    MultihopSetupSpec(7, False, False),
+    MultihopSetupSpec(7, False, True),
+    MultihopSetupSpec(7, True, True),
+    MultihopSetupSpec(10, False, False),
+)
+class UnpackKernel(CuteKernel[MultihopSetupSpec]):
+    @classmethod
+    def default_spec(cls) -> MultihopSetupSpec:
+        return MultihopSetupSpec(7, False, False)
+
+    aot_name = "solver_multihop_unpack"
+
+    def launch_config(self, workers: int) -> LaunchConfig:
+        assert workers > 0
+        return LaunchConfig(grid=(workers, 1, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        rows: Read("int32", DYNAMIC_1D),
+        meta: Read("int32", DYNAMIC_1D),
+        coeff: Read("float32", DYNAMIC_1D),
+        inv: Read("float32", DYNAMIC_1D),
+        diagnostic: Read("int32", DYNAMIC_1D),
+        index: ReadWrite("int32", DYNAMIC_1D, addressable=True),
+        keys: ReadWrite("int32", DYNAMIC_1D, addressable=True),
+        refs: ReadWrite("int32", DYNAMIC_1D),
+        diag: ReadWrite("float32", DYNAMIC_1D),
+        extra: ReadWrite("int32", DYNAMIC_1D),
+        soft: Int32,
+        stride: Int32,
+        n: Int32,
+        workers: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        atomics = SetupAtomics(self.spec, keys.iterator, index.iterator)
+        self.kernel(*operands, atomics).launch(
+            grid=(workers, 1, 1), block=(128, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        rows: GMemRead[I32],
+        meta: GMemRead[I32],
+        coeff: GMemRead[F32],
+        inv: GMemRead[F32],
+        diagnostic: GMemRead[I32],
+        index: GMemReadWrite[I32],
+        keys: GMemReadWrite[I32],
+        refs: GMemReadWrite[I32],
+        diag: GMemReadWrite[F32],
+        extra: GMemReadWrite[I32],
+        soft: Int32,
+        stride: Int32,
+        n: Int32,
+        workers: Int32,
+        atomics: SetupAtomics,
+    ) -> None:
+        thread = cute.arch.thread_idx()[0]
+        for i in cutlass.range(4 * cute.arch.block_idx()[0] + thread // 32, n, workers * 4):
+            unpack_row(
+                self.spec.width,
+                self.spec.packed,
+                self.spec.three and self.spec.width == 7,
+                rows,
+                meta,
+                coeff,
+                inv,
+                diagnostic,
+                index,
+                keys,
+                refs,
+                diag,
+                extra,
+                soft,
+                stride,
+                n,
+                i,
+                thread % 32,
+                atomics,
+            )
+
+
+@aot_kernel("solver_multihop_factor")
+@variants(
+    MultihopSetupSpec(7, False, False),
+    MultihopSetupSpec(7, False, True),
+    MultihopSetupSpec(7, True, True),
+    MultihopSetupSpec(10, False, False),
+    MultihopSetupSpec(10, False, True),
+)
+class FactorKernel(CuteKernel[MultihopSetupSpec]):
+    @classmethod
+    def default_spec(cls) -> MultihopSetupSpec:
+        return MultihopSetupSpec(7, False, False)
+
+    aot_name = "solver_multihop_factor"
+
+    def launch_config(self, workers: int) -> LaunchConfig:
+        assert workers > 0
+        return LaunchConfig(
+            grid=(workers, 1, 1),
+            block=(128, 1, 1),
+            smem_bytes=144 * self.spec.width * self.spec.width,
+        )
+
+    @cute.jit
+    def launch(
+        self,
+        keys: ReadWrite("int32", DYNAMIC_1D, addressable=True),
+        refs: ReadWrite("int32", DYNAMIC_1D),
+        diag: ReadWrite("float32", DYNAMIC_1D),
+        extra: ReadWrite("int32", DYNAMIC_1D),
+        coeff: Read("float32", DYNAMIC_1D),
+        index: ReadWrite("int32", DYNAMIC_1D, addressable=True),
+        weights: ReadWrite("float32", DYNAMIC_1D),
+        radius: Int32,
+        n: Int32,
+        workers: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        atomics = SetupAtomics(self.spec, keys.iterator, index.iterator)
+        self.kernel(*operands, atomics).launch(
+            grid=(workers, 1, 1),
+            block=(128, 1, 1),
+            smem=144 * self.spec.width * self.spec.width,
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        keys: GMemReadWrite[I32],
+        refs: GMemReadWrite[I32],
+        diag: GMemReadWrite[F32],
+        extra: GMemReadWrite[I32],
+        coeff: GMemRead[F32],
+        index: GMemReadWrite[I32],
+        weights: GMemReadWrite[F32],
+        radius: Int32,
+        n: Int32,
+        workers: Int32,
+        atomics: SetupAtomics,
+    ) -> None:
+        tile = cutlass.utils.SmemAllocator().allocate_tensor(
+            cutlass.Float32, cute.make_layout((36 * self.spec.width * self.spec.width,)), 4
+        )
+        thread = cute.arch.thread_idx()[0]
+        for i in cutlass.range(4 * cute.arch.block_idx()[0] + thread // 32, n, 4 * workers):
+            if (
+                find_slot(keys, i, i, index, cutlass.Float32(0), self.spec.packed, False, atomics)
+                >= 0
+            ):
+                factor_row(
+                    self.spec.width,
+                    self.spec.packed,
+                    self.spec.three,
+                    keys,
+                    refs,
+                    diag,
+                    extra,
+                    coeff,
+                    index,
+                    weights,
+                    radius,
+                    n,
+                    i,
+                    thread % 32,
+                    tile,
+                    atomics,
+                    self.spec,
+                )

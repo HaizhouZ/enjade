@@ -26,9 +26,7 @@ def merge_labels(parent: Addressable, a: Integer, b: Integer) -> None:
 
 @common_kernel
 @cute.jit
-def label_root(
-    parent: Addressable, a: Integer, compress: Constexpr[bool] = False
-) -> Integer:
+def label_root(parent: Addressable, a: Integer, compress: Constexpr[bool] = False) -> Integer:
     """Compress paths only in the single-writer phase of admission."""
     while parent[a] != a:
         if cutlass.const_expr(compress):

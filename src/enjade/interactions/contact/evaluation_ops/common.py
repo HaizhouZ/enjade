@@ -61,11 +61,7 @@ def normal_compliance(
                     arg_integration_integers.load(
                         (
                             world,
-                            cutlass.Int32(
-                                arg_integration_integers.load(
-                                    (world, Field.vertex_body)
-                                )
-                            )
+                            cutlass.Int32(arg_integration_integers.load((world, Field.vertex_body)))
                             + ids[c],
                         )
                     )
@@ -75,15 +71,7 @@ def normal_compliance(
                 if cutlass.const_expr(dofs == 6):
                     assert arg_body_trial is not None
                     rigid_jacobian(
-                        jac,
-                        c,
-                        points,
-                        c,
-                        weights[c],
-                        normal,
-                        arg_body_trial,
-                        world,
-                        body,
+                        jac, c, points, c, weights[c], normal, arg_body_trial, world, body
                     )
                 else:
                     assert arg_body_basis is not None
@@ -91,12 +79,7 @@ def normal_compliance(
                         coefficient = cutlass.Float32(0.0)
                         for k in cutlass.range_constexpr(3):
                             value = affine_point_jacobian(
-                                arg_body_basis,
-                                world,
-                                body,
-                                leading_slice(material, c),
-                                k,
-                                j,
+                                arg_body_basis, world, body, leading_slice(material, c), k, j
                             )
                             coefficient += normal[k] * value
                         jac[c, j] = weights[c] * coefficient
@@ -130,9 +113,7 @@ def mesh_axes(
             bases[t] = 3 * ids[t]
             if ids[t] >= soft:
                 body = cutlass.Int32(
-                    integers.load(
-                        (world, integers.load((world, Field.vertex_body)) + ids[t])
-                    )
+                    integers.load((world, integers.load((world, Field.vertex_body)) + ids[t]))
                 )
                 bases[t] = 3 * soft + 12 * body
     for t in cutlass.range_constexpr(4):
@@ -168,12 +149,7 @@ def mesh_axes(
                                 coeff.fill(0.0)
                                 for k in cutlass.range_constexpr(3):
                                     v = affine_point_jacobian(
-                                        basis,
-                                        world,
-                                        body,
-                                        leading_slice(material, c),
-                                        k,
-                                        j,
+                                        basis, world, body, leading_slice(material, c), k, j
                                     )
                                     for axis in cutlass.range_constexpr(3):
                                         coeff[axis] += frame[axis, k] * v
@@ -228,8 +204,7 @@ def evaluate_response_values(
     for k in cutlass.range_constexpr(3):
         for j in cutlass.range_constexpr(k, 3):
             result[3 + sym_index(k, j, 3)] = episode * (
-                hessian[k, j]
-                + (eta * normal[k] * normal[j] if active and ns < 0 else 0.0)
+                hessian[k, j] + (eta * normal[k] * normal[j] if active and ns < 0 else 0.0)
             )
     for k in cutlass.range_constexpr(3):
         if active and ns < 0:
@@ -376,9 +351,7 @@ def publish_contact_inputs(
 ) -> None:
     (packed,) = local_arrays(1, (20,), cutlass.Float32)
     for h in cutlass.range_constexpr(4):
-        packed[h] = cutlass.Int32(history_ids.load((world, h, slot))).bitcast(
-            cutlass.Float32
-        )
+        packed[h] = cutlass.Int32(history_ids.load((world, h, slot))).bitcast(cutlass.Float32)
         packed[4 + h] = history_weights.load((world, h, slot))
     for j in cutlass.range_constexpr(9):
         packed[8 + j] = response[j]

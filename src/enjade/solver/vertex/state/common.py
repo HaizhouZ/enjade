@@ -39,18 +39,13 @@ def update_state_point(
         valid_active = (
             valid
             and (
-                cutlass.Int32(
-                    integration_integers.load((0, Field.collision_vertex_mask))
-                )
-                == 0
+                cutlass.Int32(integration_integers.load((0, Field.collision_vertex_mask))) == 0
                 or cutlass.Int32(
                     integration_integers.load(
                         (
                             w,
                             cutlass.Int32(
-                                integration_integers.load(
-                                    (0, Field.collision_vertex_mask)
-                                )
+                                integration_integers.load((0, Field.collision_vertex_mask))
                             )
                             + v,
                         )
@@ -60,8 +55,7 @@ def update_state_point(
             )
             and (
                 cutlass.Int32(integration_integers.load((0, Field.body_count))) == 0
-                or v
-                < cutlass.Int32(integration_integers.load((0, Field.soft_vertex_count)))
+                or v < cutlass.Int32(integration_integers.load((0, Field.soft_vertex_count)))
             )
         )
         if valid_active:
@@ -73,9 +67,7 @@ def update_state_point(
                             (
                                 w,
                                 cutlass.Int32(
-                                    integration_integers.load(
-                                        (0, Field.collision_thickness)
-                                    )
+                                    integration_integers.load((0, Field.collision_thickness))
                                 )
                                 + v,
                             )
@@ -91,9 +83,7 @@ def update_state_point(
                             integration_scalars.load(
                                 (
                                     w,
-                                    cutlass.Int32(
-                                        integration_integers.load((0, Field.reference))
-                                    )
+                                    cutlass.Int32(integration_integers.load((0, Field.reference)))
                                     + 3 * v
                                     + k,
                                 )
@@ -108,21 +98,14 @@ def update_state_point(
                         closing,
                         rounding=cute.math.RoundingMode.UP,
                     )
-                fraction = cute.make_rmem_tensor(
-                    cute.make_layout((1,)), cutlass.Float32
-                )
+                fraction = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
                 curve_fraction(
                     cutlass.Float32(closing),
                     0.0,
                     cutlass.Float32(budget),
                     cutlass.Float32(
                         integration_scalars.load(
-                            (
-                                w,
-                                cutlass.Int32(
-                                    integration_integers.load((0, Field.dat_gamma))
-                                ),
-                            )
+                            (w, cutlass.Int32(integration_integers.load((0, Field.dat_gamma))))
                         )
                     ),
                     fraction,
@@ -148,17 +131,15 @@ def update_state_point(
         value = cutlass.Float32(integration_positions.load((w, v, k)))
         if mode == TransitionPhaseId.TRIAL:
             if valid:
-                value = cutlass.Float32(
-                    integration_trial.load((w, v, k))
-                ) + cutlass.Float32(integration_displacement.load((w, v, k)))
+                value = cutlass.Float32(integration_trial.load((w, v, k))) + cutlass.Float32(
+                    integration_displacement.load((w, v, k))
+                )
                 if (
                     cutlass.Int32(
                         integration_integers.load(
                             (
                                 w,
-                                cutlass.Int32(
-                                    integration_integers.load((0, Field.particle_flags))
-                                )
+                                cutlass.Int32(integration_integers.load((0, Field.particle_flags)))
                                 + v,
                             )
                         )
@@ -169,9 +150,7 @@ def update_state_point(
                         integration_scalars.load(
                             (
                                 w,
-                                cutlass.Int32(
-                                    integration_integers.load((0, Field.particle_mass))
-                                )
+                                cutlass.Int32(integration_integers.load((0, Field.particle_mass)))
                                 + v,
                             )
                         )
@@ -188,8 +167,7 @@ def update_state_point(
             value = cutlass.Float32(integration_anchor.load((w, v, k)))
             if valid and (
                 cutlass.Int32(integration_integers.load((0, Field.body_count))) == 0
-                or v
-                < cutlass.Int32(integration_integers.load((0, Field.soft_vertex_count)))
+                or v < cutlass.Int32(integration_integers.load((0, Field.soft_vertex_count)))
             ):
                 value = cute.math.fma(
                     cutlass.Float32(integration_displacement.load((w, v, k))),
@@ -198,9 +176,7 @@ def update_state_point(
                         integration_scalars.load(
                             (
                                 w,
-                                cutlass.Int32(
-                                    integration_integers.load((0, Field.reference))
-                                )
+                                cutlass.Int32(integration_integers.load((0, Field.reference)))
                                 + 3 * v
                                 + k,
                             )
@@ -212,13 +188,7 @@ def update_state_point(
         if mode in (TransitionPhaseId.TRIAL_BIND, TransitionPhaseId.COMMIT):
             packed[k] = value
         integration_scalars.store(
-            value,
-            (
-                w,
-                cutlass.Int32(integration_integers.load((0, Field.reference)))
-                + 3 * v
-                + k,
-            ),
+            value, (w, cutlass.Int32(integration_integers.load((0, Field.reference))) + 3 * v + k)
         )
         integration_displacement.store(0.0, (w, v, k))
         if mode == TransitionPhaseId.ANCHOR_BIND:
@@ -233,9 +203,7 @@ def update_state_point(
                         integration_scalars.load(
                             (
                                 w,
-                                cutlass.Int32(
-                                    integration_integers.load((0, Field.old_q))
-                                )
+                                cutlass.Int32(integration_integers.load((0, Field.old_q)))
                                 + 3 * v
                                 + k,
                             )
@@ -249,9 +217,7 @@ def update_state_point(
                 ),
                 (w, v, k),
             )
-        if value.bitcast(cutlass.Uint32) & cutlass.Uint32(2139095040) == cutlass.Uint32(
-            2139095040
-        ):
+        if value.bitcast(cutlass.Uint32) & cutlass.Uint32(2139095040) == cutlass.Uint32(2139095040):
             flags.set(w, cutlass.Int32(2))
     integration_factors.store(1.0, (w, v))
     if mode in (TransitionPhaseId.TRIAL_BIND, TransitionPhaseId.COMMIT):

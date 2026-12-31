@@ -31,9 +31,7 @@ class ViewerVideo:
         self.thread = Thread(target=self._run, name="enjade-video", daemon=True)
 
     def _capture(self, width: int, height: int):
-        frame = self.client.get_render(
-            height, width, transport_format="jpeg", timeout=15.0
-        )
+        frame = self.client.get_render(height, width, transport_format="jpeg", timeout=15.0)
         if self.stop.is_set():
             return None
         if frame.shape != (height, width, 3) or frame.dtype.name != "uint8":
@@ -53,9 +51,7 @@ class ViewerVideo:
         camera = self.client.camera
         if camera.update_timestamp <= 0:
             raise RuntimeError("Wait for the viewport to load before recording.")
-        scale = min(
-            1.0, 640 / max(1, camera.image_width), 480 / max(1, camera.image_height)
-        )
+        scale = min(1.0, 640 / max(1, camera.image_width), 480 / max(1, camera.image_height))
         width = max(2, int(camera.image_width * scale) // 2 * 2)
         height = max(2, int(camera.image_height * scale) // 2 * 2)
         with TemporaryDirectory(prefix="enjade-video-") as directory:
@@ -105,9 +101,7 @@ class ViewerVideo:
                         encoder.stdin.write(frame)
                         count += 1
                         previous = frame
-                        self.stop.wait(
-                            max(0.0, start + count / self.fps - time.monotonic())
-                        )
+                        self.stop.wait(max(0.0, start + count / self.fps - time.monotonic()))
                 finally:
                     encoder.stdin.close()
                 try:

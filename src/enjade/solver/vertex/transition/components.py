@@ -69,11 +69,7 @@ class TransitionState(KernelComponent[TransitionSpec]):
             spec,
             body_transition_assembly_displacement,
             body_transition_data_anchor,
-            *(
-                (body_transition_data_basis,)
-                if body_transition_data_basis is not None
-                else ()
-            ),
+            *((body_transition_data_basis,) if body_transition_data_basis is not None else ()),
             body_transition_data_committed,
             body_transition_data_factor,
             body_transition_data_force,
@@ -85,17 +81,9 @@ class TransitionState(KernelComponent[TransitionSpec]):
                 if body_transition_data_parameters is not None
                 else ()
             ),
-            *(
-                (body_transition_data_params,)
-                if body_transition_data_params is not None
-                else ()
-            ),
+            *((body_transition_data_params,) if body_transition_data_params is not None else ()),
             body_transition_data_prior,
-            *(
-                (body_transition_data_rdot,)
-                if body_transition_data_rdot is not None
-                else ()
-            ),
+            *((body_transition_data_rdot,) if body_transition_data_rdot is not None else ()),
             body_transition_data_target,
             body_transition_data_trial,
             body_transition_data_velocity,
@@ -118,9 +106,7 @@ class TransitionState(KernelComponent[TransitionSpec]):
             flags,
             planes,
         )
-        self.body_transition_assembly_displacement = (
-            body_transition_assembly_displacement
-        )
+        self.body_transition_assembly_displacement = body_transition_assembly_displacement
         self.body_transition_data_anchor = body_transition_data_anchor
         self.body_transition_data_basis = body_transition_data_basis
         self.body_transition_data_committed = body_transition_data_committed
@@ -293,9 +279,7 @@ class SurfaceViews(KernelComponent[TransitionSpec]):
         self.trial = trial_view
 
     @cute.jit
-    def project(
-        self, world: Int32, point: Int32, vertices: Int32, count: Int32
-    ) -> None:
+    def project(self, world: Int32, point: Int32, vertices: Int32, count: Int32) -> None:
         if cutlass.const_expr(self.spec.mode == TransitionPhaseId.TRIAL):
             surface_point(
                 SurfacePhaseId.TRIAL,

@@ -1,0 +1,104 @@
+"""Point trial and anchor transitions for each world."""
+
+from cutlass.cute import Int32
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, aot_kernel, variants
+from kCuteDSL.core import CuteKernel, GMemRead, GMemReadWrite, GMemWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, I32, CuteStreamLike, CuteTensorLike
+
+from enjade.backend.device.components import StatusFlags
+from enjade.backend.device.spec import DYNAMIC_2D, DYNAMIC_3D, ROW_MAJOR, Addressable
+from enjade.solver.vertex.state.common import update_state_point
+from enjade.solver.vertex.state.spec import PointStateSpec
+
+
+@aot_kernel("solver_dual_state_dual_state")
+@variants(
+    PointStateSpec(1, 128),
+    PointStateSpec(5, 128),
+    PointStateSpec(2, 128),
+    PointStateSpec(3, 128),
+    PointStateSpec(4, 128),
+)
+class PointStateKernel(CuteKernel[PointStateSpec]):
+    @classmethod
+    def default_spec(cls) -> PointStateSpec:
+        return PointStateSpec(1, 128)
+
+    aot_name = "solver_dual_state_dual_state"
+
+    def launch_config(self, worlds: int, vertices: int) -> LaunchConfig:
+        assert worlds > 0 and vertices > 0
+        return LaunchConfig(grid=((vertices + 127) // 128, worlds, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        diagnostic: Read("int32", DYNAMIC_2D),
+        integration_aligned: Write("float32", DYNAMIC_3D),
+        integration_anchor: ReadWrite("float32", DYNAMIC_3D),
+        integration_displacement: ReadWrite("float32", DYNAMIC_3D),
+        integration_factors: ReadWrite("float32", DYNAMIC_2D),
+        integration_integers: Read("int32", DYNAMIC_2D),
+        integration_positions: ReadWrite("float32", DYNAMIC_3D),
+        integration_scalars: ReadWrite("float32", DYNAMIC_2D),
+        integration_status: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        integration_target: Read("float32", DYNAMIC_3D),
+        integration_trial: ReadWrite("float32", DYNAMIC_3D),
+        integration_velocity: Write("float32", DYNAMIC_3D),
+        plane_table: Read("float32", DYNAMIC_3D),
+        stream: CuteStreamLike,
+    ) -> None:
+        vertices = cute.size(integration_positions, mode=[1])
+        worlds = cute.size(integration_positions, mode=[0])
+        plane_count = cute.size(plane_table, mode=[1])
+        flags = StatusFlags(
+            self.spec, integration_status.iterator, cutlass.Int64(integration_status.stride[0])
+        )
+        self.kernel(*operands, flags, vertices, plane_count).launch(
+            grid=(cute.ceil_div(vertices, 128), worlds, 1), block=(128, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        diagnostic: GMemRead[I32],
+        integration_aligned: GMemWrite[F32],
+        integration_anchor: GMemReadWrite[F32],
+        integration_displacement: GMemReadWrite[F32],
+        integration_factors: GMemReadWrite[F32],
+        integration_integers: GMemRead[I32],
+        integration_positions: GMemReadWrite[F32],
+        integration_scalars: GMemReadWrite[F32],
+        integration_status: GMemReadWrite[I32],
+        integration_target: GMemRead[F32],
+        integration_trial: GMemReadWrite[F32],
+        integration_velocity: GMemWrite[F32],
+        plane_table: GMemRead[F32],
+        flags: StatusFlags[PointStateSpec],
+        vertices: Int32,
+        plane_count: Int32,
+    ) -> None:
+        block, world, _ = cute.arch.block_idx()
+        vertex = block * 128 + cute.arch.thread_idx()[0]
+        if vertex < vertices:
+            update_state_point(
+                self.spec.mode,
+                vertex,
+                world,
+                diagnostic,
+                integration_aligned,
+                integration_anchor,
+                integration_displacement,
+                integration_factors,
+                integration_integers,
+                integration_positions,
+                integration_scalars,
+                integration_status,
+                integration_target,
+                integration_trial,
+                integration_velocity,
+                plane_table,
+                plane_count,
+                flags,
+            )

@@ -71,12 +71,8 @@ def orthogonality(
                     positive[a, b] = (
                         4.0
                         * coefficient
-                        * (
-                            A[i, column] * A[k, j]
-                            + cutlass.Float32(j == column) * left[i, k]
-                        )
+                        * (A[i, column] * A[k, j] + cutlass.Float32(j == column) * left[i, k])
                     )
                     exact[a, b] = (
-                        positive[a, b]
-                        + 4.0 * coefficient * cutlass.Float32(i == k) * C[column, j]
+                        positive[a, b] + 4.0 * coefficient * cutlass.Float32(i == k) * C[column, j]
                     )

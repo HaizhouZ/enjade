@@ -2,7 +2,7 @@
 """Shared mesh and primitive contact geometry and conservative bounds."""
 
 from cutlass.cute import Boolean, Float, Integer
-from kCuteDSL.core import GMemRead, common_kernel
+from kCuteDSL.core import GMemRead, GMemReadWrite, common_kernel
 from kCuteDSL.dsl import cute, cutlass
 from kCuteDSL.types import F32, I32, CuteTensorLike
 
@@ -13,10 +13,7 @@ from enjade.core.fields.spec import Field
 from enjade.core.fields.spec import ShapeField as S
 from enjade.core.geometry.affine_geometry.common import pair_distance as affine_distance
 from enjade.core.geometry.cylinder.common import pair_distance as cylinder_distance
-from enjade.core.geometry.features.components import (
-    MotionBoundsData,
-    ShapeStateData,
-)
+from enjade.core.geometry.features.components import MotionBoundsData, ShapeStateData
 from enjade.core.geometry.simplex.common import (
     CanonicalFeature,
     box_mesh_distance,
@@ -64,10 +61,7 @@ def _plane_gap(
     else:
         lower -= max(
             dot(direction, leading_slice(tri, 0)),
-            max(
-                dot(direction, leading_slice(tri, 1)),
-                dot(direction, leading_slice(tri, 2)),
-            ),
+            max(dot(direction, leading_slice(tri, 1)), dot(direction, leading_slice(tri, 2))),
         )
     return lower
 
@@ -135,9 +129,7 @@ def _polygon_distance(
             for k in cutlass.range_constexpr(3):
                 direction[k] *= sign / size
             if curved:
-                exterior = exterior or dot(direction, p) < dot(
-                    direction, leading_slice(face, 0)
-                )
+                exterior = exterior or dot(direction, p) < dot(direction, leading_slice(face, 0))
             lower = _plane_gap(state, w, poly, other, direction, origin, tri, sa, sb)
             if lower > gap:
                 gap = lower
@@ -151,9 +143,7 @@ def _polygon_distance(
                     # Try the generator midpoint. The distance bound still
                     # uses the complete cylinder, including both cap rims.
                     if generator:
-                        rigid_support(
-                            state, w, other, direction, origin, sb, centered=True
-                        )
+                        rigid_support(state, w, other, direction, origin, sb, centered=True)
                     for fi in cutlass.range(fans):
                         polygon_triangle(state, w, shape, start, fi, origin, face)
                         for k in cutlass.range_constexpr(3):
@@ -184,15 +174,7 @@ def _polygon_distance(
                 if state.pose_extent == 12:
                     Status[w, row, 0] = 3
                     affine_distance(
-                        state,
-                        Result,
-                        Status,
-                        w,
-                        row,
-                        other,
-                        cutlass.Int32(-1),
-                        Normals,
-                        face=face,
+                        state, Result, Status, w, row, other, cutlass.Int32(-1), Normals, face=face
                     )
                     candidate = Result[w, row, 0]
                     if Status[w, row, 0] == 3:
@@ -221,11 +203,7 @@ def _polygon_distance(
                 # cylinder generator. Prefer the smaller moment arm only
                 # when both distances match the whole-solid certificate.
                 take = candidate < best
-                if (
-                    state.shapes.load(other, 0) == 3
-                    and gap > 0
-                    and min(candidate, best) > 0
-                ):
+                if state.shapes.load(other, 0) == 3 and gap > 0 and min(candidate, best) > 0:
                     u.store(y.load() - sa.load())
                     v.store(right.load() - sa.load())
                     if max(candidate, best) <= gap + 8 * 2**-23 * max(norm(u), norm(v)):
@@ -248,20 +226,14 @@ def _polygon_distance(
                         for k in cutlass.range_constexpr(3):
                             assert Normals is not None
                             direction[k] = -Normals[w, row, k]
-                        lower = _plane_gap(
-                            state, w, poly, other, direction, origin, tri, u, v
-                        )
+                        lower = _plane_gap(state, w, poly, other, direction, origin, tri, u, v)
                         if lower > gap:
                             gap = lower
                             axis.store(direction.load())
                     # A matching support bound proves optimal distance.
                     # On a generator, also require the shortest possible
                     # moment arm: no component tangent to the support plane.
-                    if (
-                        state.pose_extent == 12
-                        and gap > 0
-                        and best <= gap + 4 * 2**-23 * scale
-                    ):
+                    if state.pose_extent == 12 and gap > 0 and best <= gap + 4 * 2**-23 * scale:
                         certified = cutlass.Boolean(True)
                         if state.shapes.load(other, 0) == 3:
                             u.store(right.load() - sa.load())
@@ -379,17 +351,7 @@ def pair_distance(
             )
     elif kind == 1 and b_id < 0:
         box_mesh_distance(
-            state,
-            Result,
-            Status,
-            w,
-            row,
-            a_id,
-            b_id,
-            Normals,
-            feature,
-            canonical,
-            mesh_support,
+            state, Result, Status, w, row, a_id, b_id, Normals, feature, canonical, mesh_support
         )
     elif kind == 1 or kind == 4 or other == 1 or other == 4:
         if cutlass.const_expr(state.packed is not None):
@@ -398,17 +360,7 @@ def pair_distance(
             )
     elif state.pose_extent == 12:
         affine_distance(
-            state,
-            Result,
-            Status,
-            w,
-            row,
-            a_id,
-            b_id,
-            Normals,
-            feature,
-            canonical,
-            mesh_support,
+            state, Result, Status, w, row, a_id, b_id, Normals, feature, canonical, mesh_support
         )
     else:
         Shapes, Data = state.shapes, state.data
@@ -422,9 +374,7 @@ def pair_distance(
                 else:
                     valid = Shapes.load(b_id, 0) == 0 or Shapes.load(b_id, 0) == 2
         if valid:
-            origin, p0, p1, center, axis, left, right = local_arrays(
-                7, (3,), cutlass.Float32
-            )
+            origin, p0, p1, center, axis, left, right = local_arrays(7, (3,), cutlass.Float32)
             for k in cutlass.range_constexpr(3):
                 origin[k] = Pose.load((w, Shapes.load(a_id, 1), k))
             shape_segment(state, w, a_id, origin, center, axis, p0, p1)
@@ -432,11 +382,7 @@ def pair_distance(
             if b_id < 0:
                 mesh = cute.make_rmem_tensor(cute.make_layout((3, 3)), cutlass.Float32)
                 count = mesh_simplex(state, w, b_id, feature, origin, mesh)
-                a, b, c = (
-                    leading_slice(mesh, 0),
-                    leading_slice(mesh, 1),
-                    leading_slice(mesh, 2),
-                )
+                a, b, c = (leading_slice(mesh, 0), leading_slice(mesh, 1), leading_slice(mesh, 2))
                 if count == 1:
                     for k in cutlass.range_constexpr(3):
                         right[k] = a[k]
@@ -468,11 +414,7 @@ def pair_distance(
                         q0, q1 = local_arrays(2)
                         for k in cutlass.range_constexpr(3):
                             q0[k] = Q.load((w, contact_ids[1], k)) - origin[k]
-                            other = (
-                                contact_ids[2]
-                                if contact_ids[2] >= 0
-                                else contact_ids[1]
-                            )
+                            other = contact_ids[2] if contact_ids[2] >= 0 else contact_ids[1]
                             q1[k] = Q.load((w, other, k)) - origin[k]
                         segment_witness(p0, p1, q0, q1, left, right)
             square = cutlass.Float32(0)
@@ -500,18 +442,13 @@ def pair_distance(
                 b_id_active = b_id < 0
                 if b_id_active:
                     assert Q is not None
-                    canonical_edge_weights(
-                        Q, w, canonical[3], canonical[4], origin, right
-                    )
+                    canonical_edge_weights(Q, w, canonical[3], canonical[4], origin, right)
 
 
 @common_kernel
 @cute.jit
 def shape_direction(
-    state: ShapeStateData,
-    w: int | Integer,
-    shape: int | Integer,
-    normal: CuteTensorLike,
+    state: ShapeStateData, w: int | Integer, shape: int | Integer, normal: CuteTensorLike
 ) -> float | Float:
     bound = cutlass.Float32(0)
     assert state.motion is not None and state.radii is not None
@@ -527,24 +464,18 @@ def shape_direction(
         magnitude = cutlass.Float32(0)
         body = state.shapes.load(shape, 1)
         for k in cutlass.range_constexpr(3):
-            value = cute.math.fma(
-                normal[k], point[k], value, rounding=cute.math.RoundingMode.DOWN
-            )
+            value = cute.math.fma(normal[k], point[k], value, rounding=cute.math.RoundingMode.DOWN)
             magnitude += abs(normal[k] * state.motion.load((w, body, k)))
             for j in cutlass.range_constexpr(3):
                 magnitude += abs(
                     normal[k] * state.motion.load((w, body, 3 + 3 * j + k))
                 ) * state.radii.load(shape)
-        bound = cute.math.add(
-            value, -64 * 2**-23 * magnitude, rounding=cute.math.RoundingMode.DOWN
-        )
+        bound = cute.math.add(value, -64 * 2**-23 * magnitude, rounding=cute.math.RoundingMode.DOWN)
     else:
         Shapes, Radii = state.shapes, state.radii
         Pose = state.pose
         body = Shapes.load(shape, 1)
-        origin, theta, angular_direction, query, point = local_arrays(
-            5, (3,), cutlass.Float32
-        )
+        origin, theta, angular_direction, query, point = local_arrays(5, (3,), cutlass.Float32)
         for i in cutlass.range_constexpr(3):
             origin[i] = Pose.load((w, body, i))
             theta[i] = state.motion.load((w, body, 3 + i))
@@ -563,31 +494,22 @@ def shape_direction(
                 rounding=cute.math.RoundingMode.DOWN,
             )
             value = cute.math.fma(
-                angular_direction[i],
-                point[i],
-                value,
-                rounding=cute.math.RoundingMode.DOWN,
+                angular_direction[i], point[i], value, rounding=cute.math.RoundingMode.DOWN
             )
-            theta2 = cute.math.fma(
-                theta[i], theta[i], theta2, rounding=cute.math.RoundingMode.UP
-            )
+            theta2 = cute.math.fma(theta[i], theta[i], theta2, rounding=cute.math.RoundingMode.UP)
             normal2 = cute.math.fma(
                 normal[i], normal[i], normal2, rounding=cute.math.RoundingMode.UP
             )
         infinity = cutlass.Float32(float("inf"))
         normal_length = nextafter(cute.math.sqrt(normal2), infinity)
         radius = Radii.load(shape)
-        curvature = cute.math.mul(
-            0.5, normal_length, rounding=cute.math.RoundingMode.UP
-        )
+        curvature = cute.math.mul(0.5, normal_length, rounding=cute.math.RoundingMode.UP)
         curvature = cute.math.mul(curvature, theta2, rounding=cute.math.RoundingMode.UP)
         curvature = cute.math.mul(curvature, radius, rounding=cute.math.RoundingMode.UP)
         value = cute.math.add(value, -curvature, rounding=cute.math.RoundingMode.DOWN)
         # Support/rotation inputs are FP32. Reserve rounding margin independently of
         # the physical gap; the principal-motion curvature remains the same bound.
-        norm_product = cute.math.mul(
-            normal2, theta2, rounding=cute.math.RoundingMode.UP
-        )
+        norm_product = cute.math.mul(normal2, theta2, rounding=cute.math.RoundingMode.UP)
         margin = cute.math.mul(
             64 * 2**-23,
             nextafter(cute.math.sqrt(norm_product), infinity),
@@ -612,9 +534,7 @@ def vertex_shape(I: GMemRead[I32], vertex: int | Integer) -> int | Integer:
 def vertex_extent(I: GMemRead[I32], vertex: int | Integer) -> float | Float:
     radius = cutlass.Float32(0)
     if I.load(Field.vertex_shape) != 0:
-        radius = I.load(I.load(Field.vertex_shape) + 2 * vertex + 1).bitcast(
-            cutlass.Float32
-        )
+        radius = I.load(I.load(Field.vertex_shape) + 2 * vertex + 1).bitcast(cutlass.Float32)
     return radius
 
 
@@ -672,14 +592,10 @@ def swept_shape_bounds(
             pad = 64 * 2**-23 * max(1.0, abs(origin[axis]) + Radii.load(shape))
             sign = cutlass.Float32(1 - 2 * side)
             value = cute.math.add(
-                sign * origin[axis],
-                sign * point[axis],
-                rounding=cute.math.RoundingMode.DOWN,
+                sign * origin[axis], sign * point[axis], rounding=cute.math.RoundingMode.DOWN
             )
             value = cute.math.add(
-                value,
-                min(cutlass.Float32(0), motion),
-                rounding=cute.math.RoundingMode.DOWN,
+                value, min(cutlass.Float32(0), motion), rounding=cute.math.RoundingMode.DOWN
             )
             value = cute.math.add(value, -pad, rounding=cute.math.RoundingMode.DOWN)
             bounds[side, axis] = sign * value
@@ -757,21 +673,14 @@ def plane_sample(
                 d[k] -= R[j, k] * normal[j]
         if kind == 1 or kind == 4:
             start = I.load((world, I.load((world, meta + S.ranges)) + 2 * shape))
-            face_count = I.load(
-                (world, I.load((world, meta + S.ranges)) + 2 * shape + 1)
-            )
+            face_count = I.load((world, I.load((world, meta + S.ranges)) + 2 * shape + 1))
             face = cutlass.Int32(start)
             best = cutlass.Float32(-cutlass.Float32(float("inf")))
             for f in cutlass.range(face_count):
                 score = cutlass.Float32(0)
                 for k in cutlass.range_constexpr(3):
                     score += (
-                        F.load(
-                            (
-                                world,
-                                I.load((world, meta + S.normals)) + 3 * (start + f) + k,
-                            )
-                        )
+                        F.load((world, I.load((world, meta + S.normals)) + 3 * (start + f) + k))
                         * d[k]
                     )
                 if score > best:
@@ -783,9 +692,7 @@ def plane_sample(
                 v = I.load((world, I.load((world, meta + S.corners)) + corner))
                 available[0] = 1
                 for k in cutlass.range_constexpr(3):
-                    point[k] = F.load(
-                        (world, I.load((world, meta + S.polygon_points)) + 3 * v + k)
-                    )
+                    point[k] = F.load((world, I.load((world, meta + S.polygon_points)) + 3 * v + k))
         else:
             for k in cutlass.range_constexpr(3):
                 local_d[k] = 0.0
@@ -798,24 +705,18 @@ def plane_sample(
             available[0] = 1 if sample == 0 else 0
             if kind == 2:
                 p[2] += (
-                    F.load((world, data + 13))
-                    if local_d[2] >= 0
-                    else -F.load((world, data + 13))
+                    F.load((world, data + 13)) if local_d[2] >= 0 else -F.load((world, data + 13))
                 )
                 if local_d[2] == 0:
                     p[2] = (
-                        F.load((world, data + 13))
-                        if sample == 0
-                        else -F.load((world, data + 13))
+                        F.load((world, data + 13)) if sample == 0 else -F.load((world, data + 13))
                     )
                     available[0] = 1
             elif kind == 3:
                 for k in cutlass.range_constexpr(2):
                     p[k] = F.load((world, data + 12)) * local_d[k] / max(radial, 1e-30)
                 p[2] = (
-                    F.load((world, data + 13))
-                    if local_d[2] >= 0
-                    else -F.load((world, data + 13))
+                    F.load((world, data + 13)) if local_d[2] >= 0 else -F.load((world, data + 13))
                 )
                 if radial == 0:
                     p[0] = (
@@ -835,9 +736,7 @@ def plane_sample(
                     available[0] = 1
                 elif local_d[2] == 0 and sample < 2:
                     p[2] = (
-                        F.load((world, data + 13))
-                        if sample == 0
-                        else -F.load((world, data + 13))
+                        F.load((world, data + 13)) if sample == 0 else -F.load((world, data + 13))
                     )
                     available[0] = 1
             for k in cutlass.range_constexpr(3):
@@ -894,9 +793,7 @@ def local_pair_radius(
         a = Motion.load((world, left)) + (vertex_extent(I, left) if analytic else 0.0)
         for h in cutlass.range_constexpr(3):
             v = I.load(I.load(Field.surface_tri_indices) + 3 * right + h)
-            b = max(
-                b, Motion.load((world, v)) + (vertex_extent(I, v) if analytic else 0.0)
-            )
+            b = max(b, Motion.load((world, v)) + (vertex_extent(I, v) if analytic else 0.0))
     else:
         for h in cutlass.range_constexpr(2):
             va = I.load(I.load(Field.surface_edge_indices) + 4 * left + 2 + h)
@@ -1010,7 +907,7 @@ def plane_witness(
     points: GMemRead[F32] | None,
     pose: GMemRead[F32] | None,
     integers: GMemRead[I32],
-    state: GMemRead[F32],
+    state: GMemRead[F32] | GMemReadWrite[F32],
     p: int | Integer,
     point: CuteTensorLike,
     local: CuteTensorLike,
@@ -1030,6 +927,4 @@ def plane_witness(
             transform_point(pose, w, owner, local, point, pose_extent, dofs == 12)
             if cutlass.const_expr(prior is not None):
                 assert prior is not None and previous is not None
-                transform_point(
-                    prior, w, owner, local, previous, prior_extent, dofs == 12
-                )
+                transform_point(prior, w, owner, local, previous, prior_extent, dofs == 12)

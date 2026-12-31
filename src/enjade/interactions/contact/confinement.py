@@ -42,16 +42,13 @@ def certificate(
     if result.status == 2:
         return None
     if not result.success:
-        warnings.warn(
-            f"Contact feasibility check inconclusive: {result.message}", RuntimeWarning
-        )
+        warnings.warn(f"Contact feasibility check inconclusive: {result.message}", RuntimeWarning)
         return None
     assert result.x is not None
     y = np.maximum(0.0, result.x)
     if (
         y @ required_mm > 1e-6
-        and np.max(np.abs(np.asarray(jacobian.T @ y, dtype=np.float64)), initial=0.0)
-        < 1e-8
+        and np.max(np.abs(np.asarray(jacobian.T @ y, dtype=np.float64)), initial=0.0) < 1e-8
     ):
         return y
     return None
@@ -65,9 +62,7 @@ def contact_rows(
     scale = 1000.0 / model.units_per_meter
     n = model.soft_vertex_count
     start = world.header[Field.particle_flags]
-    with allow_host_comm(
-        reason="Reconstruct contact rows for host confinement diagnostics"
-    ):
+    with allow_host_comm(reason="Reconstruct contact rows for host confinement diagnostics"):
         free = (world.integers[start : start + n].numpy(expected=np.int32) & 1) != 0
     points = world.positions().astype(np.float64)
     bodies = model.bodies
@@ -77,14 +72,10 @@ def contact_rows(
     basis: list[NDArray[np.float32 | np.float64]] = []
     if bodies:
         start = world.header[Field.vertex_body]
-        with allow_host_comm(
-            reason="Reconstruct contact rows for host confinement diagnostics"
-        ):
+        with allow_host_comm(reason="Reconstruct contact rows for host confinement diagnostics"):
             owner = world.integers[start : start + world.n].numpy(expected=np.int32)
             poses = world.body_pose.numpy(expected=np.float32).astype(np.float64)
-        basis = [
-            p[3:].reshape(3, 3).T if dofs == 12 else rotation(p[3:]) for p in poses
-        ]
+        basis = [p[3:].reshape(3, 3).T if dofs == 12 else rotation(p[3:]) for p in poses]
     mesh_width, plane_width = model.contact.widths()
     terms: list[tuple[int, int, NDArray[np.float64]]] = []
     required: list[float] = []
@@ -121,11 +112,7 @@ def contact_rows(
                         terms.append((row, col + 3, np.outer(arm, axis).ravel()))
                     else:
                         terms.append(
-                            (
-                                row,
-                                col + 3,
-                                np.asarray(np.cross(arm, axis), dtype=np.float64),
-                            )
+                            (row, col + 3, np.asarray(np.cross(arm, axis), dtype=np.float64))
                         )
             limit -= axis @ point
         required.append(limit * scale)
@@ -133,22 +120,14 @@ def contact_rows(
 
     history = world.contact_history
     if history is not None:
-        with allow_host_comm(
-            reason="Reconstruct contact rows for host confinement diagnostics"
-        ):
+        with allow_host_comm(reason="Reconstruct contact rows for host confinement diagnostics"):
             count = int(history.control[1].item())
             slots = history.rows[:count].numpy(expected=np.int32)
         slots = slots[slots >= 0]
-        with allow_host_comm(
-            reason="Reconstruct contact rows for host confinement diagnostics"
-        ):
+        with allow_host_comm(reason="Reconstruct contact rows for host confinement diagnostics"):
             ids = history.ids.numpy(expected=np.int32)[:, slots].T
-            weights = history.weights.numpy(expected=np.float32)[:, slots].T.astype(
-                np.float64
-            )
-            normals = history.state.numpy(expected=np.float32)[slots, 4:7].astype(
-                np.float64
-            )
+            weights = history.weights.numpy(expected=np.float32)[:, slots].T.astype(np.float64)
+            normals = history.state.numpy(expected=np.float32)[slots, 4:7].astype(np.float64)
             data = history.data.numpy(expected=np.float32)[:, slots].T
         for vertices, w, normal, record in zip(ids, weights, normals, data):
             live: NDArray[np.int32] = vertices[(vertices >= 0) & (w != 0)]
@@ -157,51 +136,28 @@ def contact_rows(
             width = mesh_width
             if np.any(live < n) and np.any(live >= n):
                 width = (
-                    max(
-                        bodies[int(owner[v])].soft_contact_width
-                        for v in map(int, live)
-                        if v >= n
-                    )
+                    max(bodies[int(owner[v])].soft_contact_width for v in map(int, live) if v >= n)
                     or width
                 )
             local = None
             if model.analytic_collision:
-                local = {
-                    j: record[20 + 3 * j : 23 + 3 * j]
-                    for j in range(4)
-                    if record[16 + j] > 0
-                }
+                local = {j: record[20 + 3 * j : 23 + 3 * j] for j in range(4) if record[16 + j] > 0}
             if cloth_only and np.all(live >= n):
                 width = 0.0
-            add(
-                vertices,
-                w,
-                normal,
-                float(record[15]) - width,
-                tuple(map(int, live)),
-                local,
-            )
+            add(vertices, w, normal, float(record[15]) - width, tuple(map(int, live)), local)
 
     if world.plane_history is not None:
-        with allow_host_comm(
-            reason="Reconstruct contact rows for host confinement diagnostics"
-        ):
+        with allow_host_comm(reason="Reconstruct contact rows for host confinement diagnostics"):
             planes = world.plane_table.numpy(expected=np.float32).astype(np.float64)
         start = world.header[Field.collision_thickness]
-        with allow_host_comm(
-            reason="Reconstruct contact rows for host confinement diagnostics"
-        ):
-            thickness = world.scalars[start : start + world.n].numpy(
-                expected=np.float32
-            )
+        with allow_host_comm(reason="Reconstruct contact rows for host confinement diagnostics"):
+            thickness = world.scalars[start : start + world.n].numpy(expected=np.float32)
             state = (
                 world.plane_history.state.numpy(expected=np.float32)
                 if model.analytic_collision
                 else None
             )
-        with allow_host_comm(
-            reason="Reconstruct contact rows for host confinement diagnostics"
-        ):
+        with allow_host_comm(reason="Reconstruct contact rows for host confinement diagnostics"):
             plane_indices, vertex_indices = np.nonzero(
                 world.plane_history.active.numpy(expected=np.int32)
             )
@@ -213,14 +169,7 @@ def contact_rows(
             if cloth_only and v < n:
                 boundary += 0.0005
             width = 0.0 if cloth_only and v >= n else plane_width
-            add(
-                [int(v)],
-                [1.0],
-                planes[p, :3],
-                boundary - width,
-                (f"plane {p}", int(v)),
-                local,
-            )
+            add([int(v)], [1.0], planes[p, :3], boundary - width, (f"plane {p}", int(v)), local)
 
     rows: list[int] = []
     cols: list[int] = []

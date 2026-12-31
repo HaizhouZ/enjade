@@ -62,11 +62,7 @@ class BodyModel:
     mass: float
     inertia: npt.NDArray[np.float32 | np.float64]
     mode: BodyMode | str = BodyMode.DYNAMIC
-    translation: npt.NDArray[np.float32 | np.float64] | tuple[float, float, float] = (
-        0.0,
-        0.0,
-        0.0,
-    )
+    translation: npt.NDArray[np.float32 | np.float64] | tuple[float, float, float] = (0.0, 0.0, 0.0)
     quaternion: np.ndarray | tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)
     velocity: np.ndarray | tuple[float, float, float] = (0.0, 0.0, 0.0)
     angular_velocity: np.ndarray | tuple[float, float, float] = (0.0, 0.0, 0.0)
@@ -105,27 +101,20 @@ class BodyModel:
         if isinstance(self.collision_faces, int):
             self.collision_faces = CollisionFaces(self.collision_faces)
         else:
-            self.collision_faces = (
-                np.asarray(self.collision_faces, np.int32).reshape(-1).copy()
-            )
+            self.collision_faces = np.asarray(self.collision_faces, np.int32).reshape(-1).copy()
         self.validate()
 
     def validate(self):
         for part in self.collision_shapes:
             part.validate()
         if isinstance(self.collision_faces, np.ndarray) and (
-            np.any(self.collision_faces < 0)
-            or np.any(self.collision_faces >= len(self.triangles))
+            np.any(self.collision_faces < 0) or np.any(self.collision_faces >= len(self.triangles))
         ):
             raise ValueError("Collision face index out of bounds")
         if self.mode not in (BodyMode.DYNAMIC, BodyMode.KINEMATIC, BodyMode.STATIC):
             raise ValueError("Body mode must be dynamic, kinematic or static")
-        if not self.collision_shapes and (
-            bool(len(self.points)) != bool(len(self.triangles))
-        ):
-            raise ValueError(
-                "Body surface must have both points and triangles, or neither"
-            )
+        if not self.collision_shapes and (bool(len(self.points)) != bool(len(self.triangles))):
+            raise ValueError("Body surface must have both points and triangles, or neither")
         if not np.isfinite(self.mass) or self.mass <= 0:
             raise ValueError("Body mass must be finite and positive")
         if not np.isfinite(self.soft_contact_width) or self.soft_contact_width < 0:
@@ -149,9 +138,7 @@ class BodyModel:
         if any(len(set(row)) != 3 for row in self.triangles):
             raise ValueError("Repeated vertex in body triangle")
         corners = self.points[self.triangles].astype(np.float32)
-        area_vectors = np.cross(
-            corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
-        )
+        area_vectors = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
         if np.any(np.linalg.norm(area_vectors, axis=1) == 0):
             raise ValueError("Degenerate body surface triangle")
         inertia = self.inertia.astype(np.float32)
@@ -159,9 +146,7 @@ class BodyModel:
             raise ValueError("Body inertia must be symmetric")
         moments = np.linalg.eigvalsh(inertia)
         if moments[0] <= 0 or moments[-1] > moments[:2].sum() * (1 + 1e-6):
-            raise ValueError(
-                "Body inertia must be positive and satisfy triangle inequalities"
-            )
+            raise ValueError("Body inertia must be positive and satisfy triangle inequalities")
 
     @property
     def collision_shapes(self):
@@ -175,9 +160,7 @@ class BodyModel:
         return self.triangles[:0] if self.collision_shapes else self.triangles
 
     def world_points(self):
-        return (self.points @ rotation(self.quaternion).T + self.translation).astype(
-            np.float32
-        )
+        return (self.points @ rotation(self.quaternion).T + self.translation).astype(np.float32)
 
     @property
     def has_nonround_geometry(self) -> bool:
@@ -192,11 +175,7 @@ class BodyModel:
 
     @property
     def analytic_only(self):
-        return (
-            bool(self.primitives)
-            and not self.convex_parts
-            and not len(self.collision_surface)
-        )
+        return bool(self.primitives) and not self.convex_parts and not len(self.collision_surface)
 
     @property
     def slot_count(self) -> int:
@@ -239,13 +218,9 @@ class BodyModel:
         triangles = tensor(self.collision_surface, gpu.int32)
         if len(triangles):
             core_kernels().layout.mesh_init.kernel.shape_routes_mark(
-                triangles.as_cute(1),
-                mask.as_cute(0),
-                gpu.current_stream().native_handle,
+                triangles.as_cute(1), mask.as_cute(0), gpu.current_stream().native_handle
             )
-        with allow_host_comm(
-            reason="Determine packed body geometry size before allocation"
-        ):
+        with allow_host_comm(reason="Determine packed body geometry size before allocation"):
             available = int(device.scan(mask)[-1:].numpy()[0]) if len(mask) else 0
         if count > available:
             self.points = np.pad(self.points, ((0, count - available), (0, 0)))
@@ -272,9 +247,7 @@ class BodyModel:
     def rescale(self, scale: float):
         self.soft_contact_width *= scale
         self.points *= scale
-        assert isinstance(self.translation, np.ndarray) and isinstance(
-            self.velocity, np.ndarray
-        )
+        assert isinstance(self.translation, np.ndarray) and isinstance(self.velocity, np.ndarray)
         self.translation *= scale
         self.velocity *= scale
         self.inertia *= scale * scale
@@ -287,8 +260,7 @@ class BodyModel:
     def to_dict(self) -> dict[str, object]:
         with allow_host_comm(reason="Serialize body geometry into the model archive"):
             data = {
-                k: v.tolist() if isinstance(v, np.ndarray) else v
-                for k, v in asdict(self).items()
+                k: v.tolist() if isinstance(v, np.ndarray) else v for k, v in asdict(self).items()
             }
         data["convex_parts"] = [part.to_dict() for part in self.convex_parts]
         data["primitives"] = [part.to_dict() for part in self.primitives]

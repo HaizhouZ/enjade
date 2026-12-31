@@ -19,7 +19,7 @@ class SupportManifest(TypedDict):
     kernels: dict[str, Artifact]
 
 
-ARTIFACT_ABI = 7
+ARTIFACT_ABI = 8
 
 
 def artifact_path(directory: Path, entry: Artifact):
@@ -48,9 +48,7 @@ def verified_files(directory: Path, entries: Iterable[Artifact | Export]):
         if "bytes" in entry:
             metadata["bytes"] = entry["bytes"]
         first = unique.setdefault(name, metadata)
-        if first["sha256"] != entry["sha256"] or first.get("bytes") != entry.get(
-            "bytes"
-        ):
+        if first["sha256"] != entry["sha256"] or first.get("bytes") != entry.get("bytes"):
             raise RuntimeError(f"Conflicting native artifact metadata: {name}")
     return {name: artifact_path(directory, entry) for name, entry in unique.items()}
 
@@ -76,8 +74,7 @@ def validate_inventory(compiled: Manifest):
         for choices in info["variants"]
     }
     actual = {
-        (entry["operation"], json.dumps(entry["choices"]))
-        for entry in compiled["kernels"].values()
+        (entry["operation"], json.dumps(entry["choices"])) for entry in compiled["kernels"].values()
     }
     if actual != expected or len(actual) != len(compiled["kernels"]):
         raise RuntimeError("Incomplete or duplicate CuTe variants; run the full build")
@@ -90,10 +87,7 @@ def validate_inventory(compiled: Manifest):
         ):
             raise RuntimeError(f"Inconsistent native export: {symbol}")
     # Generated dispatch indexes the ordered kernel table by integer position.
-    if (
-        hashlib.sha256(generate(compiled).encode()).hexdigest()
-        != compiled["bindings"]["sha256"]
-    ):
+    if hashlib.sha256(generate(compiled).encode()).hexdigest() != compiled["bindings"]["sha256"]:
         raise RuntimeError("Native kernel order does not match generated bindings")
     expected_files = {name.replace(".", "_") + ".so" for name in compiled["modules"]}
     if {entry.get("file") for entry in compiled["kernels"].values()} != expected_files:
@@ -102,18 +96,11 @@ def validate_inventory(compiled: Manifest):
 
 
 def install(source: Path, target: Path):
-    compiled: Manifest = json.loads(
-        (source / "artifacts" / "manifest.json").read_text()
-    )
-    support: SupportManifest = json.loads(
-        (source / "pcg_artifacts" / "manifest.json").read_text()
-    )
+    compiled: Manifest = json.loads((source / "artifacts" / "manifest.json").read_text())
+    support: SupportManifest = json.loads((source / "pcg_artifacts" / "manifest.json").read_text())
     if compiled["architecture"] != support["architecture"]:
         raise RuntimeError("CuTe and CUDA targets differ")
-    if set(support["kernels"]) != {
-        "runtime",
-        "galerkin",
-    }:
+    if set(support["kernels"]) != {"runtime", "galerkin"}:
         raise RuntimeError("Incomplete native runtime library")
     bindings = validate_inventory(compiled)
     type_stub = source / "types" / "enjade" / "backend" / "aot" / "_program_types.pyi"
@@ -139,11 +126,7 @@ def install(source: Path, target: Path):
             shutil.copy2(path, destination / name)
         shutil.copy2(source / kind / "manifest.json", destination / "manifest.json")
         for stale in destination.iterdir():
-            if (
-                stale.is_file()
-                and stale.name != "manifest.json"
-                and stale.name not in paths
-            ):
+            if stale.is_file() and stale.name != "manifest.json" and stale.name not in paths:
                 stale.unlink()
     shutil.copy2(type_stub, target / "_program_types.pyi")
 

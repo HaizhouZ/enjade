@@ -8,9 +8,7 @@ from kCuteDSL.types import I32
 
 @common_kernel
 @cute.jit
-def find_column(
-    metadata: GMemReadWrite[I32], begin: Int32, end: Int32, column: Int32
-) -> Int32:
+def find_column(metadata: GMemReadWrite[I32], begin: Int32, end: Int32, column: Int32) -> Int32:
     low = cutlass.Int32(begin)
     high = cutlass.Int32(end)
     while low < high:

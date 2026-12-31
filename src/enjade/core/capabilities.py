@@ -19,11 +19,7 @@ if TYPE_CHECKING:
     from enjade.core.geometry.contact import ContactModel
     from enjade.core.layout.assembly_data import PlaneHistoryData, PlaneStateData
     from enjade.core.layout.body_model import BodyModel
-    from enjade.core.layout.contact_data import (
-        ContactHistoryData,
-        ContactSites,
-        SearchData,
-    )
+    from enjade.core.layout.contact_data import ContactHistoryData, ContactSites, SearchData
     from enjade.core.layout.data import TransitionPhase
     from enjade.core.layout.joints import JointModel
     from enjade.core.layout.primitive import Primitive
@@ -104,9 +100,7 @@ class ContactDomain(Protocol):
 
 class SearchPreparation(Protocol):
     spatial_surfaces: dict[tuple[object, ...], tuple[gpu.Tensor, gpu.Tensor]]
-    refit_levels: dict[
-        tuple[int, tuple[gpu.Tensor, ...]], tuple[gpu.Tensor, gpu.Tensor]
-    ]
+    refit_levels: dict[tuple[int, tuple[gpu.Tensor, ...]], tuple[gpu.Tensor, gpu.Tensor]]
 
 
 class SearchLayout(Protocol):
@@ -346,9 +340,7 @@ class ContactStages(Protocol):
     finish: Callable[[], object]
     response_calls: list[tuple[Callable[[], object], ...]]
 
-    def bind(
-        self, retire: Callable[..., None], *, rigid_schedule: RigidSchedule
-    ) -> None: ...
+    def bind(self, retire: Callable[..., None], *, rigid_schedule: RigidSchedule) -> None: ...
     def bind_ccd(
         self, solve: GlobalCCDSolve, record_stats: bool
     ) -> tuple[Callable[[bool], None], Callable[[], DATReport]]: ...
@@ -680,10 +672,6 @@ class SearchGuard(Protocol):
     prepared: int
 
     @overload
-    def bind_coverage(
-        self, incremental: Literal[True], limit: int
-    ) -> gpu.BoundLaunch: ...
+    def bind_coverage(self, incremental: Literal[True], limit: int) -> gpu.BoundLaunch: ...
     @overload
-    def bind_coverage(
-        self, incremental: Literal[False], limit: int
-    ) -> Callable[[], None]: ...
+    def bind_coverage(self, incremental: Literal[False], limit: int) -> Callable[[], None]: ...

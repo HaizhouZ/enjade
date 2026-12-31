@@ -110,9 +110,7 @@ def plane_bound(
                 gamma,
             )
             if b < 1.0:
-                support(
-                    i, normal, cutlass.Float32(-1.0), b, mapped, weights, delta, minimum
-                )
+                support(i, normal, cutlass.Float32(-1.0), b, mapped, weights, delta, minimum)
 
 
 @common_kernel
@@ -170,24 +168,6 @@ def mesh_bound(
             b = limit(coeff.load(8 * idx + h), cutlass.Float32(cl + cr), gamma)
             if b < 1.0:
                 if lp:
-                    support(
-                        p,
-                        normal,
-                        cutlass.Float32(-1.0),
-                        b,
-                        mapped,
-                        weights,
-                        delta,
-                        minimum,
-                    )
+                    support(p, normal, cutlass.Float32(-1.0), b, mapped, weights, delta, minimum)
                 if rq:
-                    support(
-                        q,
-                        normal,
-                        cutlass.Float32(1.0),
-                        b,
-                        mapped,
-                        weights,
-                        delta,
-                        minimum,
-                    )
+                    support(q, normal, cutlass.Float32(1.0), b, mapped, weights, delta, minimum)

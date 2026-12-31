@@ -16,9 +16,7 @@ def _contained(start: int, stop: int, base: int, size: int) -> bool:
     return 0 <= base <= start <= stop <= base + size
 
 
-def _local_span(
-    result: tuple[int, int], start: int, stop: int, base: int, size: int
-) -> bool:
+def _local_span(result: tuple[int, int], start: int, stop: int, base: int, size: int) -> bool:
     lo, hi = result
     return hi - lo == stop - start and 0 <= lo <= hi <= size and lo + base == start
 

@@ -21,12 +21,7 @@ from enjade.api.device_run import Controller, DeviceRunAlgo
 from enjade.api.world import RigidGeometryCache, RuntimeBatch, World, WorldTensor
 from enjade.backend import runtime as gpu
 from enjade.core.contracts import matches, setting_value
-from enjade.core.lifecycle import (
-    CaptureKey,
-    StepGraph,
-    StreamOrder,
-    ordered,
-)
+from enjade.core.lifecycle import CaptureKey, StepGraph, StreamOrder, ordered
 from enjade.core.state import BindingOwner, binding_change
 from enjade.execution.device_run import RunRecordingAlgo
 from enjade.execution.episode import EpisodeReset, selection
@@ -109,25 +104,17 @@ class Simulation(BindingOwner):
         if self.execution.worlds != tuple(self.worlds):
             raise RuntimeError("Execution refers to a different generation of worlds")
         for world in self.worlds:
-            if (
-                world.stream_order is not self.stream_order
-                or world.using_ccd != self.using_ccd
-            ):
+            if world.stream_order is not self.stream_order or world.using_ccd != self.using_ccd:
                 raise RuntimeError("World has a different runtime owner")
             if not world.has_solid and world.flow is None:
                 raise RuntimeError("Missing MAC domain")
         solids = [w for w in self.worlds if w.has_solid]
-        if len(self.runtime_batches) != len(solids) or len(
-            self.execution.solvers
-        ) != len(solids):
+        if len(self.runtime_batches) != len(solids) or len(self.execution.solvers) != len(solids):
             raise RuntimeError("Each solid system needs exactly one batch and solver")
         for world, batch, solver in zip(
             solids, self.runtime_batches, self.execution.solvers, strict=True
         ):
-            if (
-                batch.worlds[0] is not world
-                or solver.integration is not batch.integration
-            ):
+            if batch.worlds[0] is not world or solver.integration is not batch.integration:
                 raise RuntimeError("Solver and world must share integration state")
             if solver.pcg.inner != self.bound_options.inner:
                 raise RuntimeError("Inconsistent iteration budget")
@@ -145,11 +132,7 @@ class Simulation(BindingOwner):
         from enjade.api.model import Model
         from enjade.api.scene import SceneCfg
 
-        if (
-            isinstance(num_envs, bool)
-            or not matches(num_envs, (int, np.integer))
-            or num_envs < 1
-        ):
+        if isinstance(num_envs, bool) or not matches(num_envs, (int, np.integer)) or num_envs < 1:
             raise ValueError("num_envs must be a positive integer")
         if cfg is not None and not matches(cfg, SimulationCfg):
             raise TypeError("cfg must be a SimulationCfg")
@@ -171,9 +154,7 @@ class Simulation(BindingOwner):
         if cfg is None:
             cfg = SimulationCfg()
             if model.assets is not None and defaults is not None:
-                cfg = replace(
-                    cfg, dt=defaults.dt, sweeps=getattr(defaults, "sweeps", cfg.sweeps)
-                )
+                cfg = replace(cfg, dt=defaults.dt, sweeps=getattr(defaults, "sweeps", cfg.sweeps))
         if model.assets is not None and defaults is not None and cfg.gravity is None:
             cfg = replace(cfg, gravity=defaults.gravity)
         dt, sweeps = cfg.dt, cfg.sweeps
@@ -186,11 +167,7 @@ class Simulation(BindingOwner):
         solver_options = cfg.solver
         self._log_startup = cfg.log_startup
         interval = cfg.contact_warning_interval
-        if (
-            isinstance(interval, bool)
-            or not matches(interval, (int, np.integer))
-            or interval < 0
-        ):
+        if isinstance(interval, bool) or not matches(interval, (int, np.integer)) or interval < 0:
             raise ValueError("contact_warning_interval must be a nonnegative integer")
         self._warning_interval = int(interval)
         self._last_warning_check = 0
@@ -208,32 +185,21 @@ class Simulation(BindingOwner):
         )
         if gravity_array.shape != (3,) or not np.isfinite(gravity_array).all():
             raise ValueError("Gravity must contain three finite components")
-        gravity = (
-            float(gravity_array[0]),
-            float(gravity_array[1]),
-            float(gravity_array[2]),
-        )
+        gravity = (float(gravity_array[0]), float(gravity_array[1]), float(gravity_array[2]))
         if model.mpm is not None:
             mpm = model.mpm.settings
             if dt != mpm.dt or not np.allclose(gravity, mpm.gravity, rtol=0, atol=1e-9):
                 raise ValueError("Simulation and MPM must use the same dt and gravity")
         if model.fluid is not None:
             f = model.fluid.settings
-            if abs(dt - f.dt) > 1e-8 or not np.allclose(
-                gravity, f.gravity, rtol=0, atol=1e-9
-            ):
-                raise ValueError(
-                    "Fluid and scene must use the same time step and gravity"
-                )
+            if abs(dt - f.dt) > 1e-8 or not np.allclose(gravity, f.gravity, rtol=0, atol=1e-9):
+                raise ValueError("Fluid and scene must use the same time step and gravity")
         cache_slack = 0.001 * scale if cache_slack is None else cache_slack
         if not np.isfinite(dt) or dt <= 0:
             raise ValueError("Invalid step budget")
         if not np.isfinite(cache_slack) or cache_slack < 0 or cache_capacity < 0:
             raise ValueError("Invalid search cache settings")
-        self.cache_slack, self.cache_capacity = (
-            float(cache_slack),
-            int(cache_capacity),
-        )
+        self.cache_slack, self.cache_capacity = (float(cache_slack), int(cache_capacity))
         self._dt = float(dt)
         self._gravity = gravity
         gpu.acquire_gpu_process_lock()
@@ -246,9 +212,7 @@ class Simulation(BindingOwner):
         # Transfer a fresh compilation only after cloning it for the other worlds.
         self.worlds = [
             World(
-                _owned_model=model
-                if scene is not None and i == num_envs - 1
-                else model.clone(),
+                _owned_model=model if scene is not None and i == num_envs - 1 else model.clone(),
                 dt=self.dt,
                 gravity=gravity,
                 preparation=self.preparation,
@@ -395,9 +359,7 @@ class Simulation(BindingOwner):
                 or (np.abs(values) > np.finfo(np.float32).max).any()
                 or (col >= 3 and (values < 0).any())
             ):
-                raise ValueError(
-                    "Control values must be finite float32 and gains nonnegative"
-                )
+                raise ValueError("Control values must be finite float32 and gains nonnegative")
             fields[col] = values
         # Resolve every name before touching any control.
         joints = [world.driven_joint_id(name) for world in self.worlds]
@@ -407,10 +369,7 @@ class Simulation(BindingOwner):
 
     @ordered
     def _read_batch(
-        self,
-        arrays: list[gpu.Tensor],
-        device: Literal["cpu", "cuda"],
-        packed: bool = False,
+        self, arrays: list[gpu.Tensor], device: Literal["cpu", "cuda"], packed: bool = False
     ) -> (
         NDArray[np.float32 | np.float64]
         | gpu.Tensor
@@ -429,19 +388,13 @@ class Simulation(BindingOwner):
             values = gpu.cat(arrays)
             if device == "cuda":
                 return values, gpu.tensor(offsets)
-            with allow_host_comm(
-                reason="Export requested batched samples to CPU memory"
-            ):
+            with allow_host_comm(reason="Export requested batched samples to CPU memory"):
                 return export(values), offsets
         shape = arrays[0].shape
         if any(array.shape != shape for array in arrays):
-            raise ValueError(
-                "Batch readings require matching shapes. Read each world separately."
-            )
+            raise ValueError("Batch readings require matching shapes. Read each world separately.")
         if device == "cpu" and len(arrays) == 1:
-            with allow_host_comm(
-                reason="Export requested batched samples to CPU memory"
-            ):
+            with allow_host_comm(reason="Export requested batched samples to CPU memory"):
                 return export(arrays[0])[None]
         data = gpu.stack(arrays)
         with allow_host_comm(reason="Export requested batched samples to CPU memory"):
@@ -459,32 +412,17 @@ class Simulation(BindingOwner):
 
     @overload
     def positions(
-        self,
-        /,
-        name: str | None = None,
-        *,
-        packed: Literal[False] = False,
-        device: Literal["cuda"],
+        self, /, name: str | None = None, *, packed: Literal[False] = False, device: Literal["cuda"]
     ) -> gpu.Tensor: ...
 
     @overload
     def positions(
-        self,
-        /,
-        name: str | None = None,
-        *,
-        packed: Literal[True],
-        device: Literal["cpu"] = "cpu",
+        self, /, name: str | None = None, *, packed: Literal[True], device: Literal["cpu"] = "cpu"
     ) -> tuple[NDArray[np.float32 | np.float64], NDArray[np.int64]]: ...
 
     @overload
     def positions(
-        self,
-        /,
-        name: str | None = None,
-        *,
-        packed: Literal[True],
-        device: Literal["cuda"],
+        self, /, name: str | None = None, *, packed: Literal[True], device: Literal["cuda"]
     ) -> tuple[gpu.Tensor, gpu.Tensor]: ...
 
     @ordered
@@ -497,9 +435,7 @@ class Simulation(BindingOwner):
         device: Literal["cpu", "cuda"] = "cpu",
     ):
         """Copy a dense batch, or return (concatenated samples, environment offsets)."""
-        return self._read_batch(
-            [w.sample_tensor(name, False) for w in self.worlds], device, packed
-        )
+        return self._read_batch([w.sample_tensor(name, False) for w in self.worlds], device, packed)
 
     @overload
     def velocities(
@@ -513,32 +449,17 @@ class Simulation(BindingOwner):
 
     @overload
     def velocities(
-        self,
-        /,
-        name: str | None = None,
-        *,
-        packed: Literal[False] = False,
-        device: Literal["cuda"],
+        self, /, name: str | None = None, *, packed: Literal[False] = False, device: Literal["cuda"]
     ) -> gpu.Tensor: ...
 
     @overload
     def velocities(
-        self,
-        /,
-        name: str | None = None,
-        *,
-        packed: Literal[True],
-        device: Literal["cpu"] = "cpu",
+        self, /, name: str | None = None, *, packed: Literal[True], device: Literal["cpu"] = "cpu"
     ) -> tuple[NDArray[np.float32 | np.float64], NDArray[np.int64]]: ...
 
     @overload
     def velocities(
-        self,
-        /,
-        name: str | None = None,
-        *,
-        packed: Literal[True],
-        device: Literal["cuda"],
+        self, /, name: str | None = None, *, packed: Literal[True], device: Literal["cuda"]
     ) -> tuple[gpu.Tensor, gpu.Tensor]: ...
 
     @ordered
@@ -551,9 +472,7 @@ class Simulation(BindingOwner):
         device: Literal["cpu", "cuda"] = "cpu",
     ):
         """Copy velocities in the same layout as positions."""
-        return self._read_batch(
-            [w.sample_tensor(name, True) for w in self.worlds], device, packed
-        )
+        return self._read_batch([w.sample_tensor(name, True) for w in self.worlds], device, packed)
 
     @ordered
     def set_forces(
@@ -566,15 +485,9 @@ class Simulation(BindingOwner):
     ) -> None:
         """Broadcast, batch, or concatenate forces in selected environment order."""
         if material not in ("rod", "fem"):
-            raise ValueError(
-                "Point loads require independent FEM nodes or rod sections"
-            )
-        mask = selection(
-            self.num_envs, self.execution.batch_status.device, env_ids, None
-        )
-        with allow_host_comm(
-            reason="Select target Worlds for an explicit host force update"
-        ):
+            raise ValueError("Point loads require independent FEM nodes or rod sections")
+        mask = selection(self.num_envs, self.execution.batch_status.device, env_ids, None)
+        with allow_host_comm(reason="Select target Worlds for an explicit host force update"):
             ids = np.flatnonzero(mask.numpy() if isinstance(mask, gpu.Tensor) else mask)
         values = forces if isinstance(forces, gpu.Tensor) else np.asarray(forces)
         if packed:
@@ -584,24 +497,17 @@ class Simulation(BindingOwner):
                 if material == "rod"
                 else [w.topology.get("fem", 0) for w in selected]
             )
-            with allow_host_comm(
-                reason="Select target Worlds for an explicit host force update"
-            ):
+            with allow_host_comm(reason="Select target Worlds for an explicit host force update"):
                 offsets = np.cumsum([0, *sizes]).tolist()
             if values.shape != (offsets[-1], 3):
-                raise ValueError(
-                    "Packed forces must match the current selected topology"
-                )
+                raise ValueError("Packed forces must match the current selected topology")
             rows = (values[a:b] for a, b in pairwise(offsets))
         else:
             if values.ndim == 3 and len(values) != len(ids):
                 raise ValueError("Expected one force array per selected environment")
             rows = (values[i] if values.ndim == 3 else values for i in range(len(ids)))
         # Validate every world before changing loads in any world.
-        loads = [
-            self.worlds[i].prepare_forces(f, material)
-            for i, f in zip(ids, rows, strict=True)
-        ]
+        loads = [self.worlds[i].prepare_forces(f, material) for i, f in zip(ids, rows, strict=True)]
         for i, load in zip(ids, loads, strict=True):
             self.worlds[i].apply_forces(*load)
 
@@ -633,9 +539,7 @@ class Simulation(BindingOwner):
         The last axis holds xyz and a wxyz quaternion for rigid coordinates,
         or xyz and a column-major 3-by-3 matrix for affine coordinates.
         """
-        return self._read_batch(
-            [w.body_pose[w.model.body_id(name)] for w in self.worlds], device
-        )
+        return self._read_batch([w.body_pose[w.model.body_id(name)] for w in self.worlds], device)
 
     @property
     def solver_options(self) -> SolverSettings:
@@ -649,9 +553,7 @@ class Simulation(BindingOwner):
         requested = replace(options)
         effective = self._effective_settings(requested)
         if self.graph is not None or self.device_run is not None or self.time != 0:
-            raise ValueError(
-                "Change solver settings before stepping or capturing a graph"
-            )
+            raise ValueError("Change solver settings before stepping or capturing a graph")
         if self.pcg_options is not None and all(
             replace(bound, inner=effective.inner) == world_settings(w, effective)
             for w, bound in self.execution.settings.items()
@@ -674,9 +576,7 @@ class Simulation(BindingOwner):
             self.requested_pcg_options.bind_owner(self)
         else:
             for name in SolverSettings.__slots__:
-                object.__setattr__(
-                    self.requested_pcg_options, name, getattr(requested, name)
-                )
+                object.__setattr__(self.requested_pcg_options, name, getattr(requested, name))
 
     def _effective_settings(self, requested: SolverSettings):
         return effective_settings(self.worlds, requested)
@@ -727,9 +627,7 @@ class Simulation(BindingOwner):
     def set_coarse_correction(self, enabled: bool | str):
         """Toggle the configured coarse correction while preserving recorded frames."""
         if self.graph is not None:
-            raise ValueError(
-                "Change coarse correction before enable_graph or use capture_run"
-            )
+            raise ValueError("Change coarse correction before enable_graph or use capture_run")
         if self.pcg_options is None or not self.pcg_options.coarse_modes:
             raise ValueError("Set coarse_modes before toggling coarse correction")
         setting_value(enabled, (bool, np.bool_), "Coarse correction requires a boolean")
@@ -750,9 +648,7 @@ class Simulation(BindingOwner):
             raise ValueError("DAT reporting requires hybrid DAT")
         return report()
 
-    def publish_frame(
-        self, frame: int, clocks: Sequence[int] | NDArray[np.integer] | None = None
-    ):
+    def publish_frame(self, frame: int, clocks: Sequence[int] | NDArray[np.integer] | None = None):
         """Publish a captured step count, including independently clocked particles."""
         self.time = frame * self.dt
         for i, world in enumerate(self.worlds):
@@ -785,10 +681,7 @@ class Simulation(BindingOwner):
         self._last_warning_check = 0
 
     def check_confinement(self, frame: int):
-        if (
-            not self._warning_interval
-            or frame - self._last_warning_check < self._warning_interval
-        ):
+        if not self._warning_interval or frame - self._last_warning_check < self._warning_interval:
             return
         from enjade.interactions.contact.confinement import ConfinementMonitor
 
@@ -806,9 +699,7 @@ class Simulation(BindingOwner):
         if self._confinement is None:
             self._confinement = ConfinementMonitor()
         for index, world in enumerate(self.worlds):
-            self._confinement.check(
-                index, world, self.solver_options.cloth_only_fb_offset
-            )
+            self._confinement.check(index, world, self.solver_options.cloth_only_fb_offset)
 
     def raise_status(self, status: np.int32):
         for mask, error, message in (
@@ -830,11 +721,7 @@ class Simulation(BindingOwner):
                 RuntimeError,
                 "Contact/candidate capacity overflow; result invalid. Increase capacity and reset.",
             ),
-            (
-                16,
-                RuntimeError,
-                "Local PCG diagnostic failure; dual-state step rejected",
-            ),
+            (16, RuntimeError, "Local PCG diagnostic failure; dual-state step rejected"),
             (2, FloatingPointError, "Nonfinite dynamic state; result invalid"),
         ):
             if status & mask:
@@ -859,16 +746,12 @@ class Simulation(BindingOwner):
             self.execution.batch_status[:, 2:].zero_()
         # StepGraph acquires the caller's writes before replay. For one world
         # the synchronous status copy can join directly on the capture stream.
-        with (
-            gpu.stream(graph.stream) if graph is not None and single else nullcontext()
-        ):
+        with gpu.stream(graph.stream) if graph is not None and single else nullcontext():
             if graph is None:
                 self._advance()
             else:
                 graph.replay()
-            with allow_host_comm(
-                reason="Report step failure on synchronous host return"
-            ):
+            with allow_host_comm(reason="Report step failure on synchronous host return"):
                 statuses = self.execution.batch_status.numpy()[:, 2]
         self.stream_order.stream = caller
         for status in statuses:
@@ -891,11 +774,7 @@ class Simulation(BindingOwner):
         }
 
     def capture_run(
-        self,
-        *,
-        controller: Controller | None = None,
-        record: int = 0,
-        joint_io: str | None = None,
+        self, *, controller: Controller | None = None, record: int = 0, joint_io: str | None = None
     ) -> DeviceRunAlgo:
         """Capture the device loop with the clock required by the controller.
 
@@ -906,9 +785,7 @@ class Simulation(BindingOwner):
         run.joint_io.qpos, qvel and writable action via DLPack. Configure gains
         before capture. Reset restores captured controls. Rebind after rebuilding.
         """
-        run = DeviceRunAlgo(
-            self, controller=controller, record=record, joint_io=joint_io
-        )
+        run = DeviceRunAlgo(self, controller=controller, record=record, joint_io=joint_io)
         with binding_change(self, run):
             self._capture = run
         return run
@@ -941,21 +818,14 @@ class Simulation(BindingOwner):
             span = self.execution.capture_span if concurrent else 1
             if span > 1:
                 frames = tuple(
-                    partial(
-                        self.execution.dispatch,
-                        frames[i : i + span],
-                        concurrent=concurrent,
-                    )
+                    partial(self.execution.dispatch, frames[i : i + span], concurrent=concurrent)
                     for i in range(0, len(frames), span)
                 )
             if previous is not None and previous.span != span:
                 previous = None
             graph.span = span
             graph.capture_frames(
-                frames,
-                concurrent,
-                previous,
-                edited // span if edited is not None else None,
+                frames, concurrent, previous, edited // span if edited is not None else None
             )
         else:
 
@@ -988,9 +858,7 @@ class Simulation(BindingOwner):
                 run.reset(env_ids, mask=mask)
                 return
             run.settle()
-        selected = selection(
-            self.num_envs, self.execution.batch_status.device, env_ids, mask
-        )
+        selected = selection(self.num_envs, self.execution.batch_status.device, env_ids, mask)
         # Preserve the original CUDA mask for the kernel. Only synchronous
         # worlds publish their Python frame counters here.
         mask = selected
@@ -1001,9 +869,7 @@ class Simulation(BindingOwner):
                 selected = selected.numpy() != 0
         if not selected.any():
             return
-        with allow_host_comm(
-            reason="Validate selected worlds for host reset and error recovery"
-        ):
+        with allow_host_comm(reason="Validate selected worlds for host reset and error recovery"):
             unresolved_failure = (
                 not full
                 and self.failed
@@ -1013,17 +879,10 @@ class Simulation(BindingOwner):
             raise RuntimeError("Include all failed worlds in the reset")
         graph = self.graph if run is None else run.step_graph
         stale = isinstance(graph, StepGraph) and graph.key != CaptureKey.record(self)
-        with allow_host_comm(
-            reason="Validate selected worlds for host reset and error recovery"
-        ):
+        with allow_host_comm(reason="Validate selected worlds for host reset and error recovery"):
             ids = np.flatnonzero(selected).tolist()
-        changes = (
-            bindings.material_edits(self, selected) if self.materials_changed() else []
-        )
-        if (
-            not matches(self.cache_capacity, (int, np.integer))
-            or self.cache_capacity < 0
-        ):
+        changes = bindings.material_edits(self, selected) if self.materials_changed() else []
+        if not matches(self.cache_capacity, (int, np.integer)) or self.cache_capacity < 0:
             raise ValueError("Invalid search cache capacity")
         resized = [i for i in ids if self._capacity_changed(i)]
         # A reset publishes all changed worlds together. Keep their previous
@@ -1038,9 +897,7 @@ class Simulation(BindingOwner):
                         w.cache_capacity = self.cache_capacity
                         if self._contact_limit(w) != w.cap:
                             w.bind_contact_inputs(w.initial[0])
-                        elif (
-                            self.cache_capacity or w.default_candidates
-                        ) != w.candidate_capacity:
+                        elif (self.cache_capacity or w.default_candidates) != w.candidate_capacity:
                             w.bind_candidates(w.integers)
             edited = bindings.refresh_materials(self, changes) if changes else []
             edited.extend(resized)
@@ -1064,10 +921,7 @@ class Simulation(BindingOwner):
             world.cache_capacity = self.cache_capacity
             world.reset_frame()
         self.failed = False
-        if (
-            isinstance(graph, StepGraph)
-            and graph.key.revisions != self.assembled_revisions
-        ):
+        if isinstance(graph, StepGraph) and graph.key.revisions != self.assembled_revisions:
             graph.key = CaptureKey.record(self)
 
     @staticmethod
@@ -1075,9 +929,7 @@ class Simulation(BindingOwner):
         from enjade.api.model import contact_capacity
 
         assert world.contact_dofs is not None
-        return world.model.contact.capacity or contact_capacity(
-            world.contact_dofs, 1024, 8
-        )
+        return world.model.contact.capacity or contact_capacity(world.contact_dofs, 1024, 8)
 
     def _capacity_changed(self, index: int):
         world = self.worlds[index]

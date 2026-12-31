@@ -136,9 +136,7 @@ class PrimalAlgebra(KernelComponent[PrimalSpec]):
                 indices[lane // 32] = index
         cute.arch.sync_threads()
         if tid < 32:
-            ratio, rate, index = self.warp_ratio(
-                steps[tid], rates[tid], indices[tid], tid
-            )
+            ratio, rate, index = self.warp_ratio(steps[tid], rates[tid], indices[tid], tid)
             if tid == 0:
                 step[0] = ratio
                 selected[3] = index
@@ -211,13 +209,9 @@ class PrimalAlgebra(KernelComponent[PrimalSpec]):
         tid = cute.arch.thread_idx()[0]
         rows = cutlass.Int32(Rows.load(w))
         allowance = 8e-07 * cutlass.Float32(
-            integration_scalars.load(
-                (w, cutlass.Int32(candidates_I.load((w, Field.length_scale))))
-            )
+            integration_scalars.load((w, cutlass.Int32(candidates_I.load((w, Field.length_scale)))))
         )
-        gamma = (
-            (nq + 1) * 5.960464477539063e-08 / (1 - (nq + 1) * 5.960464477539063e-08)
-        )
+        gamma = (nq + 1) * 5.960464477539063e-08 / (1 - (nq + 1) * 5.960464477539063e-08)
         inverse = scratch.inverse
         basis_rows = scratch.basis_rows
         active = scratch.active
@@ -327,17 +321,12 @@ class PrimalAlgebra(KernelComponent[PrimalSpec]):
                             transformed[j] = -inverse[selected[4], j]
                             direction[j] = inverse[j, row]
                         cute.arch.sync_threads()
-                        i, j = (
-                            cute.arch.thread_idx()[0] // 32,
-                            cute.arch.thread_idx()[0] % 32,
-                        )
+                        i, j = (cute.arch.thread_idx()[0] // 32, cute.arch.thread_idx()[0] % 32)
                         if i < nq and j < nq:
                             if j == row:
                                 inverse[i, j] = direction[i] / transformed[row]
                             else:
-                                inverse[i, j] -= (
-                                    direction[i] * transformed[j] / transformed[row]
-                                )
+                                inverse[i, j] -= direction[i] * transformed[j] / transformed[row]
                         if tid == 0:
                             active[row] = rows + nq + selected[4]
                         cute.arch.sync_threads()
@@ -378,10 +367,7 @@ class PrimalAlgebra(KernelComponent[PrimalSpec]):
                 tie = cutlass.Int32(row_id if score == pivot_score else 2147483647)
                 chosen = cute.arch.warp_redux_sync(tie, "min")
                 pivot_column = cute.arch.warp_redux_sync(
-                    cutlass.Int32(
-                        tid if score == pivot_score and row_id == chosen else 32
-                    ),
-                    "min",
+                    cutlass.Int32(tid if score == pivot_score and row_id == chosen else 32), "min"
                 )
             cute.arch.sync_threads()
             if tid == 0:
@@ -390,22 +376,16 @@ class PrimalAlgebra(KernelComponent[PrimalSpec]):
                     selected[0] = 1
             cute.arch.sync_threads()
             if selected[0] == 0:
-                for j in cutlass.range(
-                    cute.arch.thread_idx()[0], nq, cute.arch.block_dim()[0]
-                ):
+                for j in cutlass.range(cute.arch.thread_idx()[0], nq, cute.arch.block_dim()[0]):
                     direction[j] = -inverse[j, selected[2]]
                 cute.arch.sync_warp()
-                for row in cutlass.range(
-                    cute.arch.thread_idx()[0], nq, cute.arch.block_dim()[0]
-                ):
+                for row in cutlass.range(cute.arch.thread_idx()[0], nq, cute.arch.block_dim()[0]):
                     acc = -cutlass.Float32(row == selected[2])
                     for j in cutlass.range(nq):
                         acc = cute.math.fma(-basis_rows[row, j], direction[j], acc)
                     transformed[row] = acc
                 cute.arch.sync_warp()
-                for j in cutlass.range(
-                    cute.arch.thread_idx()[0], nq, cute.arch.block_dim()[0]
-                ):
+                for j in cutlass.range(cute.arch.thread_idx()[0], nq, cute.arch.block_dim()[0]):
                     acc = direction[j]
                     for row in cutlass.range(nq):
                         acc = cute.math.fma(inverse[j, row], transformed[row], acc)
@@ -423,9 +403,7 @@ class PrimalAlgebra(KernelComponent[PrimalSpec]):
                     reduction[lane] = cutlass.Float32(float("inf"))
                     candidate[0] = 2147483647
                     candidate_rate[0] = cutlass.Float32(0)
-                    for tile in cutlass.range(
-                        cute.ceil_div(rows + 2 * nq, BLOCK_THREADS)
-                    ):
+                    for tile in cutlass.range(cute.ceil_div(rows + 2 * nq, BLOCK_THREADS)):
                         index = tile * BLOCK_THREADS + lane
                         constraint = index
                         eligible = cutlass.Boolean(index < rows + 2 * nq)
@@ -445,14 +423,10 @@ class PrimalAlgebra(KernelComponent[PrimalSpec]):
                                     coefficient = self.row_coefficient(
                                         Local, SoftId, constraint, j, rows, nq, w
                                     )
-                                    slack = cute.math.fma(
-                                        -coefficient, updated[j], slack
-                                    )
+                                    slack = cute.math.fma(-coefficient, updated[j], slack)
                                     magnitude += abs(coefficient * updated[j])
                                     row_norm += abs(coefficient)
-                                    rate = cute.math.fma(
-                                        coefficient, direction[j], rate
-                                    )
+                                    rate = cute.math.fma(coefficient, direction[j], rate)
                                 if slack <= 0:
                                     high = cutlass.Float32(budget.load((w, constraint)))
                                     correction = cutlass.Float32(0)
@@ -467,16 +441,11 @@ class PrimalAlgebra(KernelComponent[PrimalSpec]):
                                         total = cute.math.add(high, product)
                                         z = cute.math.add(total, -high)
                                         addition_error = cute.math.add(
-                                            cute.math.add(
-                                                high, -cute.math.add(total, -z)
-                                            ),
+                                            cute.math.add(high, -cute.math.add(total, -z)),
                                             cute.math.add(product, -z),
                                         )
                                         correction = cute.math.add(
-                                            correction,
-                                            cute.math.add(
-                                                product_error, addition_error
-                                            ),
+                                            correction, cute.math.add(product_error, addition_error)
                                         )
                                         high = total
                                     slack = cute.math.add(high, correction)
@@ -491,8 +460,7 @@ class PrimalAlgebra(KernelComponent[PrimalSpec]):
                             if constraint < rows:
                                 tolerance = max(
                                     tolerance,
-                                    allowance
-                                    * cutlass.Float32(Scale.load((w, constraint, 0))),
+                                    allowance * cutlass.Float32(Scale.load((w, constraint, 0))),
                                 )
                             if slack < -tolerance:
                                 scratch.or_counts(cutlass.Int32(2))
@@ -502,10 +470,7 @@ class PrimalAlgebra(KernelComponent[PrimalSpec]):
                                     ratio == reduction[lane]
                                     and (
                                         rate > candidate_rate[0]
-                                        or (
-                                            rate == candidate_rate[0]
-                                            and constraint < candidate[0]
-                                        )
+                                        or (rate == candidate_rate[0] and constraint < candidate[0])
                                     )
                                 ):
                                     reduction[lane] = ratio
@@ -513,35 +478,22 @@ class PrimalAlgebra(KernelComponent[PrimalSpec]):
                                     candidate[0] = constraint
                     candidate_step[0] = reduction[lane]
                 self.select_ratio(
-                    candidate_step,
-                    candidate_rate,
-                    candidate,
-                    step,
-                    selected,
-                    counts,
-                    scratch,
+                    candidate_step, candidate_rate, candidate, step, selected, counts, scratch
                 )
                 if counts[3] == 0:
-                    for j in cutlass.range(
-                        cute.arch.thread_idx()[0], nq, cute.arch.block_dim()[0]
-                    ):
+                    for j in cutlass.range(cute.arch.thread_idx()[0], nq, cute.arch.block_dim()[0]):
                         basis_rows[selected[2], j] = self.row_coefficient(
                             Local, SoftId, selected[3], j, rows, nq, w
                         )
                     cute.arch.sync_warp()
-                    for j in cutlass.range(
-                        cute.arch.thread_idx()[0], nq, cute.arch.block_dim()[0]
-                    ):
+                    for j in cutlass.range(cute.arch.thread_idx()[0], nq, cute.arch.block_dim()[0]):
                         acc = cutlass.Float32(0)
                         for i in cutlass.range(nq):
                             acc += basis_rows[selected[2], i] * inverse[i, j]
                         transformed[j] = acc
                         updated[j] = cute.math.fma(step[0], direction[j], updated[j])
                     cute.arch.sync_threads()
-                    i, j = (
-                        cute.arch.thread_idx()[0] // 32,
-                        cute.arch.thread_idx()[0] % 32,
-                    )
+                    i, j = (cute.arch.thread_idx()[0] // 32, cute.arch.thread_idx()[0] % 32)
                     if i < nq and j < nq:
                         if j == selected[2]:
                             inverse[i, j] = -direction[i] / transformed[selected[2]]
@@ -556,9 +508,7 @@ class PrimalAlgebra(KernelComponent[PrimalSpec]):
                     cute.arch.sync_threads()
                     self.restore_bound_rows(inverse, basis_rows, active, rows, nq)
                     cute.arch.sync_threads()
-                    for i in cutlass.range(
-                        cute.arch.thread_idx()[0], nq, cute.arch.block_dim()[0]
-                    ):
+                    for i in cutlass.range(cute.arch.thread_idx()[0], nq, cute.arch.block_dim()[0]):
                         if updated[i] < previous[i] - gamma or updated[i] > 1 + gamma:
                             scratch.or_counts(cutlass.Int32(16))
                         updated[i] = min(1.0, max(previous[i], updated[i]))
@@ -621,9 +571,7 @@ class PrimalAlgebra(KernelComponent[PrimalSpec]):
                         inverse[i, tid] = result[i]
             cute.arch.sync_threads()
         if save_basis and full_motion[0] == 0:
-            for j in cutlass.range(
-                cute.arch.thread_idx()[0], nq, cute.arch.block_dim()[0]
-            ):
+            for j in cutlass.range(cute.arch.thread_idx()[0], nq, cute.arch.block_dim()[0]):
                 Basis.store(active[j], (w, j))
                 if active[j] < rows:
                     BasisBudget.store(budget.load((w, active[j])), (w, j))

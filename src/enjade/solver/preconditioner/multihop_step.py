@@ -30,11 +30,7 @@ PAIRED_LAYOUT = (6, 7)  # body width, forward factor width including the diagona
 
 class Multihop:
     def __init__(
-        self,
-        pcg: MultihopInput,
-        radius: int,
-        neighbors: int = 6,
-        budget: MeshBudget | None = None,
+        self, pcg: MultihopInput, radius: int, neighbors: int = 6, budget: MeshBudget | None = None
     ) -> None:
         if budget is None:
             from enjade.core.budget import MeshBudget
@@ -56,9 +52,7 @@ class Multihop:
         # Share 128-slot hash rows between setup phases. Compact rows
         # encode 15-bit IDs alongside the rounded edge priority.
         compact = neighbors == 6 and radius == 3 and n <= 32768
-        self.workspace = gpu.empty(
-            n * (267 + (32 if compact else 128)), dtype=gpu.int32
-        )
+        self.workspace = gpu.empty(n * (267 + (32 if compact else 128)), dtype=gpu.int32)
         keys = self.workspace[: 128 * n]
         refs = self.workspace[128 * n : 256 * n]
         diag = self.workspace[256 * n : 267 * n].view("float32")
@@ -70,9 +64,7 @@ class Multihop:
         index, values = self.index.cute_flat, self.values.cute_flat
         soft, stride, depth = map(cutlass.Int32, (a.solver_soft, a.body_dofs, radius))
         self.unpack = gpu.BoundLaunch.from_arguments(
-            kernels.solver_multihop_unpack(
-                self.width, compact, radius == 3 and self.width == 7
-            ),
+            kernels.solver_multihop_unpack(self.width, compact, radius == 3 and self.width == 7),
             lambda: (
                 a.rows.cute_flat,
                 a.metadata.cute_flat,
@@ -88,14 +80,7 @@ class Multihop:
         )
         self.factor = gpu.BoundLaunch.from_arguments(
             kernels.solver_multihop_factor(*options),
-            lambda: (
-                *matrix,
-                a.coefficients.cute_flat,
-                index,
-                values,
-                depth,
-                *shape,
-            ),
+            lambda: (*matrix, a.coefficients.cute_flat, index, values, depth, *shape),
         )
         self.sort_reverse = gpu.BoundLaunch(
             solver_kernels().preconditioner.multihop_sort.kernel.solver_multihop_sort_reverse,

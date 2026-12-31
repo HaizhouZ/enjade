@@ -91,9 +91,7 @@ class ContactRecoveryAlgo:
             world = contact.search_pages.world
             limit = world.response_grid or max(8, 128 // state.status.shape[0])
             recovery_jobs = min((history.rows.shape[1] + 127) // 128, limit)
-            calls.append(
-                gpu.BoundLaunch.from_arguments(native.mesh(dofs, analytic), mesh_args)
-            )
+            calls.append(gpu.BoundLaunch.from_arguments(native.mesh(dofs, analytic), mesh_args))
         self.mesh_calls = tuple(calls)
         if contact.plane_count:
             planes = native.planes(dofs, analytic, contact.search_pages.world.cloth_fb)
@@ -192,23 +190,13 @@ class ContactAlgo(Interaction):
         self.predictor = gpu.empty(
             (data.worlds, 8, w.cap) if pdas and self.mesh_contacts else (1, 1, 1)
         )
-        self.predictor_flags = (
-            self.predictor[:, 7, :] if self.predictor.shape[1] == 8 else None
-        )
-        self.plane_flags = (
-            plane_data.state[:, :, 11, 0] if pdas and self.plane_count else None
-        )
-        self.inputs = w.scratch(
-            "contact_inputs", (data.worlds, w.cap, 20), sparse=w.cap >= 1 << 18
-        )
+        self.predictor_flags = self.predictor[:, 7, :] if self.predictor.shape[1] == 8 else None
+        self.plane_flags = plane_data.state[:, :, 11, 0] if pdas and self.plane_count else None
+        self.inputs = w.scratch("contact_inputs", (data.worlds, w.cap, 20), sparse=w.cap >= 1 << 18)
         self.compliance = gpu.zeros((self.search_pages.worlds, w.cap), device="cuda")
-        self.tangent_compliance = gpu.zeros(
-            (self.search_pages.worlds, w.cap, 2), device="cuda"
-        )
+        self.tangent_compliance = gpu.zeros((self.search_pages.worlds, w.cap, 2), device="cuda")
 
-    def bind(
-        self, retire: Callable[[], object], *, rigid_schedule: RigidSchedule
-    ) -> None:
+    def bind(self, retire: Callable[[], object], *, rigid_schedule: RigidSchedule) -> None:
         w, worlds = self.search_pages.world, self.search_pages.worlds
         operators = contact_kernels()
 
@@ -268,15 +256,9 @@ class ContactAlgo(Interaction):
             )
 
         self.finish = bind_fields(
-            proxy(self),
-            contact_kernels().reset.kernel.finish,
-            (birth_jobs,),
-            disabled=disabled,
+            proxy(self), contact_kernels().reset.kernel.finish, (birth_jobs,), disabled=disabled
         )
-        if (
-            self.plane_data.compliance is None
-            or self.plane_data.tangent_compliance is None
-        ):
+        if self.plane_data.compliance is None or self.plane_data.tangent_compliance is None:
             raise ValueError("Plane response requires compliance buffers")
         if assembly.is_mpm:
             mpm_grid = assembly.mpm_grid
@@ -287,11 +269,9 @@ class ContactAlgo(Interaction):
         if ContactModel.PLANE in w.contact_models:
             calls += (
                 bind(
-                    (
-                        response.evaluate_mpm_planes
-                        if assembly.is_mpm
-                        else response.evaluate_planes
-                    )(dofs, analytic)
+                    (response.evaluate_mpm_planes if assembly.is_mpm else response.evaluate_planes)(
+                        dofs, analytic
+                    )
                 ),
             )
         self.plane_calls = calls
@@ -299,17 +279,13 @@ class ContactAlgo(Interaction):
 
             def mesh(jobs: int) -> Callable[[], None]:
                 return bind(
-                    (
-                        response.evaluate_mpm_mesh
-                        if assembly.is_mpm
-                        else response.evaluate_mesh
-                    )(dofs, analytic),
+                    (response.evaluate_mpm_mesh if assembly.is_mpm else response.evaluate_mesh)(
+                        dofs, analytic
+                    ),
                     jobs,
                 )
 
-            calls += (
-                gpu.by_contact_count(self.integration.status, mesh, limit, grid=grid),
-            )
+            calls += (gpu.by_contact_count(self.integration.status, mesh, limit, grid=grid),)
         # Keep per-phase lookup for callers that replace the first response.
         self.response_calls = [calls, calls]
         if not self.mesh_contacts:
@@ -320,17 +296,8 @@ class ContactAlgo(Interaction):
         if rigid_schedule.flat_pairs and not w.cloth_fb:
             self.geometry_calls = [
                 (
-                    bind(
-                        operators.response_ops.kernel.round_history(
-                            analytic, geometry[2]
-                        ),
-                        first,
-                    ),
-                    bind(
-                        operators.response_ops.kernel.response_geometry(*geometry),
-                        limit,
-                        first,
-                    ),
+                    bind(operators.response_ops.kernel.round_history(analytic, geometry[2]), first),
+                    bind(operators.response_ops.kernel.response_geometry(*geometry), limit, first),
                 )
                 for first in (0, 1)
             ]
@@ -346,35 +313,25 @@ class ContactAlgo(Interaction):
                 gpu.by_contact_count(
                     self.history.control,
                     lambda jobs, first=first: bind(
-                        operators.response_ops.kernel.persistent_geometry(*geometry),
-                        jobs,
-                        first,
+                        operators.response_ops.kernel.persistent_geometry(*geometry), jobs, first
                     ),
                     history_jobs,
                     grid=grid,
                 ),
-                bind(
-                    operators.response_ops.kernel.response_geometry(*geometry),
-                    limit,
-                    first,
-                ),
+                bind(operators.response_ops.kernel.response_geometry(*geometry), limit, first),
             )
             for first in (0, 1)
         ]
         self.publication_calls = [
             (
                 bind(
-                    operators.publication_ops.kernel.response_publish_fused(
-                        analytic, w.cloth_fb
-                    ),
+                    operators.publication_ops.kernel.response_publish_fused(analytic, w.cloth_fb),
                     publish_jobs,
                     first,
                 ),
                 retire,
                 bind(
-                    operators.publication_ops.kernel.response_birth(
-                        analytic, w.cloth_fb
-                    ),
+                    operators.publication_ops.kernel.response_birth(analytic, w.cloth_fb),
                     birth_jobs,
                     first,
                 ),
@@ -443,20 +400,14 @@ class TreeBuildAlgo:
 
 class QueryPlanAlgo:
     def __init__(
-        self,
-        data: SearchData[gpu.Tensor],
-        index: int,
-        *,
-        integration: IntegrationData[gpu.Tensor],
+        self, data: SearchData[gpu.Tensor], index: int, *, integration: IntegrationData[gpu.Tensor]
     ) -> None:
         from enjade.core.prepare import order
 
         world = data.world
         kind, nodes, lengths = world.tree_specs[index]
         count = world.n if kind == 0 else len(world.model.collision_surfaces()[1])
-        self.result = gpu.empty(
-            (data.worlds, count + (8 if kind == 0 else 2), 2), dtype=gpu.int32
-        )
+        self.result = gpu.empty((data.worlds, count + (8 if kind == 0 else 2), 2), dtype=gpu.int32)
         trees = data.trees[index][0].view(data.worlds, nodes, 4)
         leaves = data.trees[index][1][0].view(data.worlds, lengths[0])
         kernels = contact_kernels().bvh.kernel
@@ -476,9 +427,7 @@ class QueryPlanAlgo:
                     rank.as_cute(),
                     stream,
                 )
-                kernels.query_extent(
-                    integers.as_cute(), rest.as_cute(), extent.as_cute(), stream
-                )
+                kernels.query_extent(integers.as_cute(), rest.as_cute(), extent.as_cute(), stream)
                 kernels.query_keys(
                     integers.as_cute(),
                     rest.as_cute(),

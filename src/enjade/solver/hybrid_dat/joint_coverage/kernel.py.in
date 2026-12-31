@@ -1,0 +1,126 @@
+"""Compute conservative affine joint swept coverage."""
+
+from cutlass.cute import Int32
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, aot_kernel
+from kCuteDSL.core import CuteKernel, GMemRead, GMemWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, I32, CuteStreamLike, CuteTensorLike
+
+from enjade.backend.device.spec import DYNAMIC_1D, DYNAMIC_2D, DYNAMIC_3D, ROW_MAJOR
+from enjade.backend.math.common import nextafter
+from enjade.backend.views.common import local_arrays
+from enjade.core.fields.spec import Field
+from enjade.solver.hybrid_dat.joint_coverage.spec import CoverageSpec
+
+
+@aot_kernel("model_joint_block_coverage")
+class JointCoverageKernel(CuteKernel[CoverageSpec]):
+    default_spec = CoverageSpec
+
+    aot_name = "model_joint_block_coverage"
+
+    def launch_config(self, worlds: int, vertices: int) -> LaunchConfig:
+        assert worlds > 0 and vertices > 0
+        return LaunchConfig(grid=((vertices + 127) // 128, worlds, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        motion: Read("float32", DYNAMIC_3D),
+        columns: Read("int32", DYNAMIC_1D),
+        integration_displacement: Read("float32", DYNAMIC_3D),
+        integration_integers: Read("int32", DYNAMIC_2D),
+        rigid_curve: Write("float32", DYNAMIC_3D),
+        rigid_points: Read("float32", DYNAMIC_3D),
+        search_data_coverage: Write("float32", DYNAMIC_3D),
+        stream: CuteStreamLike,
+    ) -> None:
+        worlds = cute.size(integration_displacement, mode=[0])
+        vertices = cute.size(integration_displacement, mode=[1])
+        self.kernel(*operands, vertices).launch(
+            grid=(cute.ceil_div(vertices, 128), worlds, 1), block=(128, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        motion: GMemRead[F32],
+        columns: GMemRead[I32],
+        integration_displacement: GMemRead[F32],
+        integration_integers: GMemRead[I32],
+        rigid_curve: GMemWrite[F32],
+        rigid_points: GMemRead[F32],
+        search_data_coverage: GMemWrite[F32],
+        vertices: Int32,
+    ) -> None:
+        _block, w = cute.arch.block_idx()[0:2]
+        vertex = _block * 128 + cute.arch.thread_idx()[0]
+        if vertex < vertices:
+            owner = cutlass.Int32(
+                integration_integers.load(
+                    (w, cutlass.Int32(integration_integers.load((w, Field.vertex_body))) + vertex)
+                )
+            )
+            low, high, full = local_arrays(3)
+            for k in cutlass.range_constexpr(3):
+                low[k], high[k], full[k] = (0.0, 0.0, 0.0)
+            if owner >= 0:
+                point = vertex - cutlass.Int32(
+                    integration_integers.load((w, Field.soft_vertex_count))
+                )
+                column = columns.load(owner)
+                if column >= 0:
+                    for k in cutlass.range_constexpr(3):
+                        value = cutlass.Float32(motion.load((w, owner, k)))
+                        lower = cutlass.Float32(value)
+                        upper = cutlass.Float32(value)
+                        for j in cutlass.range_constexpr(3):
+                            coefficient = cutlass.Float32(
+                                cutlass.Float32(motion.load((w, owner, 3 + 3 * j + k)))
+                            )
+                            coordinate = cutlass.Float32(
+                                cutlass.Float32(rigid_points.load((point, j, w)))
+                            )
+                            lower = cute.math.fma(
+                                coefficient, coordinate, lower, rounding=cute.math.RoundingMode.DOWN
+                            )
+                            upper = cute.math.fma(
+                                coefficient, coordinate, upper, rounding=cute.math.RoundingMode.UP
+                            )
+                            value += coefficient * coordinate
+                        low[k] = cute.math.add(
+                            low[k], min(lower, 0.0), rounding=cute.math.RoundingMode.DOWN
+                        )
+                        high[k] = cute.math.add(
+                            high[k], max(upper, 0.0), rounding=cute.math.RoundingMode.UP
+                        )
+                        full[k] += value
+            padding = cutlass.Float32(0.0)
+            radius2 = cutlass.Float32(0.0)
+            for k in cutlass.range_constexpr(3):
+                chord = cutlass.Float32(integration_displacement.load((w, vertex, k)))
+                if owner >= 0:
+                    padding = max(
+                        padding,
+                        max(
+                            cute.math.add(
+                                min(chord, 0.0), -low[k], rounding=cute.math.RoundingMode.UP
+                            ),
+                            cute.math.add(
+                                high[k], -max(chord, 0.0), rounding=cute.math.RoundingMode.UP
+                            ),
+                        ),
+                    )
+                    radius = max(abs(low[k]), abs(high[k]))
+                    radius2 = cute.math.fma(
+                        radius, radius, radius2, rounding=cute.math.RoundingMode.UP
+                    )
+                else:
+                    radius2 += chord * chord
+                rigid_curve.store(full[k] if owner >= 0 else chord, (w, vertex, k))
+                search_data_coverage.store(chord, (w, vertex, k))
+            rigid_curve.store(0.0, (w, vertex, 3))
+            radius_bound = nextafter(cute.math.sqrt(radius2), cutlass.Float32(3.402823e38))
+            rigid_curve.store(radius_bound, (w, vertex, 4))
+            search_data_coverage.store(8.0 * padding, (w, vertex, 3))
+            search_data_coverage.store(radius_bound, (w, vertex, 4))

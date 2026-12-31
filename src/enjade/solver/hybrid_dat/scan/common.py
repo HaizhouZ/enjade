@@ -40,10 +40,7 @@ from enjade.core.geometry.simplex.common import (
     triangle_projection,
     unit,
 )
-from enjade.solver.hybrid_dat.refinement.common import (
-    owner_id,
-    pair_bounds,
-)
+from enjade.solver.hybrid_dat.refinement.common import owner_id, pair_bounds
 from enjade.solver.hybrid_dat.refinement.spec import DATPairData
 from enjade.solver.hybrid_dat.scan.components import ScanRows
 from enjade.solver.hybrid_dat.scan.spec import ScanExtents
@@ -124,20 +121,13 @@ def direction(
                 squared = cutlass.Float32(0)
                 for k in cutlass.range_constexpr(3):
                     squared = cute.math.fma(
-                        normal[k],
-                        normal[k],
-                        squared,
-                        rounding=cute.math.RoundingMode.UP,
+                        normal[k], normal[k], squared, rounding=cute.math.RoundingMode.UP
                     )
                 norm = cute.math.sqrt(squared, rounding=cute.math.RoundingMode.UP)
                 remainder = cute.math.mul(
-                    0.5 * norm,
-                    Curve.load((w, ids[h], 3)),
-                    rounding=cute.math.RoundingMode.UP,
+                    0.5 * norm, Curve.load((w, ids[h], 3)), rounding=cute.math.RoundingMode.UP
                 )
-                value = cute.math.add(
-                    value, -remainder, rounding=cute.math.RoundingMode.DOWN
-                )
+                value = cute.math.add(value, -remainder, rounding=cute.math.RoundingMode.DOWN)
         c[h] = value
 
 
@@ -184,13 +174,8 @@ def prepare_geometry(
         gap, scale = project_pair(I, F, ids, normal, a, b, True)
         projected[h], scales[h] = (gap, scale)
         repair = repair or gap < 0
-        if (
-            cute.math.mul(gap, 1.0 - gamma, rounding=cute.math.RoundingMode.DOWN)
-            < 8e-07 * scale
-        ):
-            gap = cute.math.add(
-                gap, -8e-07 * scale, rounding=cute.math.RoundingMode.DOWN
-            )
+        if cute.math.mul(gap, 1.0 - gamma, rounding=cute.math.RoundingMode.DOWN) < 8e-07 * scale:
+            gap = cute.math.add(gap, -8e-07 * scale, rounding=cute.math.RoundingMode.DOWN)
         gaps[h] = gap
         closing = cute.math.add(
             max(-c[a], 0.0), max(-c[b], 0.0), rounding=cute.math.RoundingMode.UP
@@ -219,18 +204,13 @@ def prepare_geometry(
                 sep.store(p1.load() * st[0] - nearest.load())
                 segment_projection(p0, p1, p2, p3, st, sep)
             length = norm(sep)
-            valid_length = cutlass.Boolean(
-                length >= 1e-14 * F.load(I.load(Field.length_scale))
-            )
+            valid_length = cutlass.Boolean(length >= 1e-14 * F.load(I.load(Field.length_scale)))
             for k in cutlass.range_constexpr(3):
                 normal[k] = cutlass.Float32(sep[k] / max(length, 1e-30))
             invalid = cutlass.Boolean(not valid_length)
             for h in cutlass.range_constexpr(4):
                 if kind != 0 or h < 3:
-                    a, b = (
-                        0 if kind == 0 else h // 2,
-                        min(h + 1, 3) if kind == 0 else 2 + h % 2,
-                    )
+                    a, b = (0 if kind == 0 else h // 2, min(h + 1, 3) if kind == 0 else 2 + h % 2)
                     value, _ = project_pair(I, F, ids, normal, a, b, False)
                     invalid = invalid or value < -8e-07 * scales[h]
             if invalid:
@@ -245,20 +225,14 @@ def prepare_geometry(
                     if face_length > 1e-14 * scale * scale and abs(side_value) > 0:
                         valid_length = True
                         for k in cutlass.range_constexpr(3):
-                            normal[k] = (
-                                face[k] if side_value >= 0 else -face[k]
-                            ) / face_length
+                            normal[k] = (face[k] if side_value >= 0 else -face[k]) / face_length
                 else:
-                    points = cute.make_rmem_tensor(
-                        cute.make_layout((4, 3)), cutlass.Float32
-                    )
+                    points = cute.make_rmem_tensor(cute.make_layout((4, 3)), cutlass.Float32)
                     (candidate,) = local_arrays(1, (3,), cutlass.Float32)
                     (valid,) = local_arrays(1, (1,), cutlass.Boolean)
                     for h in cutlass.range_constexpr(4):
                         for k in cutlass.range_constexpr(3):
-                            points[h, k] = F.load(
-                                I.load(Field.reference) + 3 * ids[h] + k
-                            )
+                            points[h, k] = F.load(I.load(Field.reference) + 3 * ids[h] + k)
                     separating_edge_normal(points, candidate, valid)
                     if valid[0]:
                         valid_length = True
@@ -282,10 +256,7 @@ def prepare_geometry(
                 value, _ = project_pair(I, F, ids, normal, a, b, True)
             if value < -8e-07 * scales[h]:
                 status.flag(w, cutlass.Int32(32))
-            if (
-                value * (1.0 - cutlass.Float32(F.load(I.load(Field.dat_gamma))))
-                < 8e-07 * scales[h]
-            ):
+            if value * (1.0 - cutlass.Float32(F.load(I.load(Field.dat_gamma)))) < 8e-07 * scales[h]:
                 value = max(cutlass.Float32(0), value - 8e-07 * scales[h])
             gaps[h] = cutlass.Float32(value)
 
@@ -325,11 +296,7 @@ def reference(
     else:
         unit(sep, normal)
     for k in cutlass.range_constexpr(3):
-        geometry[k], geometry[k + 3], geometry[k + 6] = (
-            normal[k],
-            second[k] + origin[k],
-            sep[k],
-        )
+        geometry[k], geometry[k + 3], geometry[k + 6] = (normal[k], second[k] + origin[k], sep[k])
     geometry[9] = cutlass.Float32(length < 1e-12)
 
 
@@ -424,9 +391,7 @@ def emit_pair(
             (weights,) = local_arrays(1, (4,), cutlass.Float32)
             (normal,) = local_arrays(1, (3,), cutlass.Float32)
             (distance,) = local_arrays(1, (1,), cutlass.Float32)
-            pair_geometry(
-                kind, x, weights, normal, distance, F.load(I.load(Field.dat_eps))
-            )
+            pair_geometry(kind, x, weights, normal, distance, F.load(I.load(Field.dat_eps)))
             if distance[0] < radius or predict != 0:
                 row = arg_integration_status.reserve_warp(world)
                 if row < cap:
@@ -503,13 +468,10 @@ def primitive_coefficients(
     D, Curve = (arg_integration_displacement, arg_body_curve)
     meta = I.load(Field.shape_geometry)
     Pose: GMemRead[F32] = GMemRead(
-        PackedPoseWindow(ShapeTableSpec(1), BodyPose, w, ext.bodies, ext.width),
-        alignment_bytes=4,
+        PackedPoseWindow(ShapeTableSpec(1), BodyPose, w, ext.bodies, ext.width), alignment_bytes=4
     )
     Motion: GMemRead[F32] = GMemRead(
-        PackedPoseWindow(
-            ShapeTableSpec(1), BodyMotion, w, ext.bodies, ext.motion_width
-        ),
+        PackedPoseWindow(ShapeTableSpec(1), BodyMotion, w, ext.bodies, ext.motion_width),
         alignment_bytes=4,
     )
     shape_state = ShapeStateData.from_packed(I, F, Pose, ext.width, motion=Motion)
@@ -541,9 +503,7 @@ def primitive_coefficients(
             value = cutlass.Float32(0)
             norm2 = cutlass.Float32(0)
             for k in cutlass.range_constexpr(3):
-                velocity = (
-                    Curve.load((w, vertex, k)) if body >= 0 else D.load((w, vertex, k))
-                )
+                velocity = Curve.load((w, vertex, k)) if body >= 0 else D.load((w, vertex, k))
                 value = cute.math.fma(
                     -normal[k], velocity, value, rounding=cute.math.RoundingMode.DOWN
                 )
@@ -551,20 +511,12 @@ def primitive_coefficients(
                     normal[k], normal[k], norm2, rounding=cute.math.RoundingMode.UP
                 )
             if body >= 0:
-                normal_length = nextafter(
-                    cute.math.sqrt(norm2), cutlass.Float32(float("inf"))
-                )
+                normal_length = nextafter(cute.math.sqrt(norm2), cutlass.Float32(float("inf")))
+                curvature = cute.math.mul(0.5, normal_length, rounding=cute.math.RoundingMode.UP)
                 curvature = cute.math.mul(
-                    0.5, normal_length, rounding=cute.math.RoundingMode.UP
+                    curvature, Curve.load((w, vertex, 3)), rounding=cute.math.RoundingMode.UP
                 )
-                curvature = cute.math.mul(
-                    curvature,
-                    Curve.load((w, vertex, 3)),
-                    rounding=cute.math.RoundingMode.UP,
-                )
-                value = cute.math.add(
-                    value, -curvature, rounding=cute.math.RoundingMode.DOWN
-                )
+                value = cute.math.add(value, -curvature, rounding=cute.math.RoundingMode.DOWN)
             c[1 + h] = value
     for k in cutlass.range_constexpr(3):
         support[0, k] = pa[k] + origin[k]
@@ -580,12 +532,8 @@ def primitive_coefficients(
             gap -= F.load(I.load(Field.collision_thickness) + ids[2])
         scale = cutlass.Float32(F.load(I.load(Field.length_scale)))
         for k in cutlass.range_constexpr(3):
-            gap = cute.math.fma(
-                normal[k], pa[k], gap, rounding=cute.math.RoundingMode.DOWN
-            )
-            gap = cute.math.fma(
-                -normal[k], pb[k], gap, rounding=cute.math.RoundingMode.DOWN
-            )
+            gap = cute.math.fma(normal[k], pa[k], gap, rounding=cute.math.RoundingMode.DOWN)
+            gap = cute.math.fma(-normal[k], pb[k], gap, rounding=cute.math.RoundingMode.DOWN)
             scale = max(
                 scale,
                 max(
@@ -599,9 +547,7 @@ def primitive_coefficients(
             and (abs(gap) < cutlass.Float32(float("inf")))
             and (abs(c[h]) < cutlass.Float32(float("inf")))
         )
-        gaps[h] = max(
-            0.0, cute.math.fma(-8e-07, scale, gap, rounding=cute.math.RoundingMode.DOWN)
-        )
+        gaps[h] = max(0.0, cute.math.fma(-8e-07, scale, gap, rounding=cute.math.RoundingMode.DOWN))
         owners[h] = owner_id(arg_candidates_I, w, ids[h], ext.vertices, ext.owners)
 
 
@@ -687,8 +633,7 @@ def emit_primitive(
         gamma = F.load(I.load(Field.dat_gamma))
         margin = max(settings.load((world, 0)), settings.load((world, 1)))
         keep = not (
-            gaps[0] > margin
-            and pair_fraction(c[0], c[2], gaps[0] - margin, 0.0, 0.0, gamma) == 1.0
+            gaps[0] > margin and pair_fraction(c[0], c[2], gaps[0] - margin, 0.0, 0.0, gamma) == 1.0
         )
     if not valid[0]:
         arg_integration_status.flag(world, cutlass.Int32(32))

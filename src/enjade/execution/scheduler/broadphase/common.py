@@ -2,12 +2,7 @@ from __future__ import annotations
 
 from cutlass.base_dsl.typing import Constexpr
 from cutlass.cute import Boolean, Float, Int32, Integer, Uint32
-from kCuteDSL.core import (
-    GMemRead,
-    GMemReadWrite,
-    GMemWrite,
-    common_kernel,
-)
+from kCuteDSL.core import GMemRead, GMemReadWrite, GMemWrite, common_kernel
 from kCuteDSL.dsl import cute
 from kCuteDSL.dsl import cutlass as c
 from kCuteDSL.types import F32, I32, CuteTensorLike
@@ -15,22 +10,11 @@ from kCuteDSL.types import F32, I32, CuteTensorLike
 from enjade.backend.math.spec import LocalTensor
 from enjade.backend.views.common import local_arrays
 from enjade.core.fields.spec import Field
-from enjade.execution.scheduler.broadphase.components import (
-    Scene,
-)
+from enjade.execution.scheduler.broadphase.components import Scene
 
-CellQueue = tuple[
-    GMemReadWrite[I32], GMemWrite[I32], GMemReadWrite[I32], Int32, Int32, Int32
-]
+CellQueue = tuple[GMemReadWrite[I32], GMemWrite[I32], GMemReadWrite[I32], Int32, Int32, Int32]
 MeshQuery = tuple[
-    GMemRead[I32],
-    GMemRead[I32],
-    Int32,
-    Int32,
-    Int32,
-    CuteTensorLike,
-    Boolean,
-    GMemRead[I32] | None,
+    GMemRead[I32], GMemRead[I32], Int32, Int32, Int32, CuteTensorLike, Boolean, GMemRead[I32] | None
 ]
 
 
@@ -57,11 +41,7 @@ def support(
 @common_kernel
 @cute.jit
 def query_bounds(
-    s: Scene,
-    left: int | Integer,
-    own: int | Integer,
-    ee: Constexpr[bool],
-    box: Constexpr[bool],
+    s: Scene, left: int | Integer, own: int | Integer, ee: Constexpr[bool], box: Constexpr[bool]
 ) -> LocalTensor:
     (b,) = local_arrays(1, (6,))
     for k in c.range_constexpr(3):
@@ -88,12 +68,7 @@ def eligible(
     group = left >> 2
     xa, xb = (items.load(a), items.load(a + 1))
     ya, yb = (items.load(b), items.load(b + 1))
-    ok = (
-        left & right & 3 == 1
-        and (group == 0 or group != right >> 2)
-        and (xa != ya)
-        and (xa != yb)
-    )
+    ok = left & right & 3 == 1 and (group == 0 or group != right >> 2) and (xa != ya) and (xa != yb)
     if c.const_expr(ee):
         ok = ok and xb != ya and (xb != yb)
     else:
@@ -105,9 +80,7 @@ def eligible(
         other = integers.load(start + (yb if c.const_expr(ee) else items.load(b + 2)))
         if owner >= 0 and other >= 0:
             if owner == other and integers.load(start + ya) == owner:
-                owner_active = (
-                    integers.load(start + (xb if c.const_expr(ee) else yb)) == owner
-                )
+                owner_active = integers.load(start + (xb if c.const_expr(ee) else yb)) == owner
                 if owner_active:
                     ok = c.Boolean(False)
             off = integers.load(Field.body_collision_filter)
@@ -168,14 +141,10 @@ def inspect(
                 bend = s.step.load(4 * left + 3)
                 start = a + sign * b
                 if c.const_expr(box):
-                    u, v = support(
-                        start, start + da + sign * db, da, sign * db, bend, True
-                    )
+                    u, v = support(start, start + da + sign * db, da, sign * db, bend, True)
                 else:
                     x, y = (a + da, b + db)
-                    u, v = support(
-                        start, x + sign * y, da, sign * db, 2.0 * bend, False
-                    )
+                    u, v = support(start, x + sign * y, da, sign * db, 2.0 * bend, False)
                     f = 8e-06 * max(1.0, abs(a) + abs(b) + abs(x) + abs(y))
                     u -= f
                     v += f
@@ -190,9 +159,7 @@ def inspect(
             if lane == leader:
                 base = s.size.load((0, c.Int32(cute.arch.popc(bits))))
             base = cute.arch.shuffle_sync(base, leader, mask=bits)
-            rank = base + c.Int32(
-                cute.arch.popc(bits & (c.Uint32(1) << lane) - c.Uint32(1))
-            )
+            rank = base + c.Int32(cute.arch.popc(bits & (c.Uint32(1) << lane) - c.Uint32(1)))
             if rank < s.cap:
                 s.rows.store(own if c.const_expr(ee) else left, 2 * rank)
                 s.rows.store(node if c.const_expr(ee) else right, 2 * rank + 1)
@@ -202,9 +169,7 @@ def inspect(
 
 @common_kernel
 @cute.jit
-def read_bounds(
-    bounds: GMemRead[F32] | GMemReadWrite[F32], offset: int | Integer
-) -> LocalTensor:
+def read_bounds(bounds: GMemRead[F32] | GMemReadWrite[F32], offset: int | Integer) -> LocalTensor:
     (result,) = local_arrays(1, (6,))
     for k in c.range_constexpr(6):
         result[k] = bounds.load(offset + k)
@@ -213,9 +178,7 @@ def read_bounds(
 
 @common_kernel
 @cute.jit
-def grid_inside(
-    x: CuteTensorLike, ref: CuteTensorLike, r: float | Float
-) -> bool | Boolean:
+def grid_inside(x: CuteTensorLike, ref: CuteTensorLike, r: float | Float) -> bool | Boolean:
     ok = c.Boolean(True)
     for k in c.range_constexpr(6):
         ok = ok and abs(x[k] - ref[k]) <= r
@@ -224,14 +187,10 @@ def grid_inside(
 
 @common_kernel
 @cute.jit
-def grid_overlaps(
-    x: CuteTensorLike, y: CuteTensorLike, pad: float | Float
-) -> bool | Boolean:
+def grid_overlaps(x: CuteTensorLike, y: CuteTensorLike, pad: float | Float) -> bool | Boolean:
     ok = c.Boolean(True)
     for k in c.range_constexpr(3):
-        mag = max(
-            1.0, max(max(abs(x[k]), abs(x[k + 3])), max(abs(y[k]), abs(y[k + 3])))
-        )
+        mag = max(1.0, max(max(abs(x[k]), abs(x[k + 3])), max(abs(y[k]), abs(y[k + 3]))))
         p = pad + 4e-06 * mag
         ok = ok and x[k] <= y[k + 3] + p and (y[k] <= x[k + 3] + p)
     return ok
@@ -270,12 +229,7 @@ def grid_key(
         ^ c.Uint32(y >> 2) * c.Uint32(19349663)
         ^ c.Uint32(z >> 2) * c.Uint32(83492791)
     )
-    return (
-        c.Int32((h ^ h >> 16) << 6) & mask
-        | c.Int32(z & 3) << 4
-        | c.Int32(y & 3) << 2
-        | x & 3
-    )
+    return c.Int32((h ^ h >> 16) << 6) & mask | c.Int32(z & 3) << 4 | c.Int32(y & 3) << 2 | x & 3
 
 
 @common_kernel
@@ -402,9 +356,7 @@ def grid_visit(
                         inspect(s, left, own, prim, node, True, False, b, leaf)
                 elif c.const_expr(nodes is not None):
                     assert nodes is not None
-                    if nodes.load(node) == 0 and eligible(
-                        items, prim, item, integers, True
-                    ):
+                    if nodes.load(node) == 0 and eligible(items, prim, item, integers, True):
                         inspect(s, prim, node, left, own, True, False, leaf, b)
             else:
                 active = dirty
@@ -455,12 +407,7 @@ def grid_probe(
             if i < cells:
                 yz = c.Int32((c.Float32(i) + 0.25) * rx)
                 z = c.Int32((c.Float32(yz) + 0.25) * ry)
-                h = grid_key(
-                    lo[0] + i - yz * dim[0],
-                    lo[1] + yz - z * dim[1],
-                    lo[2] + z,
-                    bins - 1,
-                )
+                h = grid_key(lo[0] + i - yz * dim[0], lo[1] + yz - z * dim[1], lo[2] + z, bins - 1)
                 count = min(64, work.load(h))
             end = count
             for level in c.range_constexpr(5):

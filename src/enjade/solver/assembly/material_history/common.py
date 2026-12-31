@@ -19,26 +19,16 @@ def prior_membrane_metric(
     assert I is not None
     assert F is not None
     p0, p1 = local_arrays(2)
-    a = cutlass.Int32(
-        I.load((w, cutlass.Int32(I.load((w, Field.tri_indices))) + 3 * e))
-    )
-    b = cutlass.Int32(
-        I.load((w, cutlass.Int32(I.load((w, Field.tri_indices))) + 3 * e + 1))
-    )
-    c = cutlass.Int32(
-        I.load((w, cutlass.Int32(I.load((w, Field.tri_indices))) + 3 * e + 2))
-    )
+    a = cutlass.Int32(I.load((w, cutlass.Int32(I.load((w, Field.tri_indices))) + 3 * e)))
+    b = cutlass.Int32(I.load((w, cutlass.Int32(I.load((w, Field.tri_indices))) + 3 * e + 1)))
+    c = cutlass.Int32(I.load((w, cutlass.Int32(I.load((w, Field.tri_indices))) + 3 * e + 2)))
     for k in cutlass.range_constexpr(3):
         e0 = cutlass.Float32(
             F.load((w, cutlass.Int32(I.load((w, Field.old_q))) + 3 * b + k))
-        ) - cutlass.Float32(
-            F.load((w, cutlass.Int32(I.load((w, Field.old_q))) + 3 * a + k))
-        )
+        ) - cutlass.Float32(F.load((w, cutlass.Int32(I.load((w, Field.old_q))) + 3 * a + k)))
         e1 = cutlass.Float32(
             F.load((w, cutlass.Int32(I.load((w, Field.old_q))) + 3 * c + k))
-        ) - cutlass.Float32(
-            F.load((w, cutlass.Int32(I.load((w, Field.old_q))) + 3 * a + k))
-        )
+        ) - cutlass.Float32(F.load((w, cutlass.Int32(I.load((w, Field.old_q))) + 3 * a + k)))
         p0[k] = e0 * cutlass.Float32(
             F.load((w, cutlass.Int32(I.load((w, Field.tri_poses))) + 4 * e))
         ) + e1 * cutlass.Float32(
@@ -67,9 +57,7 @@ def prior_bending_old(
     "Physical previous-state dihedral angle."
     assert I is not None
     assert F is not None
-    x = cute.make_rmem_tensor(
-        cute.make_ordered_layout((4, 3), order=(1, 0)), cutlass.Float32
-    )
+    x = cute.make_rmem_tensor(cute.make_ordered_layout((4, 3), order=(1, 0)), cutlass.Float32)
     a, b, c, d, edge, n1, n2, eh, cr = local_arrays(9)
     valid[0] = 0
     theta[0] = 0.0
@@ -103,10 +91,7 @@ def prior_bending_old(
         * cutlass.Float32(F.load((w, cutlass.Int32(I.load((w, Field.length_scale))))))
         and (
             le
-            >= 1e-06
-            * cutlass.Float32(
-                F.load((w, cutlass.Int32(I.load((w, Field.length_scale)))))
-            )
+            >= 1e-06 * cutlass.Float32(F.load((w, cutlass.Int32(I.load((w, Field.length_scale))))))
         )
     ):
         valid[0] = 1
@@ -134,9 +119,7 @@ def prior_bending_accepted(
     "Physical previous-state dihedral angle."
     assert I is not None
     assert F is not None
-    x = cute.make_rmem_tensor(
-        cute.make_ordered_layout((4, 3), order=(1, 0)), cutlass.Float32
-    )
+    x = cute.make_rmem_tensor(cute.make_ordered_layout((4, 3), order=(1, 0)), cutlass.Float32)
     a, b, c, d, edge, n1, n2, eh, cr = local_arrays(9)
     valid[0] = 0
     theta[0] = 0.0
@@ -168,10 +151,7 @@ def prior_bending_accepted(
         * cutlass.Float32(F.load((w, cutlass.Int32(I.load((w, Field.length_scale))))))
         and (
             le
-            >= 1e-06
-            * cutlass.Float32(
-                F.load((w, cutlass.Int32(I.load((w, Field.length_scale)))))
-            )
+            >= 1e-06 * cutlass.Float32(F.load((w, cutlass.Int32(I.load((w, Field.length_scale))))))
         )
     ):
         valid[0] = 1
@@ -305,9 +285,7 @@ def plastic_metric(
     across: Float32,
 ) -> None:
     pose = (
-        cutlass.Int32(
-            integers.load((0, Field.tri_poses if dim == 2 else Field.tet_poses))
-        )
+        cutlass.Int32(integers.load((0, Field.tri_poses if dim == 2 else Field.tet_poses)))
         + dim * dim * original
     )
     rest, deformation, gram, basis = local_arrays(4, (3, 3))
@@ -348,9 +326,7 @@ def plastic_metric(
         correction = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
         yielded = cutlass.Boolean(False)
         if yield_stress > 0:
-            props = (
-                cutlass.Int32(integers.load((0, Field.tet_materials))) + 3 * original
-            )
+            props = cutlass.Int32(integers.load((0, Field.tet_materials))) + 3 * original
             yielded = j2_return(
                 gram,
                 correction,
@@ -372,11 +348,7 @@ def plastic_metric(
                     value = cutlass.Float32(rest[i, j])
                     for k in cutlass.range_constexpr(dim):
                         for a in cutlass.range_constexpr(dim):
-                            value += (
-                                rest[i, a] * basis[a, k] * correction[k] * basis[j, k]
-                            )
+                            value += rest[i, a] * basis[a, k] * correction[k] * basis[j, k]
                     scalars.store(value, (0, pose + dim * i + j))
                     if cutlass.const_expr(dim == 2):
-                        elements.store(
-                            value.bitcast(cutlass.Uint32), (row, 7 + dim * i + j)
-                        )
+                        elements.store(value.bitcast(cutlass.Uint32), (row, 7 + dim * i + j))

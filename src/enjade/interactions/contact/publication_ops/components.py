@@ -1,11 +1,8 @@
 """Atomic counters and carrier release for contact publication."""
 
 from cutlass.cute import Int32, Integer, Pointer
-from kCuteDSL.core import GMemReadWrite, KernelComponent, KernelSpec
+from kCuteDSL.core import KernelComponent, KernelSpec
 from kCuteDSL.dsl import cute, cutlass
-from kCuteDSL.types import I32
-
-from enjade.interactions.contact.publication_ops.spec import RoundPublishSpec
 
 
 class PublicationAtomics[S: KernelSpec](KernelComponent[S]):
@@ -67,20 +64,14 @@ class PublicationAtomics[S: KernelSpec](KernelComponent[S]):
 
     @cute.jit
     def mark_control(self, world: int | Integer) -> None:
-        cute.arch.atomic_or(
-            self._control + world * self._control_stride + 3, cutlass.Int32(1)
-        )
+        cute.arch.atomic_or(self._control + world * self._control_stride + 3, cutlass.Int32(1))
 
     @cute.jit
     def flag_overflow(self, world: int | Integer) -> None:
-        cute.arch.atomic_or(
-            self._status + world * self._status_stride + 2, cutlass.Int32(1)
-        )
+        cute.arch.atomic_or(self._status + world * self._status_stride + 2, cutlass.Int32(1))
 
     @cute.jit
-    def release(
-        self, world: int | Integer, index: int | Integer, capacity: int | Integer
-    ) -> None:
+    def release(self, world: int | Integer, index: int | Integer, capacity: int | Integer) -> None:
         empty = (cutlass.Int64(-1)).bitcast(cutlass.Uint64)
         key = cute.recast_ptr(
             self._heads + world * self._head_width + 2 * index, dtype=cutlass.Uint64
@@ -94,8 +85,7 @@ class PublicationAtomics[S: KernelSpec](KernelComponent[S]):
         )
         cute.make_tensor(key, cute.make_layout(1))[0] = empty
         cute.make_tensor(
-            self._heads + world * self._head_stride + 2 * capacity + index,
-            cute.make_layout(1),
+            self._heads + world * self._head_stride + 2 * capacity + index, cute.make_layout(1)
         )[0] = cutlass.Int32(-1)
         cute.make_tensor(carrier, cute.make_layout(1))[0] = empty
 
@@ -107,22 +97,4 @@ class FreeCounter[S: KernelSpec](KernelComponent[S]):
 
     @cute.jit
     def take(self, world: int | Integer) -> Int32:
-        return cute.arch.atomic_add(
-            self._pointer + world * self._stride, cutlass.Int32(-1)
-        )
-
-
-class BorrowedFree(KernelComponent[RoundPublishSpec]):
-    """Borrow a read/write free list through phase-specific read or write views."""
-
-    def __init__(self, spec: RoundPublishSpec, source: GMemReadWrite[I32]) -> None:
-        super().__init__(spec, source)
-        self._source = source
-
-    def __getitem__(self, coord: tuple[int | Integer, int | Integer]) -> int | Integer:
-        return self._source.load(coord)
-
-    def __setitem__(
-        self, coord: tuple[int | Integer, int | Integer], value: int | Integer
-    ) -> None:
-        self._source.store(value, coord)
+        return cute.arch.atomic_add(self._pointer + world * self._stride, cutlass.Int32(-1))

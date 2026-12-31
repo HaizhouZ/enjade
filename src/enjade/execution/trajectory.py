@@ -104,8 +104,7 @@ class JointTrajectory:
             if self.gravity_compensation:
                 dtype = "float32"
                 masses = gpu.tensor(
-                    [[b.mass for b in world.model.bodies] for world in batch.worlds],
-                    dtype=dtype,
+                    [[b.mass for b in world.model.bodies] for world in batch.worlds], dtype=dtype
                 )
                 gravity = gpu.tensor([simulation.gravity] * batch.size, dtype=dtype)
             self.stages.append(
@@ -219,9 +218,7 @@ class IndependentJointTrajectories:
         if len(batches) != len(self.trajectories) or batches[index].size != 1:
             raise ValueError("Expected one joint trajectory per independent world")
         if action is None:
-            return self.trajectories[index].bind_batches(
-                simulation, clock, (batches[index],)
-            )
+            return self.trajectories[index].bind_batches(simulation, clock, (batches[index],))
         setting_value(
             self.trajectories[index],
             RecordedJointTrajectory,
@@ -265,10 +262,7 @@ class KinematicJointTrajectory:
         return self.bind_batches(simulation, clock, simulation.runtime_batches)
 
     def bind_batches(
-        self,
-        simulation: TrajectorySession,
-        clock: gpu.Tensor,
-        batches: Sequence[EpisodeBatch],
+        self, simulation: TrajectorySession, clock: gpu.Tensor, batches: Sequence[EpisodeBatch]
     ):
         self.stages = []
         for batch in batches:
@@ -283,9 +277,7 @@ class KinematicJointTrajectory:
                     if joint.parent not in available or joint.child in available:
                         raise ValueError("Require a parent-first joint tree")
                     if joint.kind not in ("fixed", "revolute", "prismatic"):
-                        raise ValueError(
-                            "Kinematic trajectory requires scalar or fixed joints"
-                        )
+                        raise ValueError("Kinematic trajectory requires scalar or fixed joints")
                     if world.model.bodies[joint.child].mode != "kinematic":
                         raise ValueError("Controlled child bodies must be kinematic")
                     movable += joint.kind != "fixed"
@@ -363,9 +355,7 @@ class JointControlAlgo(ControlAlgo):
         if trajectory is None:
             return
         if committed is None or joint_ids is None:
-            raise ValueError(
-                "Joint control requires committed body state and joint IDs"
-            )
+            raise ValueError("Joint control requires committed body state and joint IDs")
         from enjade.core.layout.mesh import tensor
 
         assert status is not None and joint_ids is not None and joint_frames is not None
@@ -406,11 +396,7 @@ class JointControlAlgo(ControlAlgo):
 
             def publish_call():
                 gravity_args = (
-                    (
-                        self.descendants.as_cute(1),
-                        self.masses.as_cute(1),
-                        self.gravity.as_cute(1),
-                    )
+                    (self.descendants.as_cute(1), self.masses.as_cute(1), self.gravity.as_cute(1))
                     if compensate
                     else (None, None, None)
                 )
@@ -437,11 +423,7 @@ class JointControlAlgo(ControlAlgo):
 
         def call():
             gravity_args = (
-                (
-                    self.descendants.as_cute(1),
-                    self.masses.as_cute(1),
-                    self.gravity.as_cute(1),
-                )
+                (self.descendants.as_cute(1), self.masses.as_cute(1), self.gravity.as_cute(1))
                 if compensate
                 else (None, None, None)
             )

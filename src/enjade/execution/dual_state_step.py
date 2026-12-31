@@ -9,10 +9,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, overload
 from typing_extensions import disjoint_base
 
 from enjade.backend import runtime as gpu
-from enjade.backend.aot.dispatch import (
-    linesearch_kernels,
-    vertex_kernels,
-)
+from enjade.backend.aot.dispatch import linesearch_kernels, vertex_kernels
 from enjade.core.fields.spec import TRIAL_CONTACT_TILES, Field
 from enjade.core.layout.body_model import BodyMode
 from enjade.core.layout.data import TransitionPhase
@@ -51,11 +48,7 @@ if TYPE_CHECKING:
     from enjade.core.layout.rigid_data import RigidBodyStateData
     from enjade.execution.episode import InitialMotion
     from enjade.solver.assembly.bsr.step import AssemblyAlgo
-    from enjade.solver.assembly.local_step import (
-        CompactLocalAlgo,
-        CompactLocalData,
-        PlaneStoreAlgo,
-    )
+    from enjade.solver.assembly.local_step import CompactLocalAlgo, CompactLocalData, PlaneStoreAlgo
     from enjade.solver.assembly.mpm_step import MPMAssemblyAlgo
     from enjade.solver.hybrid_dat.grid import GridLimits
     from enjade.solver.hybrid_dat.joint_dat import JointBlockStep
@@ -177,9 +170,7 @@ class TrialLineSearchAlgo:
             if self.affine or pure_rigid_mesh or not model.soft_vertex_count
             else "float64"
         )
-        self.stats = gpu.zeros(
-            (self.integration.positions.shape[0], 8), dtype=self.dtype
-        )
+        self.stats = gpu.zeros((self.integration.positions.shape[0], 8), dtype=self.dtype)
         if model.soft_vertex_count or self.affine or pure_rigid_mesh:
             assert budget is not None
             self._local(model, local, dt, pure_rigid_mesh, integral, budget)
@@ -253,8 +244,7 @@ class TrialLineSearchAlgo:
     def _local(
         self,
         model: SearchGeometry,
-        local: CompactLocalData[gpu.Tensor, int, CompactMaterialData[gpu.Tensor, int]]
-        | None,
+        local: CompactLocalData[gpu.Tensor, int, CompactMaterialData[gpu.Tensor, int]] | None,
         dt: float | None,
         pure_rigid_mesh: bool,
         integral: bool,
@@ -270,14 +260,10 @@ class TrialLineSearchAlgo:
         ):
             raise ValueError("Local line search requires contact and local state")
         n = self.assembly.geometry_n
-        nodes = (
-            self.assembly.soft + (self.assembly.body_dofs // 3) * self.assembly.bodies
-        )
+        nodes = self.assembly.soft + (self.assembly.body_dofs // 3) * self.assembly.bodies
         mixed = bool(model.bodies)
         planes = len(model.planes)
-        vector_tasks = (
-            max(nodes, len(model.bodies) + len(model.joints)) if self.affine else nodes
-        )
+        vector_tasks = max(nodes, len(model.bodies) + len(model.joints)) if self.affine else nodes
         contact_blocks = TRIAL_CONTACT_TILES
         vectors = (vector_tasks + 127) // 128
         plane_blocks = (planes * n + 31) // 32
@@ -299,16 +285,10 @@ class TrialLineSearchAlgo:
             self.assembly.displacement.as_cute(2) if mixed else None,
             self.assembly.residual.as_cute(2),
             self.assembly.rhs.as_cute(0),
-            self.body.direction.as_cute(2)
-            if self.body is not None and dofs == 12
-            else None,
-            self.body.parameters.as_cute(2)
-            if self.body is not None and dofs == 12
-            else None,
+            self.body.direction.as_cute(2) if self.body is not None and dofs == 12 else None,
+            self.body.parameters.as_cute(2) if self.body is not None and dofs == 12 else None,
             self.body.plane_tangent.as_cute(2) if self.body is not None else None,
-            _optional_view(self.body.points, 2)
-            if self.body is not None and dofs == 12
-            else None,
+            _optional_view(self.body.points, 2) if self.body is not None and dofs == 12 else None,
             _optional_view(self.body.prior, 2) if self.body is not None else None,
             self.body.trial.as_cute(2) if self.body is not None else None,
             self.contact_area_weight.as_cute(1),
@@ -367,9 +347,7 @@ class TrialLineSearchAlgo:
             self.call_finish = run
 
     @staticmethod
-    def unsupported_reason(
-        model: SearchGeometry, affine: bool, mesh_contacts: bool
-    ) -> str | None:
+    def unsupported_reason(model: SearchGeometry, affine: bool, mesh_contacts: bool) -> str | None:
         """Share binding limits between default selection and kernel validation."""
         if model.mpm is not None:
             return "Trial line search does not support dependent grid contact"
@@ -383,7 +361,9 @@ class TrialLineSearchAlgo:
             if model.contact.reference_area or any(
                 b.mode != BodyMode.DYNAMIC for b in model.bodies
             ):
-                return "Rigid mesh line search requires dynamic bodies and no reference-area contact"
+                return (
+                    "Rigid mesh line search requires dynamic bodies and no reference-area contact"
+                )
             return None
         count = len(model.bodies)
         if (
@@ -514,16 +494,11 @@ class VertexCompleteAlgo:
         body_args = (
             (None,) * 17
             if body is None
-            else (
-                body.assembly.diagnostic.as_cute(1),
-                *_body_args(body),
-            )
+            else (body.assembly.diagnostic.as_cute(1), *_body_args(body))
         )
 
         if cloth_fb and (mode != 12 or analytic or self.plane.table.shape[1] != 1):
-            raise ValueError(
-                "Cloth-only FB kernels require affine mesh bodies and one plane"
-            )
+            raise ValueError("Cloth-only FB kernels require affine mesh bodies and one plane")
         predict = stages.predict.kernel.solver_vertex_predict_planes(256, mode)
         prediction = stages.complete.kernel.solver_vertex_vertex_complete(
             True, 128, analytic, 0, cloth_fb
@@ -652,9 +627,7 @@ class DualStateSolve(BindingOwner):
         refinement: bool = False,
     ) -> None:
         if assembly is None or local is None or plane is None or contact is None:
-            raise ValueError(
-                "DualStateSolve requires assembly, local, plane and contact state"
-            )
+            raise ValueError("DualStateSolve requires assembly, local, plane and contact state")
         diagnostic = assembly.data.diagnostic
         self.integration = integration
         self.plane_table = plane.data.table
@@ -685,16 +658,12 @@ class DualStateSolve(BindingOwner):
         spatial_points |= mixed_grid_dat and not world.model.bodies
         self._bind_contact(world, dat_max_passes, joint_dat, point_dat, spatial_points)
         self._bind_finish(world)
-        self._bind_dat_constraints(
-            world, dat_max_passes, joint_dat, point_dat, hybrid_dat
-        )
+        self._bind_dat_constraints(world, dat_max_passes, joint_dat, point_dat, hybrid_dat)
         self.linesearch = None
         self._ccd_accept: Callable[[bool], None] | None = None
         self.final_accept: Callable[[bool], None] | None = None
         self.refinement = Refinement(self) if refinement else None
-        self.assembly_plan = AssemblyPlan.bind(
-            self, hybrid_dat=hybrid_dat, joint_dat=joint_dat
-        )
+        self.assembly_plan = AssemblyPlan.bind(self, hybrid_dat=hybrid_dat, joint_dat=joint_dat)
 
     def _state_args(
         self,
@@ -745,16 +714,12 @@ class DualStateSolve(BindingOwner):
             0,
         )
 
-    def _bind_transitions(
-        self, w: SearchLayout, project_points: bool, joint_dat: bool
-    ) -> None:
+    def _bind_transitions(self, w: SearchLayout, project_points: bool, joint_dat: bool) -> None:
         state_args = self._state_args()
         self.states = {
             phase: (
                 gpu.BoundLaunch(
-                    vertex_kernels().state.kernel.solver_dual_state_dual_state(
-                        phase.value, 128
-                    ),
+                    vertex_kernels().state.kernel.solver_dual_state_dual_state(phase.value, 128),
                     *state_args,
                 ),
             )
@@ -792,9 +757,7 @@ class DualStateSolve(BindingOwner):
         bodies = self.body_transition
         assert bodies is not None
         bodies.bind_surfaces()
-        threads = 1 << (
-            (max(32, (w.n + 31) // 32 * 32 + bodies.count) - 1).bit_length()
-        )
+        threads = 1 << ((max(32, (w.n + 31) // 32 * 32 + bodies.count) - 1).bit_length())
         # Keep large and mixed affine scenes on the multi-block path.
         self.fused_anchor = bodies.body_dofs == 12 and compact_affine(w.model, threads)
         inline_surface = (
@@ -817,16 +780,8 @@ class DualStateSolve(BindingOwner):
             surface: tuple[()] | tuple[Argument, Argument, int] = ()
             if inline:
                 assert bodies.data.points is not None
-                surface = (
-                    bodies.data.curve.as_cute(2),
-                    bodies.data.points.as_cute(2),
-                    threads,
-                )
-            return (
-                *_body_args(bodies),
-                *state,
-                *surface,
-            )
+                surface = (bodies.data.curve.as_cute(2), bodies.data.points.as_cute(2), threads)
+            return (*_body_args(bodies), *state, *surface)
 
         for mode, surface_calls in (
             (TransitionPhase.TRIAL, bodies.trial_calls),
@@ -839,8 +794,7 @@ class DualStateSolve(BindingOwner):
                 continue
             # Commit has no surface pass. Keep the original 6D register limit.
             inline = inline_surface and (
-                mode != TransitionPhase.COMMIT
-                or (bodies.body_dofs == 6 and threads <= 512)
+                mode != TransitionPhase.COMMIT or (bodies.body_dofs == 6 and threads <= 512)
             )
             transition = (
                 vertex_kernels().transition.kernel.solver_dual_state_dual_transition
@@ -849,9 +803,7 @@ class DualStateSolve(BindingOwner):
             )
             kernel = transition(mode.value, bodies.body_dofs)
             calls: tuple[Callable[[], object], ...] = (
-                gpu.BoundLaunch.from_arguments(
-                    kernel, partial(transition_args, inline)
-                ),
+                gpu.BoundLaunch.from_arguments(kernel, partial(transition_args, inline)),
             )
             if not inline and mode != TransitionPhase.COMMIT:
                 calls += surface_calls
@@ -867,10 +819,7 @@ class DualStateSolve(BindingOwner):
     ) -> None:
         local, plane, body = self.local, self.plane, self.body_transition
         contact = self.contact
-        assert (
-            self.assembly.vertex_degrees is not None
-            and self.assembly.cursor is not None
-        )
+        assert self.assembly.vertex_degrees is not None and self.assembly.cursor is not None
         self.complete = VertexCompleteAlgo(
             self.integration,
             local.data,
@@ -913,11 +862,7 @@ class DualStateSolve(BindingOwner):
         ):
             analytic = bool(local.data.layout[Field.shape_geometry])
             complete = self.complete
-            kernel = (
-                vertex_kernels().outer_finish.kernel.solver_dual_state_outer_finish(
-                    analytic
-                )
-            )
+            kernel = vertex_kernels().outer_finish.kernel.solver_dual_state_outer_finish(analytic)
             trial_pose = self.contact_trial_pose
 
             def outer_finish_args():
@@ -953,9 +898,7 @@ class DualStateSolve(BindingOwner):
                     threads,
                 )
 
-            self.outer_finish_call = gpu.BoundLaunch.from_arguments(
-                kernel, outer_finish_args
-            )
+            self.outer_finish_call = gpu.BoundLaunch.from_arguments(kernel, outer_finish_args)
 
         if self.outer_finish_call is not None:
             self.before_outer = self.transitions[TransitionPhase.ANCHOR_BIND]
@@ -991,9 +934,7 @@ class DualStateSolve(BindingOwner):
             if hybrid_dat and contact.mesh_contacts and not w.model.analytic_collision:
                 from enjade.solver.hybrid_dat.spatial import final_row_capacity
 
-                final_rows = final_row_capacity(
-                    w.model, int(self.dat.search_data.capacity)
-                )
+                final_rows = final_row_capacity(w.model, int(self.dat.search_data.capacity))
             assert w.mesh_budget is not None
             self.joint_acceptance = JointBlockStep(
                 w.model,
@@ -1019,18 +960,12 @@ class DualStateSolve(BindingOwner):
         self.point_calls: tuple[gpu.BoundLaunch, ...] = ()
         if point_dat:
             scratch = (
-                self.joint_acceptance.row_storage
-                if self.joint_acceptance is not None
-                else None
+                self.joint_acceptance.row_storage if self.joint_acceptance is not None else None
             )
             self.point_calls = self.dat.bind_point_motion(w.model, row_storage=scratch)
 
     def bind_acceptance(
-        self,
-        dat_report: Callable[[], DATReport] | None,
-        *,
-        use_ccd: bool,
-        record_stats: bool,
+        self, dat_report: Callable[[], DATReport] | None, *, use_ccd: bool, record_stats: bool
     ) -> None:
         """Keep callbacks and diagnostics on the solver that owns their buffers."""
         self.record_dat_stats = record_stats
@@ -1046,9 +981,7 @@ class DualStateSolve(BindingOwner):
 
     def select_ccd(self, enabled: bool) -> None:
         if enabled:
-            self._ccd_accept, self.report = self.contact.bind_ccd(
-                self, self.record_dat_stats
-            )
+            self._ccd_accept, self.report = self.contact.bind_ccd(self, self.record_dat_stats)
             self.final_accept = self._ccd_accept
         else:
             self._ccd_accept = None
@@ -1082,9 +1015,7 @@ class DualStateSolve(BindingOwner):
             stage()
         if self.body_transition is not None:
             start = self.dat.search_data.world.model.soft_vertex_count
-            self.integration.displacement[:, start:].copy_(
-                self.dat.body.curve[:, start:, :3]
-            )
+            self.integration.displacement[:, start:].copy_(self.dat.body.curve[:, start:, :3])
         if (
             self.joint_acceptance is not None
             and self.dat.search_data.world.contact_cache is not None
@@ -1153,9 +1084,7 @@ class DualStateSolve(BindingOwner):
             self.section.run_stage(1)
 
     def _publish_motion(
-        self,
-        reset: bool,
-        transitions: Mapping[TransitionPhase, tuple[Callable[[], object], ...]],
+        self, reset: bool, transitions: Mapping[TransitionPhase, tuple[Callable[[], object], ...]]
     ) -> None:
         if self.point_calls and not reset:
             for stage in self.point_calls:
@@ -1199,9 +1128,7 @@ class DualStateSolve(BindingOwner):
                 self._joint_anchor(joint, False)
             else:
                 bind = (
-                    self.transitions
-                    if joint.round_pairs or joint.candidate_rows
-                    else self.states
+                    self.transitions if joint.round_pairs or joint.candidate_rows else self.states
                 )
                 for stage in bind[TransitionPhase.ANCHOR_BIND]:
                     stage()
@@ -1225,11 +1152,7 @@ class DualStateSolve(BindingOwner):
             for stage in self.states[TransitionPhase.ANCHOR_BIND]:
                 stage()
             return
-        before = (
-            self.transitions[TransitionPhase.ANCHOR_BIND]
-            if reset
-            else self.before_outer
-        )
+        before = self.transitions[TransitionPhase.ANCHOR_BIND] if reset else self.before_outer
         for stage in before:
             stage()
         if self.local_grid_accept and not reset:
@@ -1245,10 +1168,7 @@ class DualStateSolve(BindingOwner):
             self.refinement.restart_trial()
 
     def finish_outer(
-        self,
-        accept: Callable[[bool], object] | None = None,
-        *,
-        mesh_recovered: bool = False,
+        self, accept: Callable[[bool], object] | None = None, *, mesh_recovered: bool = False
     ) -> None:
         if self.linesearch is not None:
             self.linesearch()

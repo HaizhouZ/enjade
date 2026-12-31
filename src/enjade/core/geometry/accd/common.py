@@ -31,10 +31,7 @@ def triangle_interval(
 @common_kernel
 @cute.jit
 def advance(
-    t: float | Float,
-    gap: float | Float,
-    closing: float | Float,
-    iteration: int | Integer,
+    t: float | Float, gap: float | Float, closing: float | Float, iteration: int | Integer
 ) -> tuple[float | Float, bool | Boolean]:
     # A plane at the current witnesses is valid until the first vertex
     # reaches it. Never certify the rest of the interval on exhaustion.
@@ -72,12 +69,8 @@ def point_triangle(
     # A cached cell covers a full solid step. Reject inactive particle
     # segments with a tighter bound at the two CFL substep endpoints.
     for axis in c.range_constexpr(3):
-        lo = min(
-            min(x[axis], y[axis]), min(z[axis], min(u[axis], min(v[axis], w[axis])))
-        )
-        hi = max(
-            max(x[axis], y[axis]), max(z[axis], max(u[axis], max(v[axis], w[axis])))
-        )
+        lo = min(min(x[axis], y[axis]), min(z[axis], min(u[axis], min(v[axis], w[axis]))))
+        hi = max(max(x[axis], y[axis]), max(z[axis], max(u[axis], max(v[axis], w[axis]))))
         if lo > radius or hi < -radius:
             t = 1.0
     iteration = c.Int32(0)
@@ -94,11 +87,7 @@ def point_triangle(
             cross(j - i, k - i, normal)
             length = cute.math.sqrt(dot(normal, normal))
             if length > 0.0:
-                sign = (
-                    -1.0
-                    if dot(normal, u * bary[0] + v * bary[1] + w * bary[2]) < 0
-                    else 1.0
-                )
+                sign = -1.0 if dot(normal, u * bary[0] + v * bary[1] + w * bary[2]) < 0 else 1.0
                 for axis in c.range_constexpr(3):
                     normal[axis] *= sign / length
         # Use the minimum projected gap, including roundoff in the witness.
@@ -109,7 +98,5 @@ def point_triangle(
         if blocked:
             # Continue tangential motion by projecting the endpoint against
             # the translating witness. Only inward displacement is removed.
-            depth = max(
-                0.0, radius + dot(normal, u * bary[0] + v * bary[1] + w * bary[2])
-            )
+            depth = max(0.0, radius + dot(normal, u * bary[0] + v * bary[1] + w * bary[2]))
     return depth, normal.load(), bary.load()

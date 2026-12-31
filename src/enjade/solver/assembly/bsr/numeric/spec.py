@@ -19,9 +19,7 @@ class OrderSpec(KernelSpec):
     body_parts: int
 
     def validate(self) -> None:
-        assert self.body_parts in (2, 4) and (
-            not self.indices_only or self.body_parts == 2
-        )
+        assert self.body_parts in (2, 4) and (not self.indices_only or self.body_parts == 2)
 
 
 @dataclass(frozen=True)

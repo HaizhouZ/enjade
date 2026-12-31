@@ -1,0 +1,734 @@
+"""Rigid joint control operators."""
+
+from __future__ import annotations
+
+from cutlass.cute import Boolean, Float32, Int32, Int64, Pointer
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, aot_kernel, variants
+from kCuteDSL.core import CuteKernel, GMemRead, GMemReadWrite, GMemWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, I32, CuteStreamLike, CuteTensorLike
+
+from enjade.backend.device.spec import (
+    DYNAMIC_1D,
+    DYNAMIC_2D,
+    DYNAMIC_3D,
+    DYNAMIC_4D,
+    ROW_MAJOR,
+    Addressable,
+)
+from enjade.backend.views.common import local_arrays
+from enjade.core.layout.body_math.common import pose_matrix, quaternion_matrix
+from enjade.domains.rigid.control.common import joint_drive, joint_transform
+from enjade.domains.rigid.control.components import ControlStatus
+from enjade.domains.rigid.control.spec import ControlSpec, JointDriveSpec, RecordedDriveIoSpec
+
+
+@aot_kernel("model_control_build_descendants")
+class BuildDescendantsKernel(CuteKernel[ControlSpec]):
+    @classmethod
+    def default_spec(cls) -> ControlSpec:
+        return ControlSpec(1)
+
+    aot_name = "build_descendants"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        assert n > 0
+        return LaunchConfig(grid=((n + 0) // 1, 1, 1), block=(1, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        joint_ids: Read("int32", DYNAMIC_2D),
+        scratch: ReadWrite("int32", DYNAMIC_2D),
+        descendants: Write("int32", DYNAMIC_2D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(joint_ids, mode=[0])
+        if n > 0:
+            self.kernel(
+                *operands, cute.size(scratch, mode=[1]), cute.size(joint_ids, mode=[0])
+            ).launch(grid=(n, 1, 1), block=(1, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        joint_ids: GMemRead[I32],
+        scratch: GMemReadWrite[I32],
+        descendants: GMemWrite[I32],
+        scratch_extent1: Int32,
+        joint_ids_extent0: Int32,
+    ) -> None:
+        joint = cute.arch.block_idx()[0]
+        bodies = scratch_extent1
+        joints = joint_ids_extent0
+        for _ in cutlass.range(cute.arch.thread_idx()[0], 1, cute.arch.block_dim()[0]):
+            scratch.store(joint_ids.load((joint, 1)), (joint, 0))
+            pending = cutlass.Int32(1)
+            visited = cutlass.Int32(0)
+            valid = cutlass.Boolean(True)
+            while pending > 0 and visited < bodies and valid:
+                pending -= 1
+                body = cutlass.Int32(scratch.load((joint, pending)))
+                descendants.store(body, (joint, visited))
+                visited += 1
+                for child in cutlass.range(joints):
+                    if joint_ids.load((child, 0)) == body:
+                        if pending < bodies:
+                            scratch.store(joint_ids.load((child, 1)), (joint, pending))
+                            pending += 1
+                        else:
+                            valid = False
+            descendants.store(visited if valid and pending == 0 else -1, (joint, bodies))
+
+
+@aot_kernel("model_control_joint_preload")
+class JointPreloadKernel(CuteKernel[ControlSpec]):
+    @classmethod
+    def default_spec(cls) -> ControlSpec:
+        return ControlSpec(32)
+
+    aot_name = "joint_preload"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        assert n > 0
+        return LaunchConfig(grid=((n + 31) // 32, 1, 1), block=(32, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        control: ReadWrite("float32", DYNAMIC_3D),
+        joints: Read("int32", DYNAMIC_1D),
+        ramps: Read("float32", DYNAMIC_2D),
+        shared_opening: Boolean,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(joints, mode=[0])
+        if n > 0:
+            self.kernel(
+                views.control,
+                views.joints,
+                views.ramps,
+                cutlass.Boolean(shared_opening),
+                cute.size(joints, mode=[0]),
+            ).launch(
+                grid=(cute.ceil_div(n, 32), cute.size(control, mode=[0]), 1),
+                block=(32, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        control: GMemReadWrite[F32],
+        joints: GMemRead[I32],
+        ramps: GMemRead[F32],
+        shared_opening: Boolean,
+        joints_extent0: Int32,
+    ) -> None:
+        i = cute.arch.block_idx()[0] * 32 + cute.arch.thread_idx()[0]
+        world = cute.arch.block_idx()[1]
+        if i < joints_extent0:
+            j = joints.load(i)
+            start, end, effort = (ramps.load((i, 0)), ramps.load((i, 1)), ramps.load((i, 2)))
+            opening = control.load((world, j, 0))
+            if shared_opening:
+                for other in cutlass.range(joints_extent0):
+                    opening = max(opening, control.load((world, joints.load(other), 0)))
+            fraction = (opening - start) / (end - start)
+            control.store(
+                control.load((world, j, 2)) + effort * min(1.0, max(0.0, fraction)), (world, j, 2)
+            )
+
+
+@aot_kernel("model_control_reset_surface")
+class ResetSurfaceKernel(CuteKernel[ControlSpec]):
+    @classmethod
+    def default_spec(cls) -> ControlSpec:
+        return ControlSpec(128)
+
+    aot_name = "reset_surface"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        assert n > 0
+        return LaunchConfig(grid=((n + 127) // 128, 1, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        target: Read("float32", DYNAMIC_3D),
+        velocity: Read("float32", DYNAMIC_3D),
+        rdot: Read("float32", DYNAMIC_4D),
+        points: Read("float32", DYNAMIC_3D),
+        owners: Read("int32", DYNAMIC_1D),
+        positions: Write("float32", DYNAMIC_3D),
+        speeds: Write("float32", DYNAMIC_3D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(positions, mode=[1])
+        worlds = cute.size(positions, mode=[0])
+        if n > 0 and worlds > 0:
+            self.kernel(
+                *operands, cute.size(positions, mode=[1]), cute.size(target, mode=[2])
+            ).launch(grid=(cute.ceil_div(n, 128), worlds, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        target: GMemRead[F32],
+        velocity: GMemRead[F32],
+        rdot: GMemRead[F32],
+        points: GMemRead[F32],
+        owners: GMemRead[I32],
+        positions: GMemWrite[F32],
+        speeds: GMemWrite[F32],
+        positions_extent1: Int32,
+        target_extent2: Int32,
+    ) -> None:
+        w = cute.arch.block_idx()[1]
+        p = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        if p < positions_extent1:
+            body = owners.load(p)
+            (rotation,) = local_arrays(1, (3, 3))
+            pose_matrix(target, w, body, rotation, target_extent2)
+            for i in cutlass.range_constexpr(3):
+                x, v = (target.load((w, body, i)), velocity.load((w, body, i)))
+                for a in cutlass.range_constexpr(3):
+                    x += rotation[i, a] * points.load((p, a, w))
+                    v += rdot.load((w, body, i, a)) * points.load((p, a, w))
+                positions.store(x, (w, p, i))
+                speeds.store(v, (w, p, i))
+
+
+@aot_kernel("model_control_reset_joints")
+class ResetJointsKernel(CuteKernel[ControlSpec]):
+    @classmethod
+    def default_spec(cls) -> ControlSpec:
+        return ControlSpec(1)
+
+    aot_name = "reset_joints"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        assert n > 0
+        return LaunchConfig(grid=(n, 1, 1), block=(1, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        target: ReadWrite("float32", DYNAMIC_3D),
+        joint_ids: Read("int32", DYNAMIC_2D),
+        joint_frames: Read("float32", DYNAMIC_4D),
+        order: Read("int32", DYNAMIC_1D),
+        qpos: Read("float32", DYNAMIC_2D),
+        qvel: Read("float32", DYNAMIC_2D),
+        velocity: ReadWrite("float32", DYNAMIC_3D),
+        angular: ReadWrite("float32", DYNAMIC_3D),
+        rdot: Write("float32", DYNAMIC_4D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(target, mode=[0])
+        if n > 0:
+            self.kernel(
+                *operands,
+                cute.size(order, mode=[0]),
+                cute.size(target, mode=[1]),
+                cute.size(target, mode=[2]),
+            ).launch(grid=(n, 1, 1), block=(1, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        target: GMemReadWrite[F32],
+        joint_ids: GMemRead[I32],
+        joint_frames: GMemRead[F32],
+        order: GMemRead[I32],
+        qpos: GMemRead[F32],
+        qvel: GMemRead[F32],
+        velocity: GMemReadWrite[F32],
+        angular: GMemReadWrite[F32],
+        rdot: GMemWrite[F32],
+        order_extent0: Int32,
+        target_extent1: Int32,
+        target_extent2: Int32,
+    ) -> None:
+        w = cute.arch.block_idx()[0]
+        parent_r, frame_r, child_r = local_arrays(3, (3, 3))
+        for index in cutlass.range(order_extent0):
+            joint = order.load(index)
+            parent, child, kind = (
+                joint_ids.load((joint, 0)),
+                joint_ids.load((joint, 1)),
+                joint_ids.load((joint, 2)),
+            )
+            angle, speed = (qpos.load((w, joint)), qvel.load((w, joint)))
+            joint_transform(
+                target,
+                joint_frames,
+                w,
+                joint,
+                parent,
+                child,
+                kind,
+                angle,
+                parent_r,
+                frame_r,
+                child_r,
+                target_extent2,
+            )
+            for i in cutlass.range_constexpr(3):
+                angular.store(0.0, (w, child, i))
+                velocity.store(0.0, (w, child, i))
+                if parent >= 0:
+                    angular.store(angular.load((w, parent, i)), (w, child, i))
+                    velocity.store(velocity.load((w, parent, i)), (w, child, i))
+                if kind == 1:
+                    angular.store(
+                        angular.load((w, child, i)) + frame_r[i, 2] * speed, (w, child, i)
+                    )
+                if kind == 2:
+                    velocity.store(
+                        velocity.load((w, child, i)) + frame_r[i, 2] * speed, (w, child, i)
+                    )
+            for i in cutlass.range_constexpr(3):
+                j, k = ((i + 1) % 3, (i + 2) % 3)
+                if parent >= 0:
+                    velocity.store(
+                        velocity.load((w, child, i))
+                        + (
+                            angular.load((w, parent, j))
+                            * (target.load((w, child, k)) - target.load((w, parent, k)))
+                            - angular.load((w, parent, k))
+                            * (target.load((w, child, j)) - target.load((w, parent, j)))
+                        ),
+                        (w, child, i),
+                    )
+                if kind == 1:
+                    for a in cutlass.range_constexpr(3):
+                        velocity.store(
+                            velocity.load((w, child, i))
+                            - speed
+                            * joint_frames.load((w, joint, 1, a))
+                            * (frame_r[j, 2] * child_r[k, a] - frame_r[k, 2] * child_r[j, a]),
+                            (w, child, i),
+                        )
+        for body in cutlass.range(target_extent1):
+            if target_extent2 == 12:
+                for i in cutlass.range_constexpr(3):
+                    for j in cutlass.range_constexpr(3):
+                        child_r[i, j] = target.load((w, body, 3 + 3 * j + i))
+            else:
+                q = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
+                for i in cutlass.range_constexpr(4):
+                    q[i] = target.load((w, body, 3 + i))
+                quaternion_matrix(q, child_r)
+            for i in cutlass.range_constexpr(3):
+                j, k = ((i + 1) % 3, (i + 2) % 3)
+                for a in cutlass.range_constexpr(3):
+                    rdot.store(
+                        angular.load((w, body, j)) * child_r[k, a]
+                        - angular.load((w, body, k)) * child_r[j, a],
+                        (w, body, i, a),
+                    )
+
+
+@aot_kernel("model_control_kinematic_drive")
+class KinematicDriveKernel(CuteKernel[ControlSpec]):
+    @classmethod
+    def default_spec(cls) -> ControlSpec:
+        return ControlSpec(1)
+
+    aot_name = "kinematic_drive"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        assert n > 0
+        return LaunchConfig(grid=(n, 1, 1), block=(1, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        target: ReadWrite("float32", DYNAMIC_3D),
+        joint_ids: Read("int32", DYNAMIC_2D),
+        joint_frames: Read("float32", DYNAMIC_4D),
+        joint_control: Write("float32", DYNAMIC_3D),
+        targets: Read("pointer", (), align=4),
+        targets_d0: Int32,
+        targets_d1: Int32,
+        targets_s0: Int64,
+        targets_s1: Int64,
+        clock: Read("pointer", (), align=4),
+        clock_d0: Int32,
+        clock_s0: Int64,
+        dt: Float32,
+        steps_per_key: Int32,
+        status: Write("int32", DYNAMIC_2D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(target, mode=[0])
+        if n > 0:
+            targets_view: GMemRead[F32] = GMemRead(
+                cute.make_tensor(
+                    cute.recast_ptr(targets, dtype=cutlass.Float32),
+                    cute.make_layout((targets_d0, targets_d1), stride=(targets_s0, targets_s1)),
+                ),
+                alignment_bytes=4,
+            )
+            clock_view: GMemRead[I32] = GMemRead(
+                cute.make_tensor(
+                    cute.recast_ptr(clock, dtype=cutlass.Int32),
+                    cute.make_layout((clock_d0,), stride=(clock_s0,)),
+                ),
+                alignment_bytes=4,
+            )
+            status_view: GMemWrite[I32] = GMemWrite(
+                ControlStatus(
+                    self.spec,
+                    status.iterator,
+                    cute.get(status.stride, mode=[0]),
+                    cutlass.Int64(cute.get(status.stride, mode=[1])),
+                ),
+                alignment_bytes=4,
+            )
+            self.kernel(
+                views.target,
+                views.joint_ids,
+                views.joint_frames,
+                views.joint_control,
+                status_view,
+                targets_view,
+                clock_view,
+                dt,
+                steps_per_key,
+                targets_d0,
+                cute.size(joint_ids, mode=[0]),
+                cute.size(target, mode=[2]),
+            ).launch(grid=(n, 1, 1), block=(1, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        target: GMemReadWrite[F32],
+        joint_ids: GMemRead[I32],
+        joint_frames: GMemRead[F32],
+        joint_control: GMemWrite[F32],
+        status: GMemWrite[I32],
+        targets: GMemRead[F32],
+        clock: GMemRead[I32],
+        dt: Float32,
+        steps_per_key: Int32,
+        targets_extent0: Int32,
+        joint_ids_extent0: Int32,
+        target_extent2: Int32,
+    ) -> None:
+        w = cute.arch.block_idx()[0]
+        keys = targets_extent0
+        if cute.arch.thread_idx()[0] == 0:
+            key = cutlass.Int32(clock.load(1)) // steps_per_key
+            alpha = (
+                cutlass.Float32(cutlass.Int32(clock.load(1)) % steps_per_key + 1) / steps_per_key
+            )
+            if key + 1 >= keys:
+                status.store(cutlass.Int32(2), w)
+            else:
+                column = cutlass.Int32(0)
+                parent_r, frame_r, child_r = local_arrays(3, (3, 3), cutlass.Float32)
+                for joint in cutlass.range(joint_ids_extent0):
+                    parent, child, kind = (
+                        cutlass.Int32(joint_ids.load((joint, 0))),
+                        cutlass.Int32(joint_ids.load((joint, 1))),
+                        cutlass.Int32(joint_ids.load((joint, 2))),
+                    )
+                    angle = cutlass.Float32(0)
+                    if kind != 0:
+                        old, following = (
+                            cutlass.Float32(targets.load((key, column))),
+                            cutlass.Float32(targets.load((key + 1, column))),
+                        )
+                        angle = old + alpha * (following - old)
+                        joint_control.store(cutlass.Float32(angle), (w, joint, 0))
+                        joint_control.store(
+                            cutlass.Float32((following - old) / (steps_per_key * dt)), (w, joint, 1)
+                        )
+                        column += 1
+                    joint_transform(
+                        target,
+                        joint_frames,
+                        w,
+                        joint,
+                        parent,
+                        child,
+                        kind,
+                        angle,
+                        parent_r,
+                        frame_r,
+                        child_r,
+                        target_extent2,
+                    )
+
+
+@aot_kernel("model_control_joint_drive")
+@variants(
+    JointDriveSpec(False, False, 6),
+    JointDriveSpec(False, True, 6),
+    JointDriveSpec(True, False, 6),
+    JointDriveSpec(True, True, 6),
+    JointDriveSpec(True, False, 12),
+    JointDriveSpec(True, True, 12),
+)
+class JointDriveKernel(CuteKernel[JointDriveSpec]):
+    @classmethod
+    def default_spec(cls) -> JointDriveSpec:
+        return JointDriveSpec(False, False, 6)
+
+    aot_name = "joint_drive"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        assert n > 0
+        return LaunchConfig(grid=(n, 1, 1), block=(1, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        committed: Read("float32", DYNAMIC_3D),
+        joint_ids: Read("int32", DYNAMIC_2D),
+        joint_frames: Read("float32", DYNAMIC_4D),
+        joint_control: Write("float32", DYNAMIC_3D),
+        keys: Read("float32", DYNAMIC_2D, enabled=not self.spec.sampled),
+        descendants: Read("int32", DYNAMIC_2D, enabled=self.spec.gravity_compensation),
+        masses: Read("float32", DYNAMIC_2D, enabled=self.spec.gravity_compensation),
+        gravity: Read("float32", DYNAMIC_2D, enabled=self.spec.gravity_compensation),
+        clock: Read("pointer", (), align=4),
+        clock_d0: Int32,
+        clock_s0: Int64,
+        targets: Read("pointer", (), align=4),
+        targets_d0: Int32,
+        targets_d1: Int32,
+        targets_s0: Int64,
+        targets_s1: Int64,
+        update_velocity: Boolean,
+        dt: Float32,
+        status: Write("int32", DYNAMIC_2D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        joints = cute.size(joint_ids, mode=[0])
+        worlds = cute.size(committed, mode=[0])
+        if joints > 0 and worlds > 0:
+            if cutlass.const_expr(not self.spec.sampled):
+                assert keys is not None
+                keys_view: GMemRead[F32] = views.keys
+                keys_views = (keys_view.slice((None, 0)),)
+                keys_count = cutlass.Int32(cute.size(keys, mode=[0]))
+            else:
+                keys_views = ()
+                keys_count = cutlass.Int32(0)
+            descendants_views: tuple[GMemRead[I32], ...] = (
+                (views.descendants,) if descendants is not None else ()
+            )
+            masses_views: tuple[GMemRead[F32], ...] = (views.masses,) if masses is not None else ()
+            gravity_views: tuple[GMemRead[F32], ...] = (
+                (views.gravity,) if gravity is not None else ()
+            )
+            clock_view: GMemRead[I32] = GMemRead(
+                cute.make_tensor(
+                    cute.recast_ptr(clock, dtype=cutlass.Int32),
+                    cute.make_layout((clock_d0,), stride=(clock_s0,)),
+                ),
+                alignment_bytes=4,
+            )
+            targets_view: GMemRead[F32] = GMemRead(
+                cute.make_tensor(
+                    cute.recast_ptr(targets, dtype=cutlass.Float32),
+                    cute.make_layout((targets_d0, targets_d1), stride=(targets_s0, targets_s1)),
+                ),
+                alignment_bytes=4,
+            )
+            status_view: GMemWrite[I32] = GMemWrite(
+                ControlStatus(
+                    self.spec,
+                    status.iterator,
+                    cute.get(status.stride, mode=[0]),
+                    cutlass.Int64(cute.get(status.stride, mode=[1])),
+                ),
+                alignment_bytes=4,
+            )
+            self.kernel(
+                (),
+                views.committed,
+                views.joint_ids,
+                views.joint_frames,
+                views.joint_control,
+                status_view,
+                clock_view,
+                keys_views,
+                targets_view,
+                descendants_views,
+                masses_views,
+                gravity_views,
+                update_velocity,
+                dt,
+                targets_d0,
+                cute.size(committed, mode=[1]),
+                keys_count,
+            ).launch(grid=(joints, worlds, 1), block=(1, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        action_views: tuple[GMemWrite[F32], ...],
+        committed: GMemRead[F32],
+        joint_ids: GMemRead[I32],
+        joint_frames: GMemRead[F32],
+        joint_control: GMemWrite[F32],
+        status: GMemWrite[I32],
+        clock: GMemRead[I32],
+        keys_views: tuple[GMemRead[F32], ...],
+        targets: GMemRead[F32],
+        descendants_views: tuple[GMemRead[I32], ...],
+        masses_views: tuple[GMemRead[F32], ...],
+        gravity_views: tuple[GMemRead[F32], ...],
+        update_velocity: Boolean,
+        dt: Float32,
+        targets_count: Int32,
+        bodies_count: Int32,
+        keys_count: Int32,
+    ) -> None:
+        joint_drive(
+            action_views,
+            self.spec.gravity_compensation,
+            self.spec.sampled,
+            self.spec.body_dofs,
+            committed,
+            joint_ids,
+            joint_frames,
+            joint_control,
+            status,
+            clock,
+            keys_views,
+            targets,
+            descendants_views,
+            masses_views,
+            gravity_views,
+            update_velocity,
+            dt,
+            targets_count,
+            bodies_count,
+            keys_count,
+            False,
+        )
+
+
+@aot_kernel("model_control_recorded_drive_io")
+@variants(
+    RecordedDriveIoSpec(False, 6), RecordedDriveIoSpec(True, 6), RecordedDriveIoSpec(True, 12)
+)
+class RecordedDriveIoKernel(CuteKernel[RecordedDriveIoSpec]):
+    @classmethod
+    def default_spec(cls) -> RecordedDriveIoSpec:
+        return RecordedDriveIoSpec(False, 6)
+
+    aot_name = "recorded_drive_io"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        assert n > 0
+        return LaunchConfig(grid=(n, 1, 1), block=(1, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        committed: Read("float32", DYNAMIC_3D),
+        joint_ids: Read("int32", DYNAMIC_2D),
+        joint_frames: Read("float32", DYNAMIC_4D),
+        joint_control: Write("float32", DYNAMIC_3D),
+        clock: Read("int32", DYNAMIC_1D),
+        targets: Read("float32", DYNAMIC_2D),
+        descendants: Read("int32", DYNAMIC_2D, enabled=self.spec.gravity_compensation),
+        masses: Read("float32", DYNAMIC_2D, enabled=self.spec.gravity_compensation),
+        gravity: Read("float32", DYNAMIC_2D, enabled=self.spec.gravity_compensation),
+        action: Write("float32", DYNAMIC_2D),
+        update_velocity: Boolean,
+        dt: Float32,
+        status: Write("int32", DYNAMIC_2D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        joints = cute.size(joint_ids, mode=[0])
+        worlds = cute.size(committed, mode=[0])
+        if joints > 0 and worlds > 0:
+            descendants_views: tuple[GMemRead[I32], ...] = (
+                (views.descendants,) if descendants is not None else ()
+            )
+            masses_views: tuple[GMemRead[F32], ...] = (views.masses,) if masses is not None else ()
+            gravity_views: tuple[GMemRead[F32], ...] = (
+                (views.gravity,) if gravity is not None else ()
+            )
+            action_view: GMemWrite[F32] = views.action
+            status_view: GMemWrite[I32] = GMemWrite(
+                ControlStatus(
+                    self.spec,
+                    status.iterator,
+                    cute.get(status.stride, mode=[0]),
+                    cutlass.Int64(cute.get(status.stride, mode=[1])),
+                ),
+                alignment_bytes=4,
+            )
+            self.kernel(
+                (action_view,),
+                views.committed,
+                views.joint_ids,
+                views.joint_frames,
+                views.joint_control,
+                status_view,
+                views.clock,
+                (),
+                views.targets,
+                descendants_views,
+                masses_views,
+                gravity_views,
+                update_velocity,
+                dt,
+                cute.size(targets, mode=[0]),
+                cute.size(committed, mode=[1]),
+                cutlass.Int32(0),
+            ).launch(grid=(joints, worlds, 1), block=(1, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        action_views: tuple[GMemWrite[F32], ...],
+        committed: GMemRead[F32],
+        joint_ids: GMemRead[I32],
+        joint_frames: GMemRead[F32],
+        joint_control: GMemWrite[F32],
+        status: GMemWrite[I32],
+        clock: GMemRead[I32],
+        keys_views: tuple[GMemRead[F32], ...],
+        targets: GMemRead[F32],
+        descendants_views: tuple[GMemRead[I32], ...],
+        masses_views: tuple[GMemRead[F32], ...],
+        gravity_views: tuple[GMemRead[F32], ...],
+        update_velocity: Boolean,
+        dt: Float32,
+        targets_count: Int32,
+        bodies_count: Int32,
+        keys_count: Int32,
+    ) -> None:
+        joint_drive(
+            action_views,
+            self.spec.gravity_compensation,
+            True,
+            self.spec.body_dofs,
+            committed,
+            joint_ids,
+            joint_frames,
+            joint_control,
+            status,
+            clock,
+            keys_views,
+            targets,
+            descendants_views,
+            masses_views,
+            gravity_views,
+            update_velocity,
+            dt,
+            targets_count,
+            bodies_count,
+            keys_count,
+            True,
+        )

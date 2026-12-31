@@ -13,9 +13,7 @@ class PairSpec(KernelSpec):
 
     def validate(self) -> None:
         assert (
-            type(self.kind) is int
-            and type(self.analytic) is bool
-            and type(self.terminal) is bool
+            type(self.kind) is int and type(self.analytic) is bool and type(self.terminal) is bool
         )
         assert (self.kind, self.analytic, self.terminal) in (
             (0, False, False),

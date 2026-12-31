@@ -95,10 +95,7 @@ def feature_ids(
             (
                 world,
                 source_integers.load(
-                    (
-                        world,
-                        source_integers.load((world, Field.shape_geometry)) + S.proxies,
-                    )
+                    (world, source_integers.load((world, Field.shape_geometry)) + S.proxies)
                 )
                 + a
                 - shape,
@@ -109,11 +106,7 @@ def feature_ids(
                 (
                     world,
                     source_integers.load(
-                        (
-                            world,
-                            source_integers.load((world, Field.shape_geometry))
-                            + S.proxies,
-                        )
+                        (world, source_integers.load((world, Field.shape_geometry)) + S.proxies)
                     )
                     + b
                     - shape,
@@ -123,20 +116,10 @@ def feature_ids(
         ids[0] = a
     else:
         u = source_integers.load(
-            (
-                world,
-                source_integers.load((world, Field.surface_edge_indices))
-                + 4 * (a - edge)
-                + 2,
-            )
+            (world, source_integers.load((world, Field.surface_edge_indices)) + 4 * (a - edge) + 2)
         )
         v = source_integers.load(
-            (
-                world,
-                source_integers.load((world, Field.surface_edge_indices))
-                + 4 * (a - edge)
-                + 3,
-            )
+            (world, source_integers.load((world, Field.surface_edge_indices)) + 4 * (a - edge) + 3)
         )
         ids[0], ids[1] = (min(u, v), max(u, v))
     offset = 2 if a >= edge and a < face else 1
@@ -144,20 +127,10 @@ def feature_ids(
         ids[offset] = b
     elif b < face:
         u = source_integers.load(
-            (
-                world,
-                source_integers.load((world, Field.surface_edge_indices))
-                + 4 * (b - edge)
-                + 2,
-            )
+            (world, source_integers.load((world, Field.surface_edge_indices)) + 4 * (b - edge) + 2)
         )
         v = source_integers.load(
-            (
-                world,
-                source_integers.load((world, Field.surface_edge_indices))
-                + 4 * (b - edge)
-                + 3,
-            )
+            (world, source_integers.load((world, Field.surface_edge_indices)) + 4 * (b - edge) + 3)
         )
         ids[offset], ids[offset + 1] = (min(u, v), max(u, v))
     elif b < shape:
@@ -165,9 +138,7 @@ def feature_ids(
             ids[1 + h] = source_integers.load(
                 (
                     world,
-                    source_integers.load((world, Field.surface_tri_indices))
-                    + 3 * (b - face)
-                    + h,
+                    source_integers.load((world, Field.surface_tri_indices)) + 3 * (b - face) + h,
                 )
             )
 
@@ -190,20 +161,12 @@ def reduce_key(
     )
     a, b = (cutlass.Int32(key[0]), cutlass.Int32(key[1]))
     if a >= edge and a < face:
-        key[0] = _mesh_feature(
-            world, a - edge, ids, weights, 0, 2, source_integers=source_integers
-        )
-        key[1] = _mesh_feature(
-            world, b - edge, ids, weights, 2, 2, source_integers=source_integers
-        )
+        key[0] = _mesh_feature(world, a - edge, ids, weights, 0, 2, source_integers=source_integers)
+        key[1] = _mesh_feature(world, b - edge, ids, weights, 2, 2, source_integers=source_integers)
     elif b >= face and b < shape:
-        key[1] = _mesh_feature(
-            world, b - face, ids, weights, 1, 3, source_integers=source_integers
-        )
+        key[1] = _mesh_feature(world, b - face, ids, weights, 1, 3, source_integers=source_integers)
     elif b >= edge and b < face:
-        key[1] = _mesh_feature(
-            world, b - edge, ids, weights, 1, 2, source_integers=source_integers
-        )
+        key[1] = _mesh_feature(world, b - edge, ids, weights, 1, 2, source_integers=source_integers)
     if (a < shape or b >= shape) and key[0] > key[1]:
         saved = cutlass.Int32(key[0])
         key[0], key[1] = (key[1], saved)
@@ -245,11 +208,7 @@ def geometry_support(
                 -1
                 - right
                 - source_integers.load(
-                    (
-                        world,
-                        source_integers.load((world, Field.shape_geometry))
-                        + S.triangles,
-                    )
+                    (world, source_integers.load((world, Field.shape_geometry)) + S.triangles)
                 )
             )
 

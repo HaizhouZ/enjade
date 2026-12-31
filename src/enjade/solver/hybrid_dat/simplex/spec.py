@@ -18,9 +18,10 @@ TERMS = 14
 @dataclass(frozen=True)
 class SimplexSpec(KernelSpec):
     threads: int = 128
+    prepare_only: bool = False
 
     def validate(self) -> None:
-        assert self.threads == 128
+        assert self.threads == 128 and type(self.prepare_only) is bool
 
     @staticmethod
     @overload
@@ -31,9 +32,7 @@ class SimplexSpec(KernelSpec):
     @staticmethod
     def table_words(n: int | Integer, pitch: int | Integer) -> int | Integer:
         return (
-            pitch * (TERMS * (8 + 2) + 2 * 8 + 3 * 4)
-            + n * (Groups * (Width // 32) * 4)
-            + 7
+            pitch * (TERMS * (8 + 2) + 2 * 8 + 3 * 4) + n * (Groups * (Width // 32) * 4) + 7
         ) // 8
 
     @staticmethod
@@ -58,6 +57,4 @@ class SimplexSpec(KernelSpec):
         if columns > N:
             return 2 * N * N
         table = SimplexSpec.table_words(columns, (rows + 31) & -32)
-        return min(
-            2 * N * N, 2 * columns**2 + SimplexSpec.header_words(columns, 0) + table
-        )
+        return min(2 * N * N, 2 * columns**2 + SimplexSpec.header_words(columns, 0) + table)

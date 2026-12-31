@@ -43,9 +43,7 @@ def pose_matrix(
 
 @common_kernel
 @cute.jit
-def quaternion_multiply(
-    a: CuteTensorLike, b: CuteTensorLike, q: CuteTensorLike
-) -> None:
+def quaternion_multiply(a: CuteTensorLike, b: CuteTensorLike, q: CuteTensorLike) -> None:
     q[0] = a[0] * b[0]
     for i in cutlass.range_constexpr(3):
         q[0] -= a[i + 1] * b[i + 1]
@@ -64,11 +62,7 @@ def rotation_increment(theta: CuteTensorLike, q: CuteTensorLike) -> None:
     for i in cutlass.range_constexpr(3):
         square += theta[i] * theta[i]
     angle = cute.math.sqrt(square)
-    scale = (
-        0.5 - square / 48
-        if square < 1e-8
-        else cute.math.sin(0.5 * angle) / max(angle, 1e-20)
-    )
+    scale = 0.5 - square / 48 if square < 1e-8 else cute.math.sin(0.5 * angle) / max(angle, 1e-20)
     q[0] = cute.math.cos(0.5 * angle)
     for i in cutlass.range_constexpr(3):
         q[i + 1] = theta[i] * scale
@@ -132,9 +126,7 @@ def inverse6(H: CuteTensorLike, inv: CuteTensorLike, valid: CuteTensorLike) -> N
 
 @common_kernel
 @cute.jit
-def pair_ownership(
-    I: GMemRead[I32], ids: CuteTensorLike, result: CuteTensorLike
-) -> None:
+def pair_ownership(I: GMemRead[I32], ids: CuteTensorLike, result: CuteTensorLike) -> None:
     result[0], result[1] = (0, 1)
     flags = I.load(Field.particle_flags)
     prescribed = cutlass.Boolean(True)
@@ -193,9 +185,7 @@ def corner_position(
     if data_extent > 16:
         body = cutlass.Int32(Data.load((world, 16 + corner, slot))) - 1
     if body >= 0:
-        R = cute.make_rmem_tensor(
-            cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32
-        )
+        R = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
         pose_matrix(Pose, world, body, R, pose_extent)
         for i in cutlass.range_constexpr(3):
             out[i] = Pose.load((world, body, i))
@@ -235,9 +225,7 @@ def curve_fraction(
 
 @common_kernel
 @cute.jit
-def inverse_frame(
-    A: CuteTensorLike, inverse: CuteTensorLike, valid: CuteTensorLike
-) -> None:
+def inverse_frame(A: CuteTensorLike, inverse: CuteTensorLike, valid: CuteTensorLike) -> None:
     det = cutlass.Float32(0.0)
     for i in cutlass.range_constexpr(3):
         j, k = (i + 1) % 3, (i + 2) % 3

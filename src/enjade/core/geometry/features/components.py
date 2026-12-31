@@ -48,12 +48,8 @@ class ShapeStateData(ContractBase):
     ) -> ShapeStateData:
         """Borrow triangle connectivity or swept support from fixed packed offsets."""
         meta = I.load(Field.shape_geometry)
-        shapes = PackedShapeIntegers(
-            ShapeTableSpec(S.shape_stride), I, I.load(meta + S.shapes)
-        )
-        data = PackedShapeScalars(
-            ShapeTableSpec(S.data_stride), F, I.load(meta + S.data)
-        )
+        shapes = PackedShapeIntegers(ShapeTableSpec(S.shape_stride), I, I.load(meta + S.shapes))
+        data = PackedShapeScalars(ShapeTableSpec(S.data_stride), F, I.load(meta + S.data))
         vertices = PackedShapeScalars(ShapeTableSpec(3), F, I.load(meta + S.points))
         triangle_count = I.load(meta + S.triangles)
         if motion is not None:
@@ -68,9 +64,7 @@ class ShapeStateData(ContractBase):
                 vertices=vertices,
                 radii=radii,
             )
-        triangles = PackedShapeIntegers(
-            ShapeTableSpec(3), I, I.load(Field.surface_tri_indices)
-        )
+        triangles = PackedShapeIntegers(ShapeTableSpec(3), I, I.load(Field.surface_tri_indices))
         return cls(
             pose,
             shapes,
@@ -165,17 +159,13 @@ class PackedPoseWindow(KernelComponent[ShapeTableSpec]):
         self, coord: tuple[int | Integer, int | Integer, int | Integer]
     ) -> float | Float:
         _, body, field = coord
-        return self._source.load(
-            (0, 0, (self._world * self._bodies + body) * self._width + field)
-        )
+        return self._source.load((0, 0, (self._world * self._bodies + body) * self._width + field))
 
 
 class PackedPositionWindow(KernelComponent[ShapeTableSpec]):
     """Borrow one world's contiguous XYZ rows while retaining its world offset."""
 
-    def __init__(
-        self, spec: ShapeTableSpec, source: GMemRead[F32], world: int | Integer
-    ) -> None:
+    def __init__(self, spec: ShapeTableSpec, source: GMemRead[F32], world: int | Integer) -> None:
         super().__init__(spec, source, world)
         self._source = source
         self._world = world

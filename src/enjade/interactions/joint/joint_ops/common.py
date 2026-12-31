@@ -29,19 +29,13 @@ def affine_joint_geometry(
     Frame rotations are model inputs. All current axes and points come from A.
     Slider coordinates use the inverse parent frame, not rigid dot products.
     """
-    point = cute.make_rmem_tensor(
-        cute.make_ordered_layout((2, 3), order=(1, 0)), cutlass.Float32
-    )
+    point = cute.make_rmem_tensor(cute.make_ordered_layout((2, 3), order=(1, 0)), cutlass.Float32)
     axes, local_axes = local_arrays(2, (2, 3, 3))
-    inverse = cute.make_rmem_tensor(
-        cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32
-    )
+    inverse = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
     d, relative = local_arrays(2)
     for side in cutlass.range_constexpr(2):
         q = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
-        U = cute.make_rmem_tensor(
-            cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32
-        )
+        U = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
         for i in cutlass.range_constexpr(4):
             q[i] = frames[side, 3 + i]
         quaternion_matrix(q, U)
@@ -114,15 +108,10 @@ def affine_joint_geometry(
             for j in cutlass.range_constexpr(3):
                 if (kind == 0 or kind == 2 or (kind == 1 and j == 2)) and part > 0:
                     jacobian[3 + 3 * j + i, 0] = (
-                        length
-                        * sign
-                        * cutlass.Float32(i == axis)
-                        * local_axes[side, part - 1, j]
+                        length * sign * cutlass.Float32(i == axis) * local_axes[side, part - 1, j]
                     )
         drive[0] = 0.0
         if kind == 1:
-            drive[0] = (relative[0] * change[1] - relative[1] * change[0]) / max(
-                square, 1e-12
-            )
+            drive[0] = (relative[0] * change[1] - relative[1] * change[0]) / max(square, 1e-12)
         elif kind == 2:
             drive[0] = change[2]

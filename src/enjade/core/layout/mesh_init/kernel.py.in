@@ -1,0 +1,3122 @@
+"""Element and vertex operations on compiled model arrays."""
+
+from __future__ import annotations
+
+from cutlass.cute import Boolean, Int32, Int64
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, aot_kernel, variants
+from kCuteDSL.core import CuteKernel, GMemRead, GMemReadWrite, GMemWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, F64, I32, I64, U32, CuteStreamLike, CuteTensorLike, IndexLike
+
+from enjade.backend.device.common import key_lower_bound
+from enjade.backend.device.components import AtomicCounts, AtomicFlags
+from enjade.backend.device.spec import DYNAMIC_1D, DYNAMIC_2D, DYNAMIC_3D, ROW_MAJOR, Addressable
+from enjade.backend.math.common import cofactor, determinant, nextafter
+from enjade.backend.math.spec import RealLike
+from enjade.backend.views.common import local_arrays
+from enjade.core.layout.body_math.common import quaternion_matrix
+from enjade.core.layout.mesh_init.components import (
+    ComponentParents,
+    EdgeIncidence,
+    IndexReport,
+    ShellReport,
+)
+from enjade.core.layout.mesh_init.spec import ComparisonSpec, MeshSpec
+from enjade.core.layout.mesh_init.workspace import ReductionWorkspace
+
+
+@aot_kernel("mesh_plate_bending_kernel")
+class PlateBendingKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "plate_bending_kernel"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        TriIndices: Read("int32", DYNAMIC_2D),
+        TriAreas: Read("float32", DYNAMIC_1D),
+        EdgeIndices: Read("int32", DYNAMIC_2D),
+        EdgeRestLength: Read("float32", DYNAMIC_1D),
+        EdgeBendingProperties: ReadWrite("float32", DYNAMIC_2D),
+        Offsets: Read("int32", DYNAMIC_1D),
+        Entries: Read("int32", DYNAMIC_1D),
+        modulus: RealLike,
+        damping: RealLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(EdgeIndices, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(EdgeIndices, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        TriIndices: GMemRead[I32],
+        TriAreas: GMemRead[F32],
+        EdgeIndices: GMemRead[I32],
+        EdgeRestLength: GMemRead[F32],
+        EdgeBendingProperties: GMemReadWrite[F32],
+        Offsets: GMemRead[I32],
+        Entries: GMemRead[I32],
+        modulus: RealLike,
+        damping: RealLike,
+        edgeindices_extent0: IndexLike,
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            edge = _block * 128 + _lane
+            if edge < edgeindices_extent0:
+                if cutlass.Int32(EdgeIndices.load((edge, 1))) >= 0:
+                    u, v = (
+                        cutlass.Int32(EdgeIndices.load((edge, 2))),
+                        cutlass.Int32(EdgeIndices.load((edge, 3))),
+                    )
+                    area = cutlass.Float32(0)
+                    entry = cutlass.Int32(Offsets.load(u))
+                    while entry < cutlass.Int32(Offsets.load(u + 1)):
+                        triangle = cutlass.Int32(Entries.load(entry)) // 3
+                        contains = cutlass.Boolean(False)
+                        for i in cutlass.range_constexpr(3):
+                            contains = contains or TriIndices.load((triangle, i)) == v
+                        if contains:
+                            area += cutlass.Float32(TriAreas.load(triangle))
+                        entry += 1
+                    EdgeBendingProperties.store(
+                        cutlass.Float32(
+                            modulus * cutlass.Float32(EdgeRestLength.load(edge)) / area
+                        ),
+                        (edge, 0),
+                    )
+                EdgeBendingProperties.store(
+                    cutlass.Float32(
+                        EdgeBendingProperties.load((edge, 0)) * cutlass.Float32(damping)
+                    ),
+                    (edge, 1),
+                )
+
+
+@aot_kernel("mesh_tag_components")
+class TagComponentsKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "tag_components"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        parent: Read("int32", DYNAMIC_1D),
+        flags: ReadWrite("int32", DYNAMIC_1D),
+        first: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(parent, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(parent, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        parent: GMemRead[I32],
+        flags: GMemReadWrite[I32],
+        first: IndexLike,
+        parent_extent0: IndexLike,
+    ) -> None:
+        vertex = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        if vertex < parent_extent0:
+            root = cutlass.Int32(vertex)
+            while parent.load(root) != root:
+                root = parent.load(root)
+            flags.store(flags.load(vertex) & 3 | first + root + 1 << 2, vertex)
+
+
+@aot_kernel("mesh_component_keys")
+class ComponentKeysKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "component_keys"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Parent: Read("int32", DYNAMIC_1D),
+        Keys: Write("uint32", DYNAMIC_2D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Parent, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Parent, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self, Parent: GMemRead[I32], Keys: GMemWrite[U32], parent_extent0: IndexLike
+    ) -> None:
+        index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        if index < parent_extent0:
+            root = cutlass.Int32(index)
+            while cutlass.Int32(Parent.load(root)) != root:
+                root = cutlass.Int32(Parent.load(root))
+            Keys.store(cutlass.Uint32(root), (index, 0))
+
+
+@aot_kernel("mesh_topology_keys")
+class TopologyKeysKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "topology_keys"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Edges: Read("int32", DYNAMIC_2D),
+        Keys: Write("uint32", DYNAMIC_2D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Edges, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Edges, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(self, Edges: GMemRead[I32], Keys: GMemWrite[U32], edges_extent0: IndexLike) -> None:
+        index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        if index < edges_extent0:
+            u, v = (cutlass.Int32(Edges.load((index, 2))), cutlass.Int32(Edges.load((index, 3))))
+            if u == v:
+                v = -1 - index
+            Keys.store(cutlass.Uint32(min(u, v)), (index, 0))
+            Keys.store(cutlass.Uint32(max(u, v)), (index, 1))
+
+
+@aot_kernel("mesh_pack_vertices")
+class PackVerticesKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "pack_vertices"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Mask: Read("int32", DYNAMIC_1D),
+        Prefix: Read("int32", DYNAMIC_1D),
+        Vertices: Write("int32", DYNAMIC_1D),
+        Meta: Write("int32", DYNAMIC_1D),
+        slot: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Mask, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Mask, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Mask: GMemRead[I32],
+        Prefix: GMemRead[I32],
+        Vertices: GMemWrite[I32],
+        Meta: GMemWrite[I32],
+        slot: IndexLike,
+        mask_extent0: IndexLike,
+    ) -> None:
+        index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        if index < mask_extent0:
+            active = cutlass.Int32(Prefix.load(index))
+            if cutlass.Int32(Mask.load(index)) != 0:
+                Vertices.store(index, active - 1)
+            else:
+                Vertices.store(index, mask_extent0 - 1 - index + active)
+            if index == mask_extent0 - 1:
+                Meta.store(cutlass.Int32(Prefix.load(index)), slot)
+
+
+@aot_kernel("mesh_body_points")
+class BodyPointsKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "body_points"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Points: Read("float32", DYNAMIC_2D),
+        Pose: Read("float32", DYNAMIC_1D),
+        Result: Write("float32", DYNAMIC_2D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Points, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Points, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Points: GMemRead[F32],
+        Pose: GMemRead[F32],
+        Result: GMemWrite[F32],
+        points_extent0: IndexLike,
+    ) -> None:
+        block = cute.arch.block_idx()[0]
+        for lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = block * 128 + lane
+            if index < points_extent0:
+                q = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
+                r = cute.make_rmem_tensor(
+                    cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32
+                )
+                for i in cutlass.range_constexpr(4):
+                    q[i] = cutlass.Float32(Pose.load(3 + i))
+                quaternion_matrix(q, r)
+                for i in cutlass.range_constexpr(3):
+                    value = cutlass.Float32(0)
+                    for j in cutlass.range_constexpr(3):
+                        value += cutlass.Float32(Points.load((index, j))) * r[i, j]
+                    Result.store(cutlass.Float32(value + cutlass.Float32(Pose.load(i))), (index, i))
+
+
+@aot_kernel("mesh_offset_indices")
+class OffsetIndicesKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "offset_indices"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Rows: Read("int32", DYNAMIC_2D),
+        Indices: Write("int32", DYNAMIC_2D),
+        offset: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Rows, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Rows, mode=[0]), cute.size(Rows, mode=[1])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Rows: GMemRead[I32],
+        Indices: GMemWrite[I32],
+        offset: IndexLike,
+        rows_extent0: IndexLike,
+        rows_extent1: IndexLike,
+    ) -> None:
+        block = cute.arch.block_idx()[0]
+        for lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = block * 128 + lane
+            if index < rows_extent0:
+                for i in cutlass.range(rows_extent1):
+                    value = cutlass.Int32(Rows.load((index, i)))
+                    Indices.store(value if value < 0 else value + offset, (index, i))
+
+
+@aot_kernel("mesh_collision_filter")
+class CollisionFilterKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "collision_filter"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Ids: Read("int32", DYNAMIC_2D),
+        Filter: Write("int32", DYNAMIC_2D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Ids, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Ids, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(self, Ids: GMemRead[I32], Filter: GMemWrite[I32], ids_extent0: IndexLike) -> None:
+        index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        if index < ids_extent0:
+            parent, child = (
+                cutlass.Int32(Ids.load((index, 0))),
+                cutlass.Int32(Ids.load((index, 1))),
+            )
+            if parent >= 0 and Ids.load((index, 2)) == 0:
+                Filter.store(1, (parent, child))
+                Filter.store(1, (child, parent))
+
+
+@aot_kernel("mesh_rigid_edges")
+class RigidEdgesKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "rigid_edges"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Keys: Read("uint32", DYNAMIC_2D),
+        Reps: Read("int32", DYNAMIC_1D),
+        Edges: Write("int32", DYNAMIC_2D),
+        offset: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Edges, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Edges, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Keys: GMemRead[U32],
+        Reps: GMemRead[I32],
+        Edges: GMemWrite[I32],
+        offset: IndexLike,
+        edges_extent0: IndexLike,
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = _block * 128 + _lane
+            if index < edges_extent0:
+                Edges.store(-1, (index, 0))
+                Edges.store(-1, (index, 1))
+                Edges.store(
+                    cutlass.Int32(Keys.load((cutlass.Int32(Reps.load(index)), 0))) + offset,
+                    (index, 2),
+                )
+                Edges.store(
+                    cutlass.Int32(Keys.load((cutlass.Int32(Reps.load(index)), 1))) + offset,
+                    (index, 3),
+                )
+
+
+@aot_kernel("mesh_solid_mass")
+class SolidMassKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "solid_mass"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Q: Read("float32", DYNAMIC_2D),
+        Tet: Read("int32", DYNAMIC_2D),
+        Offsets: Read("int32", DYNAMIC_1D),
+        Entries: Read("int32", DYNAMIC_1D),
+        Mass: Write("float32", DYNAMIC_1D),
+        density: RealLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Mass, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Mass, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Q: GMemRead[F32],
+        Tet: GMemRead[I32],
+        Offsets: GMemRead[I32],
+        Entries: GMemRead[I32],
+        Mass: GMemWrite[F32],
+        density: RealLike,
+        mass_extent0: IndexLike,
+    ) -> None:
+        vertex = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        if vertex < mass_extent0:
+            value = cutlass.Float64(0)
+            edges = cute.make_rmem_tensor((3, 3), cutlass.Float64)
+            entry = cutlass.Int32(Offsets.load(vertex))
+            while entry < cutlass.Int32(Offsets.load(vertex + 1)):
+                cell = cutlass.Int32(Entries.load(entry)) // 4
+                for i in cutlass.range_constexpr(3):
+                    origin = cutlass.Float64(Q.load((Tet.load((cell, 0)), i)))
+                    for j in cutlass.range_constexpr(3):
+                        edges[i, j] = cutlass.Float64(Q.load((Tet.load((cell, j + 1)), i))) - origin
+                value += determinant(edges)
+                entry += 1
+            Mass.store(cutlass.Float32(value * cutlass.Float64(density) / 24.0), vertex)
+
+
+@aot_kernel("mesh_shell_mass")
+class ShellMassKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "shell_mass"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Q: Read("float32", DYNAMIC_2D),
+        Tri: Read("int32", DYNAMIC_2D),
+        Offsets: Read("int32", DYNAMIC_1D),
+        Entries: Read("int32", DYNAMIC_1D),
+        Mass: Write("float32", DYNAMIC_1D),
+        density: RealLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Mass, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Mass, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Q: GMemRead[F32],
+        Tri: GMemRead[I32],
+        Offsets: GMemRead[I32],
+        Entries: GMemRead[I32],
+        Mass: GMemWrite[F32],
+        density: RealLike,
+        mass_extent0: IndexLike,
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            vertex = _block * 128 + _lane
+            if vertex < mass_extent0:
+                value = cutlass.Float32(0)
+                for corner in cutlass.range(3):
+                    entry = cutlass.Int32(Offsets.load(vertex))
+                    while entry < cutlass.Int32(Offsets.load(vertex + 1)):
+                        encoded = cutlass.Int32(Entries.load(entry))
+                        if encoded % 3 == corner:
+                            triangle = encoded // 3
+                            u, v = local_arrays(2, (3,), cutlass.Float32)
+                            square = cutlass.Float32(0)
+                            for i in cutlass.range_constexpr(3):
+                                u[i] = cutlass.Float32(
+                                    Q.load((cutlass.Int32(Tri.load((triangle, 1))), i))
+                                ) - cutlass.Float32(
+                                    Q.load((cutlass.Int32(Tri.load((triangle, 0))), i))
+                                )
+                                v[i] = cutlass.Float32(
+                                    Q.load((cutlass.Int32(Tri.load((triangle, 2))), i))
+                                ) - cutlass.Float32(
+                                    Q.load((cutlass.Int32(Tri.load((triangle, 0))), i))
+                                )
+                            for i in cutlass.range_constexpr(3):
+                                j, k = ((i + 1) % 3, (i + 2) % 3)
+                                cross = u[j] * v[k] - u[k] * v[j]
+                                square += cross * cross
+                            value += cute.math.sqrt(square) / 2 * density / 3
+                        entry += 1
+                Mass.store(cutlass.Float32(value), vertex)
+
+
+@aot_kernel("mesh_membership_initialize_geometry")
+class MembershipInitializeGeometryKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "membership_initialize_geometry"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self, Mask: Write("int32", DYNAMIC_1D), soft: IndexLike, stream: CuteStreamLike
+    ) -> None:
+        n = cute.size(Mask, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Mask, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(self, Mask: GMemWrite[I32], soft: IndexLike, mask_extent0: IndexLike) -> None:
+        index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        if index < mask_extent0:
+            Mask.store(cutlass.Int32(index < soft), index)
+
+
+@aot_kernel("mesh_membership_tetrahedra")
+class MembershipTetrahedraKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "membership_tetrahedra"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Tet: Read("int32", DYNAMIC_2D),
+        Mask: Write("int32", DYNAMIC_1D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Tet, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Tet, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(self, Tet: GMemRead[I32], Mask: GMemWrite[I32], tet_extent0: IndexLike) -> None:
+        index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        if index < tet_extent0:
+            for h in cutlass.range_constexpr(4):
+                Mask.store(0, cutlass.Int32(Tet.load((index, h))))
+
+
+@aot_kernel("mesh_membership_explicit")
+class MembershipExplicitKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "membership_explicit"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Explicit: Read("int32", DYNAMIC_1D),
+        Mask: ReadWrite("int32", DYNAMIC_1D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Explicit, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Mask, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self, Explicit: GMemRead[I32], Mask: GMemReadWrite[I32], mask_extent0: IndexLike
+    ) -> None:
+        index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        if index < mask_extent0:
+            Mask.store(cutlass.Int32(Mask.load(index)) & cutlass.Int32(Explicit.load(index)), index)
+
+
+@aot_kernel("mesh_soft_faces")
+class SoftFacesKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "soft_faces"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Tri: Read("int32", DYNAMIC_2D),
+        Flags: Write("int32", DYNAMIC_1D),
+        soft: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Tri, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Tri, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self, Tri: GMemRead[I32], Flags: GMemWrite[I32], soft: IndexLike, tri_extent0: IndexLike
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = _block * 128 + _lane
+            if index < tri_extent0:
+                Flags.store(cutlass.Int32(cutlass.Int32(Tri.load((index, 0))) < soft), index)
+
+
+@aot_kernel("mesh_proxy_faces")
+class ProxyFacesKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "proxy_faces"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Proxies: Read("int32", DYNAMIC_1D),
+        Tri: Write("int32", DYNAMIC_2D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Proxies, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Proxies, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self, Proxies: GMemRead[I32], Tri: GMemWrite[I32], proxies_extent0: IndexLike
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = _block * 128 + _lane
+            if index < proxies_extent0:
+                for i in cutlass.range_constexpr(3):
+                    Tri.store(cutlass.Int32(Proxies.load(index)), (index, i))
+
+
+@aot_kernel("mesh_shape_routes_mark")
+class ShapeRoutesMarkKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "shape_routes_mark"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Tri: Read("int32", DYNAMIC_2D),
+        Mask: Write("int32", DYNAMIC_1D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Tri, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Tri, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(self, Tri: GMemRead[I32], Mask: GMemWrite[I32], tri_extent0: IndexLike) -> None:
+        block = cute.arch.block_idx()[0]
+        for lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = block * 128 + lane
+            if index < tri_extent0:
+                for i in cutlass.range_constexpr(3):
+                    Mask.store(0, cutlass.Int32(Tri.load((index, i))))
+
+
+@aot_kernel("mesh_shape_routes_publish")
+class ShapeRoutesPublishKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "shape_routes_publish"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Mask: Read("int32", DYNAMIC_1D),
+        Prefix: Read("int32", DYNAMIC_1D),
+        Samples: Read("int32", DYNAMIC_2D),
+        Plane: Write("int32", DYNAMIC_2D),
+        Proxies: Write("int32", DYNAMIC_1D),
+        offset: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Mask, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Mask, mode=[0]), cute.size(Samples, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Mask: GMemRead[I32],
+        Prefix: GMemRead[I32],
+        Samples: GMemRead[I32],
+        Plane: GMemWrite[I32],
+        Proxies: GMemWrite[I32],
+        offset: IndexLike,
+        mask_extent0: IndexLike,
+        samples_extent0: IndexLike,
+    ) -> None:
+        block = cute.arch.block_idx()[0]
+        for lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = block * 128 + lane
+            if index < mask_extent0:
+                Plane.store(-1, (index, 0))
+                Plane.store(-1, (index, 1))
+                if cutlass.Int32(Mask.load(index)) != 0:
+                    Plane.store(-2, (index, 0))
+                    Plane.store(-2, (index, 1))
+                    route = cutlass.Int32(Prefix.load(index)) - 1
+                    if route < samples_extent0:
+                        Plane.store(Samples.load((route, 0)), (index, 0))
+                        Plane.store(Samples.load((route, 1)), (index, 1))
+                        Proxies.store(offset + index, route)
+
+
+@aot_kernel("mesh_polygon_points")
+class PolygonPointsKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "polygon_points"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Raw: Read("float32", DYNAMIC_2D),
+        Owners: Read("int32", DYNAMIC_1D),
+        Data: Read("float32", DYNAMIC_2D),
+        Result: Write("float32", DYNAMIC_2D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Raw, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Owners, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Raw: GMemRead[F32],
+        Owners: GMemRead[I32],
+        Data: GMemRead[F32],
+        Result: GMemWrite[F32],
+        owners_extent0: IndexLike,
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = _block * 128 + _lane
+            if index < owners_extent0:
+                shape = cutlass.Int32(Owners.load(index))
+                for i in cutlass.range_constexpr(3):
+                    value = cutlass.Float32(Raw.load((index, i)))
+                    if shape >= 0:
+                        value = 0
+                        for j in cutlass.range_constexpr(3):
+                            value += (
+                                cutlass.Float32(Raw.load((index, j)))
+                                * cutlass.Float32(Data.load((shape, 12 + j)))
+                                * cutlass.Float32(Data.load((shape, 3 + 3 * i + j)))
+                            )
+                        value += cutlass.Float32(Data.load((shape, i)))
+                    Result.store(cutlass.Float32(value), (index, i))
+
+
+@aot_kernel("mesh_polygon_normals")
+class PolygonNormalsKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "polygon_normals"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Points: Read("float32", DYNAMIC_2D),
+        Faces: Read("int32", DYNAMIC_2D),
+        Corners: Read("int32", DYNAMIC_1D),
+        Normals: Write("float32", DYNAMIC_2D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Points, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Faces, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Points: GMemRead[F32],
+        Faces: GMemRead[I32],
+        Corners: GMemRead[I32],
+        Normals: GMemWrite[F32],
+        faces_extent0: IndexLike,
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = _block * 128 + _lane
+            if index < faces_extent0:
+                start, count = (
+                    cutlass.Int32(Faces.load((index, 0))),
+                    cutlass.Int32(Faces.load((index, 1))),
+                )
+                center, normal = local_arrays(2, (3,), cutlass.Float32)
+                for i in cutlass.range_constexpr(3):
+                    center[i], normal[i] = (cutlass.Float32(0), cutlass.Float32(0))
+                    h = cutlass.Int32(0)
+                    while h < count:
+                        center[i] += cutlass.Float32(Points.load((Corners.load(start + h), i)))
+                        h += 1
+                    center[i] /= cutlass.Float32(max(count, 1))
+                h = cutlass.Int32(0)
+                while h < count:
+                    a, b = (
+                        cutlass.Int32(Corners.load(start + h)),
+                        cutlass.Int32(Corners.load(start + (h + 1) % count)),
+                    )
+                    for i in cutlass.range_constexpr(3):
+                        j, k = ((i + 1) % 3, (i + 2) % 3)
+                        normal[i] += (cutlass.Float32(Points.load((a, j))) - center[j]) * (
+                            cutlass.Float32(Points.load((b, k))) - center[k]
+                        ) - (cutlass.Float32(Points.load((a, k))) - center[k]) * (
+                            cutlass.Float32(Points.load((b, j))) - center[j]
+                        )
+                    h += 1
+                square = cutlass.Float32(0)
+                for i in cutlass.range_constexpr(3):
+                    square += normal[i] * normal[i]
+                for i in cutlass.range_constexpr(3):
+                    Normals.store(
+                        cutlass.Float32(normal[i] / cute.math.sqrt(square))
+                        if count > 0
+                        else cutlass.Float32(0),
+                        (index, i),
+                    )
+
+
+@aot_kernel("mesh_shape_tags_native")
+class ShapeTagsNativeKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "shape_tags_native"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Tri: Read("int32", DYNAMIC_2D),
+        Tags: Write("int32", DYNAMIC_2D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Tri, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Tri, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(self, Tri: GMemRead[I32], Tags: GMemWrite[I32], tri_extent0: IndexLike) -> None:
+        block = cute.arch.block_idx()[0]
+        for lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = block * 128 + lane
+            if index < tri_extent0:
+                for h in cutlass.range_constexpr(3):
+                    Tags.store(-1, (cutlass.Int32(Tri.load((index, h))), 0))
+
+
+@aot_kernel("mesh_translate")
+class TranslateKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "translate"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Q: Read("float32", DYNAMIC_2D),
+        Translation: Read("float32", DYNAMIC_1D),
+        Result: Write("float32", DYNAMIC_2D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Q, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Q, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Q: GMemRead[F32],
+        Translation: GMemRead[F32],
+        Result: GMemWrite[F32],
+        q_extent0: IndexLike,
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = _block * 128 + _lane
+            if index < q_extent0:
+                for i in cutlass.range_constexpr(3):
+                    Result.store(
+                        cutlass.Float32(Q.load((index, i))) + cutlass.Float32(Translation.load(i)),
+                        (index, i),
+                    )
+
+
+@aot_kernel("mesh_tet_boundary_faces")
+class TetBoundaryFacesKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "tet_boundary_faces"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Tet: Read("int32", DYNAMIC_2D),
+        Faces: Write("int32", DYNAMIC_2D),
+        Keys: Write("uint32", DYNAMIC_2D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = 4 * cute.size(Tet, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Tet, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Tet: GMemRead[I32],
+        Faces: GMemWrite[I32],
+        Keys: GMemWrite[U32],
+        tet_extent0: IndexLike,
+    ) -> None:
+        block = cute.arch.block_idx()[0]
+        for lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = block * 128 + lane
+            if index < tet_extent0 * 4:
+                f, t = (index % 4, index // 4)
+                u = 1 if f == 3 else 0
+                v = 2 if f == 0 else 1 if f == 1 else 3 if f == 2 else 2
+                w = 1 if f == 0 else 2 if f == 2 else 3
+                x, y, z = (
+                    cutlass.Int32(Tet.load((t, u))),
+                    cutlass.Int32(Tet.load((t, v))),
+                    cutlass.Int32(Tet.load((t, w))),
+                )
+                Faces.store(x, (index, 0))
+                Faces.store(y, (index, 1))
+                Faces.store(z, (index, 2))
+                low, high = (min(x, min(y, z)), max(x, max(y, z)))
+                Keys.store(cutlass.Uint32(low), (index, 0))
+                Keys.store(cutlass.Uint32(x + y + z - low - high), (index, 1))
+                Keys.store(cutlass.Uint32(high), (index, 2))
+
+
+@aot_kernel("mesh_broadcast")
+class BroadcastKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "broadcast"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Values: Read("int32", DYNAMIC_1D),
+        Result: Write("int32", DYNAMIC_2D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Result, mode=[0]) * cute.size(Result, mode=[1])
+        if n > 0:
+            self.kernel(*operands, cute.size(Result, mode=[1]), cute.size(Result, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Values: GMemRead[I32],
+        Result: GMemWrite[I32],
+        result_extent1: IndexLike,
+        result_extent0: IndexLike,
+    ) -> None:
+        index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        width = result_extent1
+        if index < result_extent0 * width:
+            Result.store(Values.load(index % width), (index // width, index % width))
+
+
+@aot_kernel("mesh_pins")
+class PinsKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "pins"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Pins: Read("int32", DYNAMIC_1D),
+        Flags: Write("int32", DYNAMIC_1D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Pins, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Pins, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(self, Pins: GMemRead[I32], Flags: GMemWrite[I32], pins_extent0: IndexLike) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = _block * 128 + _lane
+            if index < pins_extent0:
+                Flags.store(0, cutlass.Int32(Pins.load(index)))
+
+
+@aot_kernel("mesh_normalize_planes")
+class NormalizePlanesKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "normalize_planes"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Raw: Read("float32", DYNAMIC_2D),
+        Planes: Write("float32", DYNAMIC_2D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Raw, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Raw, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(self, Raw: GMemRead[F32], Planes: GMemWrite[F32], raw_extent0: IndexLike) -> None:
+        block = cute.arch.block_idx()[0]
+        for lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = block * 128 + lane
+            if index < raw_extent0:
+                square = cutlass.Float32(0)
+                for i in cutlass.range_constexpr(3):
+                    square += cutlass.Float32(Raw.load((index, i))) * cutlass.Float32(
+                        Raw.load((index, i))
+                    )
+                for i in cutlass.range_constexpr(4):
+                    Planes.store(
+                        cutlass.Float32(
+                            cutlass.Float32(Raw.load((index, i))) / cute.math.sqrt(square)
+                        ),
+                        (index, i),
+                    )
+
+
+@aot_kernel("mesh_scale_planes")
+class ScalePlanesKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "scale_planes"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self, Planes: ReadWrite("float32", DYNAMIC_2D), factor: RealLike, stream: CuteStreamLike
+    ) -> None:
+        n = cute.size(Planes, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Planes, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self, Planes: GMemReadWrite[F32], factor: RealLike, planes_extent0: IndexLike
+    ) -> None:
+        block = cute.arch.block_idx()[0]
+        for lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = block * 128 + lane
+            if index < planes_extent0:
+                Planes.store(Planes.load((index, 3)) * factor, (index, 3))
+
+
+@aot_kernel("mesh_scale_columns")
+class ScaleColumnsKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "scale_columns"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Values: ReadWrite("float32", DYNAMIC_2D),
+        columns: IndexLike,
+        factor: RealLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Values, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Values, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Values: GMemReadWrite[F32],
+        columns: IndexLike,
+        factor: RealLike,
+        values_extent0: IndexLike,
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = _block * 128 + _lane
+            if index < values_extent0:
+                for i in cutlass.range(columns):
+                    Values.store(Values.load((index, i)) * factor, (index, i))
+
+
+@aot_kernel("mesh_contact_area_initial")
+class ContactAreaInitialKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "contact_area_initial"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        TriAreas: Read("float32", DYNAMIC_1D),
+        Offsets: Read("int32", DYNAMIC_1D),
+        Entries: Read("int32", DYNAMIC_1D),
+        Owners: Read("int32", DYNAMIC_1D),
+        Meta: Read("int32", DYNAMIC_1D),
+        Result: Write("float32", DYNAMIC_1D),
+        Labels: Write("int32", DYNAMIC_1D),
+        Error: Write("int32", DYNAMIC_1D, addressable=True),
+        soft: IndexLike,
+        reference: RealLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Result, mode=[0])
+        if n > 0:
+            Error_view: GMemWrite[I32] = GMemWrite(
+                AtomicFlags(self.spec, Error.iterator), alignment_bytes=4
+            )
+            self.kernel(
+                views.TriAreas,
+                views.Offsets,
+                views.Entries,
+                views.Owners,
+                views.Meta,
+                views.Result,
+                views.Labels,
+                Error_view,
+                soft,
+                reference,
+                cute.size(Result, mode=[0]),
+            ).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        TriAreas: GMemRead[F32],
+        Offsets: GMemRead[I32],
+        Entries: GMemRead[I32],
+        Owners: GMemRead[I32],
+        Meta: GMemRead[I32],
+        Result: GMemWrite[F32],
+        Labels: GMemWrite[I32],
+        Error: GMemWrite[I32],
+        soft: IndexLike,
+        reference: RealLike,
+        result_extent0: IndexLike,
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            vertex = _block * 128 + _lane
+            if vertex < result_extent0:
+                if vertex < soft:
+                    value = cutlass.Float32(0)
+                    entry = cutlass.Int32(Offsets.load(vertex))
+                    while entry < cutlass.Int32(Offsets.load(vertex + 1)):
+                        value += (
+                            cutlass.Float32(TriAreas.load(cutlass.Int32(Entries.load(entry)) // 3))
+                            / 3
+                        )
+                        entry += 1
+                    if value <= 0:
+                        Error.store(cutlass.Int32(1), 0)
+                    Result.store(cutlass.Float32(value / reference), vertex)
+                else:
+                    Result.store(cutlass.Float32(1), vertex)
+                    Labels.store(Meta.load(0) + cutlass.Int32(Owners.load(vertex)), vertex)
+
+
+@aot_kernel("mesh_incidence_offsets")
+class IncidenceOffsetsKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "incidence_offsets"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Rows: Read("int32", DYNAMIC_1D),
+        Offsets: Write("int32", DYNAMIC_1D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Rows, mode=[0])
+        if n > 0:
+            Offsets_view: GMemWrite[I32] = GMemWrite(
+                AtomicCounts(
+                    self.spec, Offsets.iterator, cutlass.Int32(cute.get(Offsets.stride, mode=[0]))
+                ),
+                alignment_bytes=4,
+            )
+            self.kernel(views.Rows, Offsets_view, cute.size(Rows, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(self, Rows: GMemRead[I32], Offsets: GMemWrite[I32], rows_extent0: IndexLike) -> None:
+        index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        if index < rows_extent0:
+            vertex = cutlass.Int32(Rows.load(index))
+            if vertex >= 0:
+                Offsets.store(cutlass.Int32(1), vertex + 1)
+
+
+@aot_kernel("mesh_mesh_edge_publish")
+class MeshEdgePublishKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "mesh_edge_publish"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Tri: Read("int32", DYNAMIC_2D),
+        Reps: Read("int32", DYNAMIC_1D),
+        Order: Read("int32", DYNAMIC_1D),
+        Second: Read("int32", DYNAMIC_2D),
+        Result: Write("int32", DYNAMIC_2D),
+        Error: Write("int32", DYNAMIC_1D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Order, mode=[0])
+        if n > 0:
+            Error_view: GMemWrite[I32] = GMemWrite(
+                AtomicFlags(self.spec, Error.iterator), alignment_bytes=4
+            )
+            self.kernel(
+                views.Tri,
+                views.Reps,
+                views.Order,
+                views.Second,
+                views.Result,
+                Error_view,
+                cute.size(Order, mode=[0]),
+            ).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Tri: GMemRead[I32],
+        Reps: GMemRead[I32],
+        Order: GMemRead[I32],
+        Second: GMemRead[I32],
+        Result: GMemWrite[I32],
+        Error: GMemWrite[I32],
+        order_extent0: IndexLike,
+    ) -> None:
+        block = cute.arch.block_idx()[0]
+        for lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = block * 128 + lane
+            if index < order_extent0:
+                group = cutlass.Int32(Order.load(index))
+                first = cutlass.Int32(Reps.load(group))
+                t, h = (first // 3, first % 3)
+                u, v = (cutlass.Int32(Tri.load((t, h))), cutlass.Int32(Tri.load((t, (h + 1) % 3))))
+                Result.store(cutlass.Int32(Tri.load((t, (h + 2) % 3))), (index, 0))
+                Result.store(-1, (index, 1))
+                Result.store(u, (index, 2))
+                Result.store(v, (index, 3))
+                if cutlass.Int32(Second.load((group, 1))) > 1:
+                    Error.store(cutlass.Int32(1), 0)
+                if cutlass.Int32(Second.load((group, 1))) == 1:
+                    other = cutlass.Int32(Second.load((group, 0)))
+                    t2, h2 = (other // 3, other % 3)
+                    if (
+                        cutlass.Int32(Tri.load((t2, h2))) != v
+                        or cutlass.Int32(Tri.load((t2, (h2 + 1) % 3))) != u
+                    ):
+                        Error.store(cutlass.Int32(2), 0)
+                    Result.store(cutlass.Int32(Tri.load((t2, (h2 + 2) % 3))), (index, 1))
+
+
+@aot_kernel("mesh_tet_boundary_count")
+class TetBoundaryCountKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "tet_boundary_count"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Inverse: Read("int32", DYNAMIC_1D),
+        Counts: Write("int32", DYNAMIC_1D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Inverse, mode=[0])
+        if n > 0:
+            Counts_view: GMemWrite[I32] = GMemWrite(
+                AtomicCounts(
+                    self.spec, Counts.iterator, cutlass.Int32(cute.get(Counts.stride, mode=[0]))
+                ),
+                alignment_bytes=4,
+            )
+            self.kernel(views.Inverse, Counts_view, cute.size(Inverse, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self, Inverse: GMemRead[I32], Counts: GMemWrite[I32], inverse_extent0: IndexLike
+    ) -> None:
+        block = cute.arch.block_idx()[0]
+        for lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = block * 128 + lane
+            if index < inverse_extent0:
+                Counts.store(cutlass.Int32(1), cutlass.Int32(Inverse.load(index)))
+
+
+@aot_kernel("mesh_tet_boundary_keep")
+class TetBoundaryKeepKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "tet_boundary_keep"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Reps: Read("int32", DYNAMIC_1D),
+        Inverse: Read("int32", DYNAMIC_1D),
+        Counts: Read("int32", DYNAMIC_1D),
+        Keep: Write("int32", DYNAMIC_1D),
+        Error: Write("int32", DYNAMIC_1D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Inverse, mode=[0])
+        if n > 0:
+            Error_view: GMemWrite[I32] = GMemWrite(
+                AtomicFlags(self.spec, Error.iterator), alignment_bytes=4
+            )
+            self.kernel(
+                views.Reps,
+                views.Inverse,
+                views.Counts,
+                views.Keep,
+                Error_view,
+                cute.size(Inverse, mode=[0]),
+            ).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Reps: GMemRead[I32],
+        Inverse: GMemRead[I32],
+        Counts: GMemRead[I32],
+        Keep: GMemWrite[I32],
+        Error: GMemWrite[I32],
+        inverse_extent0: IndexLike,
+    ) -> None:
+        block = cute.arch.block_idx()[0]
+        for lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = block * 128 + lane
+            if index < inverse_extent0:
+                group = cutlass.Int32(Inverse.load(index))
+                Keep.store(
+                    cutlass.Int32(
+                        cutlass.Int32(Counts.load(group)) == 1
+                        and cutlass.Int32(Reps.load(group)) == index
+                    ),
+                    index,
+                )
+                if cutlass.Int32(Counts.load(group)) > 2:
+                    Error.store(cutlass.Int32(1), 0)
+
+
+@aot_kernel("mesh_validate_ownership")
+class ValidateOwnershipKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "validate_ownership"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Owners: Read("int32", DYNAMIC_1D),
+        Ranges: Read("int32", DYNAMIC_1D),
+        Mass: Read("float32", DYNAMIC_1D),
+        Flags: Read("int32", DYNAMIC_1D),
+        Rest: Read("float32", DYNAMIC_2D),
+        Expected: Read("float32", DYNAMIC_2D),
+        Groups: Read("int32", DYNAMIC_1D),
+        Error: Write("int32", DYNAMIC_1D, addressable=True),
+        soft: IndexLike,
+        check_groups: IndexLike,
+        tolerance: RealLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Owners, mode=[0])
+        if n > 0:
+            Error_view: GMemWrite[I32] = GMemWrite(
+                AtomicFlags(self.spec, Error.iterator), alignment_bytes=4
+            )
+            self.kernel(
+                views.Owners,
+                views.Ranges,
+                views.Mass,
+                views.Flags,
+                views.Rest,
+                views.Expected,
+                views.Groups,
+                Error_view,
+                soft,
+                check_groups,
+                tolerance,
+                cute.size(Owners, mode=[0]),
+                cute.size(Ranges, mode=[0]),
+            ).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Owners: GMemRead[I32],
+        Ranges: GMemRead[I32],
+        Mass: GMemRead[F32],
+        Flags: GMemRead[I32],
+        Rest: GMemRead[F32],
+        Expected: GMemRead[F32],
+        Groups: GMemRead[I32],
+        Error: GMemWrite[I32],
+        soft: IndexLike,
+        check_groups: IndexLike,
+        tolerance: RealLike,
+        owners_extent0: IndexLike,
+        ranges_extent0: IndexLike,
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = _block * 128 + _lane
+            if index < owners_extent0:
+                if cutlass.Int32(check_groups) != 0:
+                    group = cutlass.Int32(Groups.load(index))
+                    if (
+                        group < 0
+                        or group >= owners_extent0
+                        or cutlass.Int32(Groups.load(group)) != group
+                    ):
+                        Error.store(cutlass.Int32(1), 0)
+                if index < soft:
+                    if cutlass.Int32(Owners.load(index)) != -1:
+                        Error.store(cutlass.Int32(1), 0)
+                else:
+                    owner = cutlass.Int32(0)
+                    searching = cutlass.Boolean(True)
+                    while owner < ranges_extent0 - 1 and searching:
+                        if index >= cutlass.Int32(Ranges.load(owner + 1)):
+                            owner += 1
+                        else:
+                            searching = False
+                    if (
+                        cutlass.Int32(Owners.load(index)) != owner
+                        or Mass.load(index) != 0
+                        or Flags.load(index) != 0
+                    ):
+                        Error.store(cutlass.Int32(1), 0)
+                    for i in cutlass.range_constexpr(3):
+                        if abs(
+                            cutlass.Float32(Rest.load((index, i)))
+                            - cutlass.Float32(Expected.load((index, i)))
+                        ) > tolerance + cutlass.Float32(1e-06) * abs(
+                            cutlass.Float32(Expected.load((index, i)))
+                        ):
+                            Error.store(cutlass.Int32(1), 0)
+
+
+@aot_kernel("mesh_validate_planes")
+class ValidatePlanesKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "validate_planes"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Planes: Read("float32", DYNAMIC_2D),
+        Error: Write("int32", DYNAMIC_1D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Planes, mode=[0])
+        if n > 0:
+            Error_view: GMemWrite[I32] = GMemWrite(
+                AtomicFlags(self.spec, Error.iterator), alignment_bytes=4
+            )
+            self.kernel(views.Planes, Error_view, cute.size(Planes, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self, Planes: GMemRead[F32], Error: GMemWrite[I32], planes_extent0: IndexLike
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = _block * 128 + _lane
+            if index < planes_extent0:
+                square = cutlass.Float32(0)
+                for i in cutlass.range_constexpr(3):
+                    square += cutlass.Float32(Planes.load((index, i))) * cutlass.Float32(
+                        Planes.load((index, i))
+                    )
+                if not abs(cute.math.sqrt(square) - cutlass.Float32(1)) <= cutlass.Float32(1.1e-05):
+                    Error.store(cutlass.Int32(1), 0)
+                # Word 3 in the validation record identifies a non-default plane.
+                if (
+                    (Planes.load((index, 0)) != 0.0)
+                    or (Planes.load((index, 1)) != 0.0)
+                    or (Planes.load((index, 2)) != 1.0)
+                    or (Planes.load((index, 3)) != 0.0)
+                ):
+                    Error.store(cutlass.Int32(1), 3)
+
+
+@aot_kernel("mesh_validate_matrices")
+class ValidateMatricesKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "validate_matrices"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Values: Read("float32", DYNAMIC_3D),
+        Error: Write("int32", DYNAMIC_1D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Values, mode=[0])
+        if n > 0:
+            Error_view: GMemWrite[I32] = GMemWrite(
+                AtomicFlags(self.spec, Error.iterator), alignment_bytes=4
+            )
+            self.kernel(
+                views.Values, Error_view, cute.size(Values, mode=[0]), cute.size(Values, mode=[1])
+            ).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Values: GMemRead[F32],
+        Error: GMemWrite[I32],
+        values_extent0: IndexLike,
+        values_extent1: IndexLike,
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = _block * 128 + _lane
+            if index < values_extent0:
+                det = cutlass.Float32(0)
+                if cutlass.Int32(values_extent1) == 2:
+                    det = cutlass.Float32(Values.load((index, 0, 0))) * cutlass.Float32(
+                        Values.load((index, 1, 1))
+                    ) - cutlass.Float32(Values.load((index, 0, 1))) * cutlass.Float32(
+                        Values.load((index, 1, 0))
+                    )
+                else:
+                    for i in cutlass.range_constexpr(3):
+                        j, k = ((i + 1) % 3, (i + 2) % 3)
+                        det += cutlass.Float32(Values.load((index, 0, i))) * (
+                            cutlass.Float32(Values.load((index, 1, j)))
+                            * cutlass.Float32(Values.load((index, 2, k)))
+                            - cutlass.Float32(Values.load((index, 1, k)))
+                            * cutlass.Float32(Values.load((index, 2, j)))
+                        )
+                if not det > 0:
+                    Error.store(cutlass.Int32(1), 0)
+
+
+@aot_kernel("mesh_scale")
+class ScaleKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "scale"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self, A: ReadWrite("float32", DYNAMIC_1D), factor: RealLike, stream: CuteStreamLike
+    ) -> None:
+        n = cute.size(A, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(A, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(self, A: GMemReadWrite[F32], factor: RealLike, a_extent0: IndexLike) -> None:
+        _block = cute.arch.block_idx()[0]
+        _lane = cute.arch.thread_idx()[0]
+        index = _block * 128 + _lane
+        if index < a_extent0:
+            A.store(A.load(index) * cutlass.Float32(factor), index)
+
+
+@aot_kernel("mesh_validate")
+class ValidateKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "validate"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        A: Read("float32", DYNAMIC_1D),
+        Error: Write("int32", DYNAMIC_1D, addressable=True),
+        lower: RealLike,
+        upper: RealLike,
+        binary: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(A, mode=[0])
+        if n > 0:
+            Error_view: GMemWrite[I32] = GMemWrite(
+                AtomicFlags(self.spec, Error.iterator), alignment_bytes=4
+            )
+            self.kernel(views.A, Error_view, lower, upper, binary, cute.size(A, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        A: GMemRead[F32],
+        Error: GMemWrite[I32],
+        lower: RealLike,
+        upper: RealLike,
+        binary: IndexLike,
+        a_extent0: IndexLike,
+    ) -> None:
+        index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        if index < a_extent0:
+            value = cutlass.Float32(A.load(index))
+            if (
+                not cute.math.isfinite(value)
+                or value < lower
+                or value > upper
+                or (cutlass.Int32(binary) != 0 and value != 0 and (value != 1))
+            ):
+                Error.store(cutlass.Int32(1), 0)
+
+
+@aot_kernel("mesh_equal")
+@variants(ComparisonSpec("float32"), ComparisonSpec("int32"))
+class EqualKernel(CuteKernel[ComparisonSpec]):
+    @classmethod
+    def default_spec(cls) -> ComparisonSpec:
+        return ComparisonSpec("float32")
+
+    def aot_signature(self) -> AotSpec:
+        assert self.spec.dtype in ("float32", "int32")
+        return AotSpec(name=f"equal_{self.spec.dtype}", tensors=..., enable_tvm_ffi=False)
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        A: Read(self.spec.dtype, DYNAMIC_1D, align=4),
+        B: Read(self.spec.dtype, DYNAMIC_1D, align=4),
+        Error: Write("int32", DYNAMIC_1D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(A, mode=[0])
+        if n > 0:
+            Error_view: GMemWrite[I32] = GMemWrite(
+                AtomicFlags(self.spec, Error.iterator), alignment_bytes=4
+            )
+            self.kernel(views.A, views.B, Error_view, cute.size(A, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        A: GMemRead[F32 | I32],
+        B: GMemRead[F32 | I32],
+        Error: GMemWrite[I32],
+        a_extent0: IndexLike,
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = _block * 128 + _lane
+            if index < a_extent0:
+                index_active = A.load(index) != B.load(index)
+                if index_active:
+                    Error.store(cutlass.Int32(1), 0)
+
+
+@aot_kernel("mesh_validate_integer")
+@variants(ComparisonSpec("int32"), ComparisonSpec("int64"))
+class ValidateIntegerKernel(CuteKernel[ComparisonSpec]):
+    @classmethod
+    def default_spec(cls) -> ComparisonSpec:
+        return ComparisonSpec("int32")
+
+    def aot_signature(self) -> AotSpec:
+        assert self.spec.dtype in ("int32", "int64")
+        return AotSpec(
+            name=f"validate_integer_{self.spec.dtype}", tensors=..., enable_tvm_ffi=False
+        )
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        A: Read(self.spec.dtype, DYNAMIC_1D, align=8 if self.spec.dtype == "int64" else 4),
+        Error: Write("int32", DYNAMIC_1D, addressable=True),
+        lower: Int64,
+        upper: Int64,
+        binary: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(A, mode=[0])
+        if n > 0:
+            Error_view: GMemWrite[I32] = GMemWrite(
+                AtomicFlags(self.spec, Error.iterator), alignment_bytes=4
+            )
+            self.kernel(
+                GMemRead(A, alignment_bytes=8 if self.spec.dtype == "int64" else 4),
+                Error_view,
+                lower,
+                upper,
+                binary,
+                cute.size(A, mode=[0]),
+            ).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        A: GMemRead[I32 | I64],
+        Error: GMemWrite[I32],
+        lower: Int64,
+        upper: Int64,
+        binary: IndexLike,
+        a_extent0: IndexLike,
+    ) -> None:
+        index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        if index < a_extent0:
+            value = cutlass.Int64(A.load(index))
+            if (
+                value < lower
+                or value > upper
+                or (cutlass.Int32(binary) != 0 and value != 0 and (value != 1))
+            ):
+                Error.store(cutlass.Int32(1), 0)
+
+
+@aot_kernel("mesh_shape_tags_proxy")
+class ShapeTagsProxyKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "shape_tags_proxy"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Shapes: Read("int32", DYNAMIC_2D),
+        Proxies: Read("int32", DYNAMIC_1D),
+        Radii: Read("float32", DYNAMIC_1D),
+        Origins: Read("float32", DYNAMIC_2D),
+        Rest: Read("float32", DYNAMIC_2D),
+        Tags: Write("int32", DYNAMIC_2D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Shapes, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Shapes, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Shapes: GMemRead[I32],
+        Proxies: GMemRead[I32],
+        Radii: GMemRead[F32],
+        Origins: GMemRead[F32],
+        Rest: GMemRead[F32],
+        Tags: GMemWrite[I32],
+        shapes_extent0: IndexLike,
+    ) -> None:
+        block = cute.arch.block_idx()[0]
+        for lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = block * 128 + lane
+            if index < shapes_extent0:
+                proxy, body = (
+                    cutlass.Int32(Proxies.load(index)),
+                    cutlass.Int32(Shapes.load((index, 1))),
+                )
+                square = cutlass.Float32(0)
+                for i in cutlass.range_constexpr(3):
+                    value = cutlass.Float32(Rest.load((proxy, i))) - cutlass.Float32(
+                        Origins.load((body, i))
+                    )
+                    square += value * value
+                extent = nextafter(
+                    Radii.load(index) + cute.math.sqrt(square), cutlass.Float32(float("inf"))
+                )
+                Tags.store(index + 1, (proxy, 0))
+                Tags.store(cutlass.Float32(extent).bitcast(cutlass.Int32), (proxy, 1))
+
+
+@aot_kernel("mesh_shape_radii")
+class ShapeRadiiKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "shape_radii"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Shapes: Read("int32", DYNAMIC_2D),
+        Data: Read("float32", DYNAMIC_2D),
+        Vertices: Read("float32", DYNAMIC_2D),
+        Radii: Write("float32", DYNAMIC_1D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Shapes, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(Shapes, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Shapes: GMemRead[I32],
+        Data: GMemRead[F32],
+        Vertices: GMemRead[F32],
+        Radii: GMemWrite[F32],
+        shapes_extent0: IndexLike,
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = _block * 128 + _lane
+            if index < shapes_extent0:
+                kind = cutlass.Int32(Shapes.load((index, 0)))
+                t = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+                for i in cutlass.range_constexpr(3):
+                    t[i] = cutlass.Float32(0)
+                    for j in cutlass.range_constexpr(3):
+                        t[i] += cutlass.Float32(
+                            Data.load((index, 3 + 3 * j + i))
+                        ) * cutlass.Float32(Data.load((index, j)))
+                radius = cutlass.Float32(0)
+                size0, size1 = (
+                    cutlass.Float32(Data.load((index, 12))),
+                    cutlass.Float32(Data.load((index, 13))),
+                )
+                if kind == 0:
+                    radius = cute.math.sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]) + size0
+                elif kind == 1:
+                    for i in cutlass.range_constexpr(3):
+                        value = abs(t[i]) + cutlass.Float32(Data.load((index, 12 + i)))
+                        radius += value * value
+                    radius = cute.math.sqrt(radius)
+                elif kind == 2:
+                    z = abs(t[2]) + size1
+                    radius = cute.math.sqrt(t[0] * t[0] + t[1] * t[1] + z * z) + size0
+                elif kind == 3:
+                    radial = cute.math.sqrt(t[0] * t[0] + t[1] * t[1]) + size0
+                    z = abs(t[2]) + size1
+                    radius = cute.math.sqrt(radial * radial + z * z)
+                else:
+                    vertex = cutlass.Int32(0)
+                    while vertex < cutlass.Int32(Shapes.load((index, 3))):
+                        square = cutlass.Float32(0)
+                        for i in cutlass.range_constexpr(3):
+                            value = cutlass.Float32(
+                                Vertices.load((cutlass.Int32(Shapes.load((index, 2))) + vertex, i))
+                            )
+                            square += value * value
+                        radius = max(radius, cutlass.Float32(cute.math.sqrt(square)))
+                        vertex += 1
+                if kind < 4:
+                    radius *= cutlass.Float32(1.0000009536743164)
+                Radii.store(
+                    nextafter(cutlass.Float32(radius), cutlass.Float32(float("inf"))), index
+                )
+
+
+@aot_kernel("mesh_contact_flags")
+class ContactFlagsKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "contact_flags"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        plane: Read("int32", DYNAMIC_2D),
+        mask: Read("int32", DYNAMIC_1D),
+        flags: Write("int32", DYNAMIC_1D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(mask, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(mask, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        plane: GMemRead[I32],
+        mask: GMemRead[I32],
+        flags: GMemWrite[I32],
+        mask_extent0: IndexLike,
+    ) -> None:
+        i = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        if i < mask_extent0:
+            flags.store(cutlass.Int32(plane.load((i, 0)) != -2 or mask.load(i) != 0), i)
+
+
+@aot_kernel("mesh_contact_sites")
+class ContactSitesKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "contact_sites"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        prefix: Read("int32", DYNAMIC_1D),
+        vertices: Write("int32", DYNAMIC_1D),
+        slots: Write("int32", DYNAMIC_1D),
+        ranges: ReadWrite("int32", DYNAMIC_1D),
+        soft: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = max(cute.size(prefix, mode=[0]), cute.size(ranges, mode=[0]))
+        if n > 0:
+            self.kernel(*operands, cute.size(prefix, mode=[0]), cute.size(ranges, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        prefix: GMemRead[I32],
+        vertices: GMemWrite[I32],
+        slots: GMemWrite[I32],
+        ranges: GMemReadWrite[I32],
+        soft: IndexLike,
+        prefix_extent0: IndexLike,
+        ranges_extent0: IndexLike,
+    ) -> None:
+        i = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        if i < prefix_extent0:
+            count = prefix.load(i)
+            before = cutlass.Int32(0)
+            if i > 0:
+                before = prefix.load(i - 1)
+            if count != before:
+                vertices.store(i, count - 1)
+                if i >= soft:
+                    slots.store(i - soft, count - 1 - soft)
+        if i < ranges_extent0:
+            end = cutlass.Int32(ranges.load(i))
+            if end > 0:
+                ranges.store(prefix.load(soft + end - 1) - soft, i)
+
+
+@aot_kernel("mesh_contact_counts")
+class ContactCountsKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "contact_counts"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Prefix: Read("int32", DYNAMIC_1D),
+        Counts: ReadWrite("int32", DYNAMIC_1D),
+        soft: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = 1
+        if n > 0:
+            self.kernel(*operands, cute.size(Prefix, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Prefix: GMemRead[I32],
+        Counts: GMemReadWrite[I32],
+        soft: IndexLike,
+        prefix_extent0: IndexLike,
+    ) -> None:
+        if cute.arch.thread_idx()[0] == 0:
+            Counts.store(
+                cutlass.Int32(Prefix.load(max(soft - 1, 0))) if cutlass.Int32(soft) > 0 else 0, 0
+            )
+            Counts.store(Prefix.load(prefix_extent0 - 1) - cutlass.Int32(Counts.load(0)), 1)
+            Counts.store(0, 2)
+            Counts.store(0, 3)
+
+
+@aot_kernel("mesh_membership_geometry_surface")
+class MembershipGeometrySurfaceKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "membership_geometry_surface"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Tri: Read("int32", DYNAMIC_2D),
+        Edge: Read("int32", DYNAMIC_2D),
+        Mask: Write("int32", DYNAMIC_1D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = max(cute.size(Tri, mode=[0]), cute.size(Edge, mode=[0]))
+        if n > 0:
+            self.kernel(*operands, cute.size(Tri, mode=[0]), cute.size(Edge, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Tri: GMemRead[I32],
+        Edge: GMemRead[I32],
+        Mask: GMemWrite[I32],
+        tri_extent0: IndexLike,
+        edge_extent0: IndexLike,
+    ) -> None:
+        index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        if index < tri_extent0:
+            for h in cutlass.range_constexpr(3):
+                Mask.store(1, cutlass.Int32(Tri.load((index, h))))
+        if index < edge_extent0:
+            for h in cutlass.range_constexpr(2):
+                vertex = cutlass.Int32(Edge.load((index, h + 2)))
+                if vertex >= 0:
+                    Mask.store(1, vertex)
+
+
+@aot_kernel("mesh_grid")
+class GridKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "grid"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Q: Write("float32", DYNAMIC_2D),
+        Tri: Write("int32", DYNAMIC_2D),
+        resolution: IndexLike,
+        size: RealLike,
+        x: RealLike,
+        y: RealLike,
+        z: RealLike,
+        alternating: Boolean,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = max(cute.size(Q, mode=[0]), cute.size(Tri, mode=[0]))
+        if n > 0:
+            self.kernel(*operands, cute.size(Q, mode=[0]), cute.size(Tri, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Q: GMemWrite[F32],
+        Tri: GMemWrite[I32],
+        resolution: IndexLike,
+        size: RealLike,
+        x: RealLike,
+        y: RealLike,
+        z: RealLike,
+        alternating: Boolean,
+        q_extent0: IndexLike,
+        tri_extent0: IndexLike,
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = _block * 128 + _lane
+            if index < q_extent0:
+                step = size / cutlass.Float32(resolution - 1)
+                for axis in cutlass.range_constexpr(2):
+                    i = index % resolution if axis == 0 else index // resolution
+                    origin = x if axis == 0 else y
+                    position = cutlass.Float32(
+                        cute.math.add(origin, cute.math.mul(cutlass.Float32(i), step))
+                    )
+                    if not alternating:
+                        resolution_active = i == resolution - 1
+                        if resolution_active:
+                            position = size / cutlass.Float32(2)
+                    Q.store(position, (index, axis))
+                Q.store(z, (index, 2))
+            if index < tri_extent0:
+                cell, side = (index // 2, index % 2)
+                i, j = (cell % (resolution - 1), cell // (resolution - 1))
+                a = j * resolution + i
+                b, d, c = (a + 1, a + resolution, a + resolution + 1)
+                if alternating and i + j & 1 != 0:
+                    Tri.store(a if side == 0 else b, (index, 0))
+                    Tri.store(b if side == 0 else c, (index, 1))
+                    Tri.store(d, (index, 2))
+                else:
+                    Tri.store(a, (index, 0))
+                    Tri.store(b if side == 0 else c, (index, 1))
+                    Tri.store(c if side == 0 else d, (index, 2))
+
+
+@aot_kernel("mesh_collision_edges")
+class CollisionEdgesKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "collision_edges"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Edges: Read("int32", DYNAMIC_2D),
+        Keys: Read("uint32", DYNAMIC_2D),
+        Order: Read("int32", DYNAMIC_1D),
+        Flags: Write("int32", DYNAMIC_1D),
+        soft: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Edges, mode=[0])
+        if n > 0:
+            self.kernel(
+                *operands,
+                cute.size(Edges, mode=[0]),
+                cute.size(Order, mode=[0]),
+                cute.size(Keys, mode=[0]),
+            ).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Edges: GMemRead[I32],
+        Keys: GMemRead[U32],
+        Order: GMemRead[I32],
+        Flags: GMemWrite[I32],
+        soft: IndexLike,
+        edges_extent0: IndexLike,
+        order_extent0: IndexLike,
+        keys_extent0: IndexLike,
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = _block * 128 + _lane
+            if index < edges_extent0:
+                u, v = (
+                    cutlass.Int32(Edges.load((index, 2))),
+                    cutlass.Int32(Edges.load((index, 3))),
+                )
+                low, high = (cutlass.Uint32(min(u, v)), cutlass.Uint32(max(u, v)))
+                begin = key_lower_bound(Keys, Order, order_extent0, low, high)
+                found = cutlass.Boolean(u < soft)
+                if begin < keys_extent0:
+                    row = cutlass.Int32(Order.load(begin))
+                    found = found or (Keys.load((row, 0)) == low and Keys.load((row, 1)) == high)
+                Flags.store(cutlass.Int32(found), index)
+
+
+@aot_kernel("mesh_mesh_edge_second")
+class MeshEdgeSecondKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "mesh_edge_second"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Reps: Read("int32", DYNAMIC_1D),
+        Inverse: Read("int32", DYNAMIC_1D),
+        Second: Write("int32", DYNAMIC_2D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Inverse, mode=[0])
+        if n > 0:
+            Second_view: GMemWrite[I32] = GMemWrite(
+                EdgeIncidence(
+                    self.spec,
+                    Second.iterator,
+                    cutlass.Int32(cute.get(Second.stride, mode=[0])),
+                    cutlass.Int32(cute.get(Second.stride, mode=[1])),
+                ),
+                alignment_bytes=4,
+            )
+            self.kernel(
+                views.Reps, views.Inverse, Second_view, cute.size(Inverse, mode=[0])
+            ).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Reps: GMemRead[I32],
+        Inverse: GMemRead[I32],
+        Second: GMemWrite[I32],
+        inverse_extent0: IndexLike,
+    ) -> None:
+        index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        if index < inverse_extent0:
+            group = cutlass.Int32(Inverse.load(index))
+            if index != cutlass.Int32(Reps.load(group)):
+                Second.store(index, group)
+
+
+@aot_kernel("mesh_validate_indices")
+class ValidateIndicesKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "validate_indices"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Rows: Read("int32", DYNAMIC_2D),
+        Error: Write("int32", DYNAMIC_1D, addressable=True),
+        vertices: IndexLike,
+        lower: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(Rows, mode=[0])
+        if n > 0:
+            Error_view: GMemWrite[I32] = GMemWrite(
+                IndexReport(
+                    self.spec, Error.iterator, cutlass.Int32(cute.get(Error.stride, mode=[0]))
+                ),
+                alignment_bytes=4,
+            )
+            self.kernel(
+                views.Rows,
+                Error_view,
+                vertices,
+                lower,
+                cute.size(Rows, mode=[0]),
+                cute.size(Rows, mode=[1]),
+                cute.size(Error, mode=[0]),
+            ).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Rows: GMemRead[I32],
+        Error: GMemWrite[I32],
+        vertices: IndexLike,
+        lower: IndexLike,
+        rows_extent0: IndexLike,
+        rows_extent1: IndexLike,
+        error_extent0: IndexLike,
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = _block * 128 + _lane
+            if index < rows_extent0:
+                missing = cutlass.Boolean(False)
+                for i in cutlass.range(rows_extent1):
+                    value = cutlass.Int32(Rows.load((index, i)))
+                    missing = missing or value < 0
+                    if value < lower or value >= vertices:
+                        Error.store(cutlass.Int32(1), 0)
+                    if value >= 0:
+                        for j in cutlass.range(i):
+                            if Rows.load((index, j)) == value:
+                                Error.store(cutlass.Int32(1), 0)
+                if lower < 0 and cutlass.Int32(error_extent0) > 1 and missing:
+                    Error.store(cutlass.Int32(1), 1)
+
+
+@aot_kernel("mesh_sum")
+class SumKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "sum"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        A: Read("float32", DYNAMIC_1D),
+        Result: Write("float32", DYNAMIC_1D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(A, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(A, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(self, A: GMemRead[F32], Result: GMemWrite[F32], a_extent0: IndexLike) -> None:
+        block = cute.arch.block_idx()[0]
+        lane = cute.arch.thread_idx()[0]
+        index = block * self.spec.threads + lane
+        total = cutlass.Float32(A.load(index)) if index < a_extent0 else cutlass.Float32(0)
+        smem = cutlass.utils.SmemAllocator()
+        values = smem.allocate_tensor(
+            cutlass.Float32, cute.make_ordered_layout((self.spec.threads,), order=(0,)), 4
+        )
+        with ReductionWorkspace(self.spec, (values,)) as ws:
+            for step in cutlass.range_constexpr(7):
+                stride = 64 >> step
+                with ws.produce_stage() as dst:
+                    if lane >= stride and lane < 2 * stride:
+                        dst.store(total, lane)
+                cute.arch.sync_threads()
+                with ws.consume_stage() as src:
+                    if lane < stride:
+                        total += src.as_read_view().load(lane + stride)
+        if lane == 0:
+            Result.store(total, block)
+
+
+@aot_kernel("mesh_topology_features")
+class TopologyFeaturesKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "topology_features"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Triangles: Read("int32", DYNAMIC_2D),
+        Keys: Read("uint32", DYNAMIC_2D),
+        Order: Read("int32", DYNAMIC_1D),
+        Features: Write("int32", DYNAMIC_1D),
+        Error: Write("int32", DYNAMIC_1D, addressable=True),
+        vertex_count: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = max(1, max(cute.size(Triangles, mode=[0]), cute.size(Order, mode=[0])))
+        if n > 0:
+            Error_view: GMemWrite[I32] = GMemWrite(
+                AtomicFlags(self.spec, Error.iterator), alignment_bytes=4
+            )
+            self.kernel(
+                views.Triangles,
+                views.Keys,
+                views.Order,
+                views.Features,
+                Error_view,
+                vertex_count,
+                cute.size(Order, mode=[0]),
+                cute.size(Triangles, mode=[0]),
+            ).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Triangles: GMemRead[I32],
+        Keys: GMemRead[U32],
+        Order: GMemRead[I32],
+        Features: GMemWrite[I32],
+        Error: GMemWrite[I32],
+        vertex_count: IndexLike,
+        order_extent0: IndexLike,
+        triangles_extent0: IndexLike,
+    ) -> None:
+        block = cute.arch.block_idx()[0]
+        for lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = block * 128 + lane
+            if index == 0:
+                Features.store(vertex_count, 0)
+                Features.store(vertex_count + order_extent0, 1)
+                Features.store(vertex_count + order_extent0 + triangles_extent0, 2)
+            if index < cutlass.Int32(order_extent0) and index > 0:
+                prev, curr = (
+                    cutlass.Int32(Order.load(index - 1)),
+                    cutlass.Int32(Order.load(index)),
+                )
+                if Keys.load((prev, 0)) == Keys.load((curr, 0)) and Keys.load(
+                    (prev, 1)
+                ) == Keys.load((curr, 1)):
+                    Error.store(cutlass.Int32(1), 0)
+            if index < cutlass.Int32(triangles_extent0):
+                proxy = cutlass.Int32(Triangles.load((index, 0))) == cutlass.Int32(
+                    Triangles.load((index, 1))
+                ) and cutlass.Int32(Triangles.load((index, 0))) == cutlass.Int32(
+                    Triangles.load((index, 2))
+                )
+                for h in cutlass.range_constexpr(3):
+                    u, v = (
+                        cutlass.Int32(Triangles.load((index, (h + 1) % 3))),
+                        cutlass.Int32(Triangles.load((index, (h + 2) % 3))),
+                    )
+                    low, high = (cutlass.Uint32(min(u, v)), cutlass.Uint32(max(u, v)))
+                    begin = key_lower_bound(Keys, Order, order_extent0, low, high)
+                    result = cutlass.Int32(-1)
+                    if not proxy:
+                        if begin < order_extent0:
+                            row = cutlass.Int32(Order.load(begin))
+                            if Keys.load((row, 0)) == low and Keys.load((row, 1)) == high:
+                                result = vertex_count + row
+                        if result < 0:
+                            Error.store(cutlass.Int32(2), 0)
+                    Features.store(result, 3 + 3 * index + h)
+
+
+@aot_kernel("mesh_components")
+class ComponentsKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "components"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        cells: Read("int32", DYNAMIC_2D),
+        parents: ReadWrite("int32", DYNAMIC_1D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        count = cute.size(cells, mode=[0])
+        if count > 0:
+            links: GMemReadWrite[I32] = GMemReadWrite(
+                ComponentParents(
+                    self.spec,
+                    parents.iterator,
+                    cutlass.Int32(cute.size(parents, mode=[0])),
+                    cutlass.Int32(cute.get(parents.stride, mode=[0])),
+                ),
+                alignment_bytes=4,
+            )
+            self.kernel(views.cells, links, count, cute.size(cells, mode=[1])).launch(
+                grid=(cute.ceil_div(count, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        cells: GMemRead[I32],
+        parents: GMemReadWrite[I32],
+        count: IndexLike,
+        corners: IndexLike,
+    ) -> None:
+        row = cute.arch.block_idx()[0] * self.spec.threads + cute.arch.thread_idx()[0]
+        if row < count:
+            for corner in cutlass.range(1, corners):
+                parents.store(cells.load((row, corner)), cells.load((row, 0)))
+
+
+@aot_kernel("mesh_surface_keys")
+class SurfaceKeysKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "surface_keys"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        triangles: Read("int32", DYNAMIC_2D),
+        keys: Write("uint32", DYNAMIC_2D),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = 3 * cute.size(triangles, mode=[0])
+        if n > 0:
+            self.kernel(*operands, cute.size(triangles, mode=[0])).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self, triangles: GMemRead[I32], keys: GMemWrite[U32], triangles_extent0: Int32
+    ) -> None:
+        block = cute.arch.block_idx()[0]
+        index = block * 128 + cute.arch.thread_idx()[0]
+        if index < 3 * triangles_extent0:
+            triangle, corner = (index // 3, index % 3)
+            a = cutlass.Int32(triangles.load((triangle, corner)))
+            b = cutlass.Int32(triangles.load((triangle, (corner + 1) % 3)))
+            keys.store(cutlass.Uint32(min(a, b)), (index, 0))
+            keys.store(cutlass.Uint32(max(a, b)), (index, 1))
+
+
+@aot_kernel("mesh_mesh_reference")
+class MeshReferenceKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "mesh_reference"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        Q: Read("float32", DYNAMIC_2D),
+        tri_indices: Read("int32", DYNAMIC_2D),
+        tri_poses: Write("float32", DYNAMIC_3D),
+        tri_areas: Write("float32", DYNAMIC_1D),
+        edge_indices: Read("int32", DYNAMIC_2D),
+        edge_rest_length: Write("float32", DYNAMIC_1D),
+        edge_rest_angle: Write("float32", DYNAMIC_1D),
+        tet_indices: Read("int32", DYNAMIC_2D),
+        tet_poses: Write("float32", DYNAMIC_3D),
+        Error: Write("int32", DYNAMIC_1D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = max(
+            cute.size(tri_indices, mode=[0]),
+            max(cute.size(edge_indices, mode=[0]), cute.size(tet_indices, mode=[0])),
+        )
+        if n > 0:
+            Error_view: GMemWrite[I32] = GMemWrite(
+                AtomicFlags(self.spec, Error.iterator), alignment_bytes=4
+            )
+            self.kernel(
+                views.Q,
+                views.tri_indices,
+                views.tri_poses,
+                views.tri_areas,
+                views.edge_indices,
+                views.edge_rest_length,
+                views.edge_rest_angle,
+                views.tet_indices,
+                views.tet_poses,
+                Error_view,
+                cute.size(tri_indices, mode=[0]),
+                cute.size(edge_indices, mode=[0]),
+                cute.size(tet_indices, mode=[0]),
+            ).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        Q: GMemRead[F32],
+        tri_indices: GMemRead[I32],
+        tri_poses: GMemWrite[F32],
+        tri_areas: GMemWrite[F32],
+        edge_indices: GMemRead[I32],
+        edge_rest_length: GMemWrite[F32],
+        edge_rest_angle: GMemWrite[F32],
+        tet_indices: GMemRead[I32],
+        tet_poses: GMemWrite[F32],
+        Error: GMemWrite[I32],
+        tri_indices_extent0: Int32,
+        edge_indices_extent0: Int32,
+        tet_indices_extent0: Int32,
+    ) -> None:
+        _block = cute.arch.block_idx()[0]
+        for _lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            index = _block * 128 + _lane
+            if index < tri_indices_extent0:
+                u, v, cross = local_arrays(3, (3,), cutlass.Float32)
+                square = cutlass.Float32(0)
+                product = cutlass.Float32(0)
+                cross_square = cutlass.Float32(0)
+                for i in cutlass.range_constexpr(3):
+                    u[i] = cutlass.Float32(
+                        Q.load((cutlass.Int32(tri_indices.load((index, 1))), i))
+                    ) - cutlass.Float32(Q.load((cutlass.Int32(tri_indices.load((index, 0))), i)))
+                    v[i] = cutlass.Float32(
+                        Q.load((cutlass.Int32(tri_indices.load((index, 2))), i))
+                    ) - cutlass.Float32(Q.load((cutlass.Int32(tri_indices.load((index, 0))), i)))
+                    square += u[i] * u[i]
+                    product += u[i] * v[i]
+                for i in cutlass.range_constexpr(3):
+                    j, k = ((i + 1) % 3, (i + 2) % 3)
+                    cross[i] = u[j] * v[k] - u[k] * v[j]
+                    cross_square += cross[i] * cross[i]
+                length, area2 = (cute.math.sqrt(square), cute.math.sqrt(cross_square))
+                if area2 < 1e-12:
+                    Error.store(cutlass.Int32(4), 0)
+                tri_poses.store(cutlass.Float32(cutlass.Float32(1) / length), (index, 0, 0))
+                tri_poses.store(cutlass.Float32(-product / (length * area2)), (index, 0, 1))
+                tri_poses.store(cutlass.Float32(0), (index, 1, 0))
+                tri_poses.store(cutlass.Float32(length / area2), (index, 1, 1))
+                tri_areas.store(cutlass.Float32(area2 * cutlass.Float32(0.5)), index)
+            if index < edge_indices_extent0:
+                ev, n1, n2 = local_arrays(3, (3,), cutlass.Float32)
+                square = cutlass.Float32(0)
+                for i in cutlass.range_constexpr(3):
+                    ev[i] = cutlass.Float32(
+                        Q.load((cutlass.Int32(edge_indices.load((index, 3))), i))
+                    ) - cutlass.Float32(Q.load((cutlass.Int32(edge_indices.load((index, 2))), i)))
+                    square += ev[i] * ev[i]
+                length = cute.math.sqrt(square)
+                edge_rest_length.store(cutlass.Float32(length), index)
+                edge_rest_angle.store(cutlass.Float32(0), index)
+                if (
+                    cutlass.Int32(edge_indices.load((index, 0))) >= 0
+                    and cutlass.Int32(edge_indices.load((index, 1))) >= 0
+                ):
+                    vectors = cute.make_rmem_tensor(
+                        cute.make_ordered_layout((4, 3), order=(1, 0)), cutlass.Float32
+                    )
+                    for i in cutlass.range_constexpr(3):
+                        for vector in cutlass.range_constexpr(4):
+                            head = 3 if vector == 1 or vector == 2 else 2
+                            vectors[vector, i] = cutlass.Float32(
+                                Q.load((cutlass.Int32(edge_indices.load((index, head))), i))
+                            ) - cutlass.Float32(
+                                Q.load((cutlass.Int32(edge_indices.load((index, vector // 2))), i))
+                            )
+                    square1 = cutlass.Float32(0)
+                    square2 = cutlass.Float32(0)
+                    for i in cutlass.range_constexpr(3):
+                        j, k = ((i + 1) % 3, (i + 2) % 3)
+                        n1[i] = cutlass.Float32(
+                            cutlass.Float32(
+                                cutlass.Float32(vectors[0, j] * vectors[1, k])
+                                - cutlass.Float32(vectors[0, k] * vectors[1, j])
+                            )
+                        )
+                        n2[i] = cutlass.Float32(
+                            cutlass.Float32(
+                                cutlass.Float32(vectors[2, j] * vectors[3, k])
+                                - cutlass.Float32(vectors[2, k] * vectors[3, j])
+                            )
+                        )
+                        square1 += n1[i] * n1[i]
+                        square2 += n2[i] * n2[i]
+                    for i in cutlass.range_constexpr(3):
+                        n1[i] /= cute.math.sqrt(square1)
+                        n2[i] /= cute.math.sqrt(square2)
+                    sine = cutlass.Float32(0)
+                    cosine = cutlass.Float32(0)
+                    for i in cutlass.range_constexpr(3):
+                        j, k = ((i + 1) % 3, (i + 2) % 3)
+                        sine += (n1[j] * n2[k] - n1[k] * n2[j]) * (ev[i] / length)
+                        cosine += n1[i] * n2[i]
+                    edge_rest_angle.store(
+                        cutlass.Float32(
+                            cute.math.atan2(
+                                sine, min(cutlass.Float32(1), max(cutlass.Float32(-1), cosine))
+                            )
+                        ),
+                        index,
+                    )
+            if index < tet_indices_extent0:
+                dm, cof = local_arrays(2, (3, 3), cutlass.Float32)
+                for _index in cutlass.range_constexpr(9):
+                    i, j = (_index // 3, _index % 3)
+                    dm[i, j] = cutlass.Float32(
+                        Q.load((cutlass.Int32(tet_indices.load((index, j + 1))), i))
+                    ) - cutlass.Float32(Q.load((cutlass.Int32(tet_indices.load((index, 0))), i)))
+                for _index in cutlass.range_constexpr(9):
+                    i, j = (_index // 3, _index % 3)
+                    cof[i, j] = cofactor(dm, i, j)
+                det = dm[0, 0] * cof[0, 0] + dm[0, 1] * cof[0, 1] + dm[0, 2] * cof[0, 2]
+                if det <= 1e-12:
+                    Error.store(cutlass.Int32(8), 0)
+                for _index in cutlass.range_constexpr(9):
+                    i, j = (_index // 3, _index % 3)
+                    tet_poses.store(cutlass.Float32(cof[j, i] / det), (index, i, j))
+
+
+@aot_kernel("mesh_mark_tet_vertices")
+class MarkTetVerticesKernel(CuteKernel[MeshSpec]):
+    default_spec = MeshSpec
+
+    aot_name = "mark_tet_vertices"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        tets: Read("int32", DYNAMIC_2D),
+        membership: Write("int32", DYNAMIC_1D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        n = 4 * cute.size(tets, mode=[0])
+        if n > 0:
+            membership_view: GMemWrite[I32] = GMemWrite(
+                AtomicFlags(self.spec, membership.iterator), alignment_bytes=4
+            )
+            self.kernel(
+                views.tets,
+                membership_view,
+                cute.size(tets, mode=[0]),
+                cute.size(membership, mode=[0]),
+            ).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        tets: GMemRead[I32],
+        membership: GMemWrite[I32],
+        tets_extent0: Int32,
+        membership_extent0: Int32,
+    ) -> None:
+        index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        if index < tets_extent0 * 4:
+            vertex = cutlass.Int32(tets.load((index // 4, index % 4)))
+            if 0 <= vertex < membership_extent0:
+                membership.store(cutlass.Int32(1), vertex)
+
+
+@aot_kernel("mesh_validate_shell")
+@variants(
+    ComparisonSpec("float32"),
+    ComparisonSpec("int32"),
+    ComparisonSpec("float64"),
+    ComparisonSpec("int64"),
+)
+class ValidateShellKernel(CuteKernel[ComparisonSpec]):
+    @classmethod
+    def default_spec(cls) -> ComparisonSpec:
+        return ComparisonSpec("float32")
+
+    aot_name = f"validate_shell_{self.spec.dtype}"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        return self.spec.launch_config(n)
+
+    @cute.jit
+    def launch(
+        self,
+        triangles: Read("int32", DYNAMIC_2D),
+        tet_count: Int32,
+        membership: Read("int32", DYNAMIC_1D),
+        thickness: Read(
+            self.spec.dtype, DYNAMIC_1D, align=8 if self.spec.dtype in ("float64", "int64") else 4
+        ),
+        error: Write("int32", DYNAMIC_1D, addressable=True),
+        require_positive: Int32,
+        compute_max: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = max(
+            3 * cute.size(triangles, mode=[0]),
+            cute.size(thickness, mode=[0]) if compute_max != 0 else 0,
+        )
+        if n > 0:
+            error_view: GMemWrite[I32] = GMemWrite(
+                ShellReport(self.spec, error.iterator), alignment_bytes=4
+            )
+            self.kernel(
+                views.triangles,
+                tet_count,
+                views.membership,
+                GMemRead(
+                    thickness, alignment_bytes=8 if self.spec.dtype in ("float64", "int64") else 4
+                ),
+                error_view,
+                require_positive,
+                compute_max,
+                cute.size(thickness, mode=[0]),
+                cute.size(triangles, mode=[0]),
+            ).launch(
+                grid=(cute.ceil_div(n, self.spec.threads), 1, 1),
+                block=(self.spec.threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        triangles: GMemRead[I32],
+        tet_count: Int32,
+        membership: GMemRead[I32],
+        thickness: GMemRead[F32 | F64 | I32 | I64],
+        error: GMemWrite[I32],
+        require_positive: Int32,
+        compute_max: Int32,
+        thickness_extent0: Int32,
+        triangles_extent0: Int32,
+    ) -> None:
+        tid = cute.arch.thread_idx()[0]
+        index = cute.arch.block_idx()[0] * 128 + tid
+        if compute_max != 0:
+            maximum = cutlass.Float64(0)
+            if index < thickness_extent0:
+                value = cutlass.Float64(thickness.load(index))
+                if value > 0:
+                    maximum = value
+            for level in cutlass.range_constexpr(5):
+                maximum = max(maximum, cute.arch.shuffle_sync_down(maximum, 16 >> level))
+            if tid % 32 == 0:
+                bits = maximum.bitcast(cutlass.Uint64)
+                error.store(bits, 4)
+        if index < triangles_extent0 * 3:
+            vertex = cutlass.Int32(triangles.load((index // 3, index % 3)))
+            shell = cutlass.Boolean(False)
+            if 0 <= vertex < thickness_extent0:
+                if tet_count == 0:
+                    shell = True
+                else:
+                    shell = cutlass.Int32(membership.load(vertex)) == 0
+                if shell and require_positive != 0:
+                    shell = cutlass.Float64(thickness.load(vertex)) <= 0
+            if shell:
+                error.store(cutlass.Int32(1), 2)

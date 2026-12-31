@@ -29,8 +29,7 @@ class InitializationAlgo:
 
     inputs: dict[tuple[object, ...], list[tuple[gpu.Tensor, int]]]
     input_templates: dict[
-        int,
-        tuple[gpu.Tensor, gpu.Tensor, np.ndarray, ContactSites | None, gpu.Tensor, int],
+        int, tuple[gpu.Tensor, gpu.Tensor, np.ndarray, ContactSites | None, gpu.Tensor, int]
     ]
     trees: dict[int, tuple[gpu.Tensor, list[gpu.Tensor]]]
     query_plans: dict[tuple[tuple[int | None, ...], int], gpu.Tensor]
@@ -38,9 +37,7 @@ class InitializationAlgo:
     material_plans: dict[tuple[object, int, int], MaterialConnectivityData[gpu.Tensor]]
     compact_plans: dict[tuple[object, ...], CompactMaterialData[gpu.Tensor, int]]
     spatial_surfaces: dict[tuple[object, ...], tuple[gpu.Tensor, gpu.Tensor]]
-    refit_levels: dict[
-        tuple[int, tuple[gpu.Tensor, ...]], tuple[gpu.Tensor, gpu.Tensor]
-    ]
+    refit_levels: dict[tuple[int, tuple[gpu.Tensor, ...]], tuple[gpu.Tensor, gpu.Tensor]]
     cloth_bases: WeakKeyDictionary[Model, tuple[tuple[gpu.Tensor, ...], gpu.Tensor]]
     serial: int
     statistics: Counter[str]
@@ -99,9 +96,7 @@ class InitializationAlgo:
             data.dat_group,
             data.excluded_body_pairs,
         )
-        present = tuple(
-            index for index, value in enumerate(model_data) if value is not None
-        )
+        present = tuple(index for index, value in enumerate(model_data) if value is not None)
         values: list[gpu.Tensor | ArrayLike] = [
             q,
             model.rest,
@@ -109,9 +104,7 @@ class InitializationAlgo:
         ]
         shapes: list[object] = []
         for body in model.bodies:
-            values.extend(
-                (body.points, body.triangles, body.collision_surface, body.translation)
-            )
+            values.extend((body.points, body.triangles, body.collision_surface, body.translation))
             if body.collision_shapes and model.contact.self_contact:
                 # Initial primitive validation depends on orientation as well as position.
                 values.append(body.quaternion)
@@ -139,9 +132,7 @@ class InitializationAlgo:
                     host.clear()
                 typed.append(tensor(value, packed).contiguous().view("int32").view(-1))
             else:
-                host.append(
-                    np.ascontiguousarray(value, dtype=packed).reshape(-1).view(np.int32)
-                )
+                host.append(np.ascontiguousarray(value, dtype=packed).reshape(-1).view(np.int32))
         if host:
             typed.append(gpu.tensor(np.concatenate(host)))
         contact = model.contact
@@ -151,9 +142,7 @@ class InitializationAlgo:
             tuple(shapes),
             dt,
             model.length_unit,
-            None
-            if not model.rod_sections
-            else model.rod_sections[:2] + model.rod_sections[3:],
+            None if not model.rod_sections else model.rod_sections[:2] + model.rod_sections[3:],
             tuple(contact.packed()),
             contact.margin,
             contact.soft_contact_width,
@@ -179,9 +168,7 @@ class InitializationAlgo:
         words = concatenate(typed)
         return self._intern(key, words)
 
-    def query_plan(
-        self, batch: RuntimeBatch, index: int, search_data: SearchData[gpu.Tensor]
-    ):
+    def query_plan(self, batch: RuntimeBatch, index: int, search_data: SearchData[gpu.Tensor]):
         key = (tuple(world.input_key for world in batch.worlds), index)
         if key not in self.query_plans:
             from enjade.interactions.contact.runtime import QueryPlanAlgo
@@ -283,9 +270,7 @@ class InitializationAlgo:
         # Prune by key. A solver may have replaced its local plan with a
         # transformed copy (PD), which must never enter the base cache.
         active = {self._compact_key(batch) for batch in batches}
-        self.compact_plans = {
-            k: plan for k, plan in self.compact_plans.items() if k in active
-        }
+        self.compact_plans = {k: plan for k, plan in self.compact_plans.items() if k in active}
         self.inputs.clear()
         self.input_templates.clear()
         self.trees.clear()

@@ -50,21 +50,15 @@ class ContactSites(StateRecord, lifetime=Lifetime.WORLD):
         kernels = core_kernels().layout.mesh_init.kernel
         stream = gpu.current_stream().native_handle
         flags = gpu.empty_like(mask)
-        kernels.contact_flags(
-            plane_map.as_cute(1), mask.as_cute(0), flags.as_cute(0), stream
-        )
+        kernels.contact_flags(plane_map.as_cute(1), mask.as_cute(0), flags.as_cute(0), stream)
         prefix = prepare.scan(flags)
-        with allow_host_comm(
-            reason="Allocate contact rows from the final prefix count"
-        ):
+        with allow_host_comm(reason="Allocate contact rows from the final prefix count"):
             count = int(prefix[-1:].numpy()[0])
         if count == len(mask):
             return None
         vertices = gpu.empty(count, dtype=gpu.int32)
         slots = gpu.empty(count - soft, dtype=gpu.int32)
-        ranges = gpu.tensor(
-            np.cumsum([0, *(b.slot_count for b in model.bodies)], dtype=np.int32)
-        )
+        ranges = gpu.tensor(np.cumsum([0, *(b.slot_count for b in model.bodies)], dtype=np.int32))
         kernels.contact_sites(
             prefix.as_cute(0),
             vertices.as_cute(0),
@@ -76,9 +70,7 @@ class ContactSites(StateRecord, lifetime=Lifetime.WORLD):
         return cls(vertices, slots, ranges)
 
 
-class DATIterationData[TensorValue: (Tensor, cute.Tensor)](
-    StateRecord, lifetime=Lifetime.SOLVER
-):
+class DATIterationData[TensorValue: (Tensor, cute.Tensor)](StateRecord, lifetime=Lifetime.SOLVER):
     """The shared Jacobi iterates and per-owner admissible caps."""
 
     Previous: TensorValue
@@ -232,9 +224,7 @@ class ContactCandidatesData[TensorValue: (Tensor, cute.Tensor)](
 
 
 @dataclass
-class ContactHistoryData[TensorValue: (Tensor, cute.Tensor)](
-    StateRecord, lifetime=Lifetime.WORLD
-):
+class ContactHistoryData[TensorValue: (Tensor, cute.Tensor)](StateRecord, lifetime=Lifetime.WORLD):
     keys: TensorValue
     ids: TensorValue
     weights: TensorValue
@@ -313,6 +303,4 @@ class ContactHistoryData[TensorValue: (Tensor, cute.Tensor)](
         self.order_rank.fill_(-1)
 
     def batch_view(self: ContactHistoryData[Tensor]) -> ContactHistoryData[Tensor]:
-        return ContactHistoryData(
-            *(buffer.view(1, *buffer.shape) for buffer in self.buffers())
-        )
+        return ContactHistoryData(*(buffer.view(1, *buffer.shape) for buffer in self.buffers()))

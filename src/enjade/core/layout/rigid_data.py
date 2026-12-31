@@ -17,8 +17,7 @@ class RigidBodyStateData[RigidTensor: (gpu.Tensor, cute.Tensor)](
     DualStateData[RigidTensor],
     lifetime=Lifetime.SOLVER,
     conditional=(
-        "initial_pose initial_twist mass_matrix params rdot basis diagonal direction "
-        "parameters rhs"
+        "initial_pose initial_twist mass_matrix params rdot basis diagonal direction parameters rhs"
     ),
 ):
     points: RigidTensor

@@ -17,11 +17,7 @@ class ResponseGeometrySpec(KernelSpec):
             and type(self.mesh_support) is bool
             and type(self.extended) is bool
         )
-        assert (
-            self.analytic,
-            self.mesh_support,
-            self.extended,
-        ) in (
+        assert (self.analytic, self.mesh_support, self.extended) in (
             (False, False, False),
             (True, False, False),
             (True, True, False),

@@ -54,10 +54,7 @@ def bind_folded(
     """Keep the reduction and its errors private until the original rows pass."""
     from enjade.backend import runtime as gpu
     from enjade.solver.hybrid_dat.bounded_admission import AdmissionGraph
-    from enjade.solver.hybrid_dat.dat_rows import (
-        bind_admission,
-        simplex_bank,
-    )
+    from enjade.solver.hybrid_dat.dat_rows import bind_admission, simplex_bank
 
     rows, points = rhs.numel(), x.numel()
     compact = gpu.empty_like(values)
@@ -92,28 +89,10 @@ def bind_folded(
     # fallback starts cold and never needs the reduced inverse or row table.
     bank = simplex_bank(points, rows)
     reduced, solve = bind_admission(
-        owners,
-        compact,
-        rhs,
-        count,
-        cost,
-        candidate,
-        error,
-        tol,
-        bank=bank,
-        budget=budget,
+        owners, compact, rhs, count, cost, candidate, error, tol, bank=bank, budget=budget
     )
     cold, fallback = bind_admission(
-        owners,
-        values,
-        rhs,
-        count,
-        source,
-        x,
-        status,
-        tol,
-        bank=bank,
-        budget=budget,
+        owners, values, rhs, count, source, x, status, tol, bank=bank, budget=budget
     )
     retry = gpu.conditional_stream()
     failed = RowLaunch(
@@ -132,11 +111,7 @@ def bind_folded(
             fallback()
 
     graph = AdmissionGraph(
-        enqueue,
-        reduced.admission_state,
-        reduced.stats,
-        reduced.direct_counts,
-        reduced.buffers,
+        enqueue, reduced.admission_state, reduced.stats, reduced.direct_counts, reduced.buffers
     )
     return graph, graph.solve, cold
 
@@ -169,15 +144,12 @@ def motion_shapes(
             # Input geometry is stored as FP32, including independently rounded surface points.
             scale = np.linalg.norm(center) + np.sqrt(length2) + radius
             covered |= (
-                np.linalg.norm(delta, axis=1)
-                <= radius + 4 * np.finfo(np.float32).eps * scale
+                np.linalg.norm(delta, axis=1) <= radius + 4 * np.finfo(np.float32).eps * scale
             )
             shapes.append([*center, radius, *axis])
             owners.append(i)
         if not covered.all():
-            raise ValueError(
-                f"Body {i} has motion points outside its sphere/capsule geometry"
-            )
+            raise ValueError(f"Body {i} has motion points outside its sphere/capsule geometry")
     return shapes, owners
 
 
@@ -328,9 +300,7 @@ def bind_spatial(
     jj.call_publish = lambda: None
     solver.final_accept = final.accept
     if record_stats:
-        solver.dat_counters = device.counters + (
-            cold.counters if cold is not None else ()
-        )
+        solver.dat_counters = device.counters + (cold.counters if cold is not None else ())
 
     def report() -> DATReport:
         result: DATReport = {
@@ -340,13 +310,9 @@ def bind_spatial(
         }
         if record_stats:
             if cold is not None:
-                with allow_host_comm(
-                    reason="Collect analytic DAT retry and dual solve statistics"
-                ):
+                with allow_host_comm(reason="Collect analytic DAT retry and dual solve statistics"):
                     result["unfolded_retry_stats"] = cold.stats.numpy().tolist()
-            with allow_host_comm(
-                reason="Collect analytic DAT retry and dual solve statistics"
-            ):
+            with allow_host_comm(reason="Collect analytic DAT retry and dual solve statistics"):
                 result.update(
                     final_rows=n,
                     final_dual=device.stats.numpy().tolist(),

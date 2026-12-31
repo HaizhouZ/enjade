@@ -47,9 +47,7 @@ def programs() -> exports.Programs:
 
     library = runtime_library()
     path = library.bindings_path
-    spec = importlib.util.spec_from_file_location(
-        "enjade.backend.aot._native_programs", path
-    )
+    spec = importlib.util.spec_from_file_location("enjade.backend.aot._native_programs", path)
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load native kernel bindings from {path}")
     module = importlib.util.module_from_spec(spec)

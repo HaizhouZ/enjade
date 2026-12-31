@@ -1,0 +1,88 @@
+"""Clear live MAC-grid cells and optional fluid fields."""
+
+from cutlass.cute import Float32, Int32
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, SymDim, aot_kernel
+from kCuteDSL.core import CuteKernel, GMemRead, GMemWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, I32, CuteStreamLike, CuteTensorLike
+
+from enjade.domains.fluid.transport_clear.spec import ClearSpec
+
+
+@aot_kernel("solver_stflip_transport_transport_clear")
+class ClearKernel(CuteKernel[ClearSpec]):
+    default_spec = ClearSpec
+
+    aot_name = "clear"
+
+    def launch_config(self, workers: int) -> LaunchConfig:
+        assert workers > 0
+        return LaunchConfig(grid=(workers, 1, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        faces: Write("float32", (SymDim("faces0"),)),
+        cells: Write("float32", (SymDim("cells0"),)),
+        normal: Write("float32", (SymDim("normal0"),)),
+        color: Write("float32", (SymDim("color0"),)),
+        curvature: Write("float32", (SymDim("curvature0"),)),
+        tiles: Read("int32", (SymDim("tiles0"),)),
+        moments: Write("float32", (SymDim("moments0"),)),
+        field: Write("float32", (SymDim("field0"),)),
+        nx: Int32,
+        ny: Int32,
+        nz: Int32,
+        sparse: Int32,
+        vertical: Int32,
+        sigma: Float32,
+        workers: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        self.kernel(*operands).launch(grid=(workers, 1, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        faces: GMemWrite[F32],
+        cells: GMemWrite[F32],
+        normal: GMemWrite[F32],
+        color: GMemWrite[F32],
+        curvature: GMemWrite[F32],
+        tiles: GMemRead[I32],
+        moments: GMemWrite[F32],
+        field: GMemWrite[F32],
+        nx: Int32,
+        ny: Int32,
+        nz: Int32,
+        sparse: Int32,
+        vertical: Int32,
+        sigma: Float32,
+        workers: Int32,
+    ) -> None:
+        lane, block = cute.arch.thread_idx()[0], cute.arch.block_idx()[0]
+        size = nx * ny * nz
+        end = tiles.load(0) if sparse != 0 else (size + 127) // 128
+        for tile in cutlass.range(block, end, workers):
+            i = tile * 128 + lane
+            if sparse != 0:
+                count = ((nx + 7) // 8) * ((ny + 3) // 4) * ((nz + 3) // 4)
+                base = tiles.load(1 + count + tile)
+                dx, dy, dz = lane % 8, lane // 8 % 4, lane // 32
+                i = size
+                if base % nx + dx < nx and base // nx % ny + dy < ny:
+                    i = base + dx + nx * (dy + ny * dz)
+            if i < size:
+                for a in cutlass.range_constexpr(6):
+                    cells.store(0.0, 6 * i + a)
+                for a in cutlass.range_constexpr(27):
+                    faces.store(0.0, 27 * i + a)
+                if vertical != 0:
+                    moments.store(0.0, i)
+                    for a in cutlass.range_constexpr(4):
+                        field.store(0.0, 4 * i + a)
+                if sigma > 0:
+                    color.store(0.0, i)
+                    curvature.store(0.0, i)
+                    for a in cutlass.range_constexpr(3):
+                        normal.store(0.0, 3 * i + a)

@@ -17,11 +17,7 @@ if TYPE_CHECKING:
 
     from enjade.core.capabilities import ContactBodyGeometry, SearchPlanes
     from enjade.core.data import IntegrationData
-    from enjade.core.layout.contact_data import (
-        ContactCandidatesData,
-        DATIterationData,
-        SearchData,
-    )
+    from enjade.core.layout.contact_data import ContactCandidatesData, DATIterationData, SearchData
     from enjade.core.layout.joints import JointModel
     from enjade.core.layout.rigid_data import RigidBodyStateData
 
@@ -63,12 +59,7 @@ class _JointModel(Protocol):
 
 # Signed inequalities per joint (scalar, spatial). A ball fixes the
 # attachment, a hinge adds its axis and a weld fixes all three axes.
-JOINT_ROWS = {
-    "ball": (6, 6),
-    "revolute": (12, 12),
-    "fixed": (24, 24),
-    "prismatic": (22, 42),
-}
+JOINT_ROWS = {"ball": (6, 6), "revolute": (12, 12), "fixed": (24, 24), "prismatic": (22, 42)}
 
 
 class JointBlockStep:
@@ -104,9 +95,7 @@ class JointBlockStep:
             gpu.current_stream().native_handle,
         )
 
-    def _bounds_arguments(
-        self,
-    ) -> tuple[cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor]:
+    def _bounds_arguments(self) -> tuple[cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor]:
         return (
             self.Bound.as_cute(1),
             self.Budget.as_cute(1),
@@ -116,9 +105,7 @@ class JointBlockStep:
 
     def _constraint_arguments(
         self,
-    ) -> tuple[
-        cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor
-    ]:
+    ) -> tuple[cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor]:
         return (
             self.Raw.as_cute(2),
             self.Rows.as_cute(0),
@@ -198,9 +185,7 @@ class JointBlockStep:
         )
 
     def _call_primitive(self) -> None:
-        solver_kernels().hybrid_dat.joint_rows.kernel.model_joint_block_primitive(
-            self.round_pairs
-        )(
+        solver_kernels().hybrid_dat.joint_rows.kernel.model_joint_block_primitive(self.round_pairs)(
             *self._row_arguments(),
             self.candidates.I.as_cute(1),
             self.integration.integers.as_cute(1),
@@ -239,11 +224,14 @@ class JointBlockStep:
         factors: gpu.Tensor,
         nq: int,
         jobs: int,
+        *,
+        with_work: bool,
     ) -> tuple[cute.Tensor | int, ...]:
+        constraints = self._constraint_arguments()
         return (
             *self._bounds_arguments(),
             self.Local.as_cute(2),
-            *self._constraint_arguments(),
+            *(constraints if with_work else constraints[:-1]),
             self.candidates.Active.as_cute(1),
             self.candidates.ActiveCount.as_cute(0),
             self.candidates.Coefficients.as_cute(2),
@@ -291,12 +279,7 @@ class JointBlockStep:
         return self._call_rows if self.has_coverage else self._call_primitive
 
     def bind_iterations(
-        self,
-        nq: int,
-        caps: gpu.Tensor,
-        *,
-        primal: bool = False,
-        point_jobs: int | None = None,
+        self, nq: int, caps: gpu.Tensor, *, primal: bool = False, point_jobs: int | None = None
     ) -> tuple[tuple[Callable[[int], None], gpu.BoundLaunch], ...]:
         """Bind the alternating buffers for both propagation rounds."""
         if primal:
@@ -316,6 +299,7 @@ class JointBlockStep:
                 factors,
                 nq,
                 point_jobs or self.jobs,
+                with_work=primal,
             )
             if primal:
                 propagate = gpu.BoundLaunch(
@@ -395,6 +379,7 @@ class JointBlockStep:
                 self.soft1,
                 width,
                 min(jobs, minimum * waves),
+                with_work=True,
             )
             return gpu.BoundLaunch(
                 solver_kernels().hybrid_dat.joint_resident.kernel.model_joint_block_resident(
@@ -418,10 +403,7 @@ class JointBlockStep:
                 self.dispatch = bind(0, 128 * maximum)
             else:
                 self.dispatch = gpu.by_contact_count(
-                    self.Rows,
-                    lambda blocks: bind(0, 128 * blocks),
-                    maximum,
-                    rows_per_block=128,
+                    self.Rows, lambda blocks: bind(0, 128 * blocks), maximum, rows_per_block=128
                 )
             return
         self.dispatch = gpu.by_contact_count(
@@ -435,22 +417,14 @@ class JointBlockStep:
     def solve(self) -> None:
         self.dispatch()
 
-    def _sweep(
-        self, iterations: tuple[tuple[Callable[[int], None], gpu.BoundLaunch], ...]
-    ) -> None:
+    def _sweep(self, iterations: tuple[tuple[Callable[[int], None], gpu.BoundLaunch], ...]) -> None:
         with ExitStack() as scopes:
             for iteration in range(self.rounds):
                 propagate, finish = iterations[iteration % 2]
-                if (
-                    iteration
-                    and iteration % 2 == 0
-                    and gpu.is_current_stream_capturing()
-                ):
+                if iteration and iteration % 2 == 0 and gpu.is_current_stream_capturing():
                     scopes.enter_context(
                         gpu.conditional(
-                            gpu.ConditionalMode.IF,
-                            self.streams[iteration // 2 - 1],
-                            propagate,
+                            gpu.ConditionalMode.IF, self.streams[iteration // 2 - 1], propagate
                         )
                     )
                 else:
@@ -478,9 +452,7 @@ class JointBlockStep:
         if integration is None or rigid is None:
             raise ValueError("Joint block requires integration and rigid state")
         if candidates is None or iteration is None or plane_table is None:
-            raise ValueError(
-                "Joint block requires candidates, iteration and plane data"
-            )
+            raise ValueError("Joint block requires candidates, iteration and plane data")
         analytic = model.analytic_collision
         spatial = (
             mesh_contacts
@@ -491,8 +463,7 @@ class JointBlockStep:
         self.candidate_rows = not spatial and (
             not analytic
             or bool(
-                model.soft_vertex_count
-                or any(body.has_nonround_geometry for body in model.bodies)
+                model.soft_vertex_count or any(body.has_nonround_geometry for body in model.bodies)
             )
         )
         self.terminal = False
@@ -505,13 +476,8 @@ class JointBlockStep:
         if (
             not 1 <= count <= 30
             or not model.contact.rigid_dat
-            or any(
-                b.mode not in ("static", "dynamic", "kinematic") for b in model.bodies
-            )
-            or (
-                not model.soft_vertex_count
-                and all(b.mode == "static" for b in model.bodies)
-            )
+            or any(b.mode not in ("static", "dynamic", "kinematic") for b in model.bodies)
+            or (not model.soft_vertex_count and all(b.mode == "static" for b in model.bodies))
             or any(j.kind not in JOINT_ROWS for j in model.joints)
         ):
             raise ValueError(
@@ -524,11 +490,7 @@ class JointBlockStep:
             )
         self.integration, self.rigid = integration, rigid
         self.candidates = candidates
-        self.search_data, self.iteration, self.plane_table = (
-            search_data,
-            iteration,
-            plane_table,
-        )
+        self.search_data, self.iteration, self.plane_table = (search_data, iteration, plane_table)
         self.soft_count = model.soft_vertex_count
         worlds, n = integration.positions.shape[:2]
         nq = sum(body.mode != "static" for body in model.bodies)
@@ -537,9 +499,7 @@ class JointBlockStep:
         self.round_pairs = analytic and not self.candidate_rows and mesh_contacts
         if self.candidate_rows:
             # One plane cap per body and at most four endpoint rows per pair.
-            rows = count + (
-                4 * candidates.Coefficients.shape[1] if mesh_contacts else 0
-            )
+            rows = count + (4 * candidates.Coefficients.shape[1] if mesh_contacts else 0)
         elif analytic:
             rows = 2 * self.PrimitiveCount * len(model.planes)
             if self.round_pairs:

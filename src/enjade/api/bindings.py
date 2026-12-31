@@ -14,13 +14,7 @@ from enjade.api.world import RigidGeometryCache, RuntimeBatch
 from enjade.backend import runtime as gpu
 from enjade.backend.aot.dispatch import local_kernels
 from enjade.core.lifecycle import device_edit
-from enjade.core.state import (
-    Bindings,
-    Lifetime,
-    ManagedState,
-    binding_change,
-    validate_layout,
-)
+from enjade.core.state import Bindings, Lifetime, ManagedState, binding_change, validate_layout
 from enjade.domains.rigid.rigid import AffineBodiesAlgo, RigidBody6DAlgo
 from enjade.execution.dual_state_step import DualStateSolve, TrialLineSearchAlgo
 from enjade.execution.episode import InitialMotion
@@ -51,11 +45,7 @@ def _prepare_batch(
     plane = PlaneStoreAlgo(batch, pdas=options.pdas)
     batch.plane_data = plane.data
     contact = ContactAlgo(
-        world,
-        batch.integration,
-        plane.data,
-        pdas=options.pdas,
-        cache_slack=sim.cache_slack,
+        world, batch.integration, plane.data, pdas=options.pdas, cache_slack=sim.cache_slack
     )
     batch.contact_history = contact.history
     batch.contact_inputs = contact.inputs
@@ -132,9 +122,7 @@ def _bind_system(
     if options.coarse_modes:
         from enjade.solver.preconditioner.galerkin_step import ClothGalerkin
 
-        pcg.coarse = ClothGalerkin(
-            pcg, world, options.coarse_modes, local, options.pd_cloth
-        )
+        pcg.coarse = ClothGalerkin(pcg, world, options.coarse_modes, local, options.pd_cloth)
     if joint is not None:
         joint.bind_assembly(assembly.data)
     if body is not None:
@@ -156,22 +144,17 @@ def _bind_solver(
     assembly.bind(assembly.data.is_mpm, dynamic_pattern=contact.mesh_contacts)
     pages = contact.search_pages
     pages.query_plans = [
-        world.preparation.query_plan(batch, i, pages)
-        for i in range(len(world.tree_specs))
+        world.preparation.query_plan(batch, i, pages) for i in range(len(world.tree_specs))
     ]
     pages.wide_trees = [
-        world.preparation.wide_tree(
-            batch, i, world.trees[i][0].view(batch.size, nodes, 4)
-        )
+        world.preparation.wide_tree(batch, i, world.trees[i][0].view(batch.size, nodes, 4))
         for i, (_, nodes, _) in enumerate(world.tree_specs)
     ]
     if world.mesh_budget is None:
         raise RuntimeError("Solid world has no mesh budget")
     limited = world.mesh_budget.standalone_grid_limits(world.model)
     mixed = bool(limited and world.mesh_budget.requires_local_grid_contact(world.model))
-    if mixed and (
-        not contact.mesh_contacts or options.hybrid_dat_coordinates != "unit"
-    ):
+    if mixed and (not contact.mesh_contacts or options.hybrid_dat_coordinates != "unit"):
         raise RuntimeError("Missing required local grid DAT binding")
     owner = DualStateSolve(
         batch.integration,
@@ -194,11 +177,7 @@ def _bind_solver(
 
         assert world.model.mpm is not None
         owner.grid_limits = GridLimits(owner, world.model, spatial=mixed)
-        if (
-            not contact.mesh_contacts
-            and not world.model.bodies
-            and not world.model.mpm.fem_count
-        ):
+        if not contact.mesh_contacts and not world.model.bodies and not world.model.mpm.fem_count:
             # The lifted plane inequalities have already bounded each
             # contribution. Avoid sending every particle to one atomicMin.
             # ANCHOR_ACCEPT still independently verifies every endpoint.
@@ -320,15 +299,10 @@ def _retain_rigid_geometry(cache: RigidGeometryCache, batches: list[RuntimeBatch
 
 def set_iteration_budget(sim: Simulation, outer: int, options: SolverSettings):
     settings = {
-        w: replace(bound, inner=options.inner)
-        for w, bound in sim.execution.settings.items()
+        w: replace(bound, inner=options.inner) for w, bound in sim.execution.settings.items()
     }
     pcgs = [owner.pcg for owner in sim.execution.solvers]
-    grids = [
-        o.mpm_assembly.solid_grid
-        for o in sim.execution.solvers
-        if o.mpm_assembly is not None
-    ]
+    grids = [o.mpm_assembly.solid_grid for o in sim.execution.solvers if o.mpm_assembly is not None]
     with edit_bindings(sim, sim.execution, *pcgs, *grids):
         sim.sweeps = outer
         sim.pcg_options = options
@@ -358,9 +332,7 @@ def edit_bindings(sim: Simulation, *owners: ManagedState[Bindings]):
 
 def material_edits(sim: Simulation, selected: gpu.Tensor | NDArray[np.bool_]):
     changed = [
-        i
-        for i, w in enumerate(sim.worlds)
-        if w.material_revision != sim.assembled_revisions[i]
+        i for i, w in enumerate(sim.worlds) if w.material_revision != sim.assembled_revisions[i]
     ]
     if isinstance(selected, gpu.Tensor):
         with allow_host_comm(reason="Resolve selected material edits before rebinding"):
@@ -373,11 +345,7 @@ def material_edits(sim: Simulation, selected: gpu.Tensor | NDArray[np.bool_]):
 def refresh_materials(sim: Simulation, changed: list[int]):
     """Repack rest data. Connectivity, contact rows and solver workspaces stay live."""
     # Resizing already packed the affected worlds.
-    changed = [
-        i
-        for i in changed
-        if sim.worlds[i].material_revision != sim.assembled_revisions[i]
-    ]
+    changed = [i for i in changed if sim.worlds[i].material_revision != sim.assembled_revisions[i]]
     from collections import Counter
     from copy import copy
 
@@ -408,14 +376,9 @@ def refresh_materials(sim: Simulation, changed: list[int]):
         if options.pd_cloth:
             prepare_pd(local, w)
         coarse = owner.pcg.coarse
-        basis = (
-            coarse.prepare_basis(w, local, options.pd_cloth)
-            if coarse is not None
-            else None
-        )
+        basis = coarse.prepare_basis(w, local, options.pd_cloth) if coarse is not None else None
         reinforced = bool(
-            local.plan.tri_count
-            and sum_value(tensor(w.model.data.tri_materials)[:, 3:]) > 0
+            local.plan.tri_count and sum_value(tensor(w.model.data.tri_materials)[:, 3:]) > 0
         )
         pending.append((i, w, owner, local.plan, basis, reinforced))
 
@@ -461,8 +424,7 @@ def refresh_materials(sim: Simulation, changed: list[int]):
             options = sim.execution.settings[w]
             owner.assembly_plan = AssemblyPlan.bind(
                 owner,
-                hybrid_dat=options.hybrid_dat_coordinates is not None
-                and owner.grid_limits is None,
+                hybrid_dat=options.hybrid_dat_coordinates is not None and owner.grid_limits is None,
                 joint_dat=options.joint_dat and w.mpm is None,
             )
         if detach or variant:
@@ -484,9 +446,7 @@ def binding_transaction(sim: Simulation):
     embeddings = [w.mpm.embedding_state for w in existing if w.mpm is not None]
     with device_edit() as undo, binding_change(sim, *existing, *embeddings):
         sim.preparation = sim.preparation.fork()
-        sim.rigid_geometry_cache = {
-            k: v.copy() for k, v in sim.rigid_geometry_cache.items()
-        }
+        sim.rigid_geometry_cache = {k: v.copy() for k, v in sim.rigid_geometry_cache.items()}
         for world in existing:
             world.preparation = sim.preparation
         yield undo
@@ -539,9 +499,7 @@ def rebuild_solver(sim: Simulation, index: int | None = None):
     if index is None:
         # Synchronous step reads a single status allocation for all worlds.
         batch_status = (
-            gpu.stack([w.count for w in worlds])
-            if len(worlds) > 1
-            else worlds[0].count.view(1, 3)
+            gpu.stack([w.count for w in worlds]) if len(worlds) > 1 else worlds[0].count.view(1, 3)
         )
         batch_streams = tuple(gpu.Stream() for _ in worlds[:-1])
         sim.using_ccd = options.comparison.global_ccd
@@ -615,9 +573,7 @@ def rebuild_solver(sim: Simulation, index: int | None = None):
             validate_layout(state, Lifetime.WORLD)
         # Peers retain the assembled material version even after input edits.
         sim.assembled_revisions = tuple(
-            w.material_revision
-            if not w.has_solid
-            else batches[i].local_data.material_revisions[0]
+            w.material_revision if not w.has_solid else batches[i].local_data.material_revisions[0]
             for i, w in enumerate(worlds)
         )
         sim.invalidate_capture()

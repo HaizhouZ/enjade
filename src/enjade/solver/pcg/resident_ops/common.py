@@ -48,18 +48,11 @@ def precondition(
         update(a, step, budget, width, mpm, chain, cutlass.Int32(0), blocks)
     grid_sync()
     if cutlass.const_expr(chain):
-        assert (
-            a.work is not None and a.matrix is not None and a.rod_status_ptr is not None
-        )
-        scalar = (
-            cutlass.Float32
-            if cutlass.const_expr(a.spec.precision == 32)
-            else cutlass.Float64
-        )
+        assert a.work is not None and a.matrix is not None and a.rod_status_ptr is not None
+        scalar = cutlass.Float32 if cutlass.const_expr(a.spec.precision == 32) else cutlass.Float64
         flags: GMemWrite[I32] = GMemWrite(
             AtomicFlags(
-                ChainSpec("float32" if a.spec.precision == 32 else "float64"),
-                a.rod_status_ptr,
+                ChainSpec("float32" if a.spec.precision == 32 else "float64"), a.rod_status_ptr
             ),
             alignment_bytes=4,
         )

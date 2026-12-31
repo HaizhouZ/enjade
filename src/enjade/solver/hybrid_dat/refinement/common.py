@@ -176,19 +176,13 @@ def plane_accept_point(
                         scale = F.load(I.load(Field.length_scale))
                         for k in cutlass.range_constexpr(3):
                             budget = cute.math.fma(
-                                normal[k],
-                                point[k],
-                                budget,
-                                rounding=cute.math.RoundingMode.DOWN,
+                                normal[k], point[k], budget, rounding=cute.math.RoundingMode.DOWN
                             )
                             scale = max(scale, abs(point[k]))
                         budget = max(
                             0.0,
                             cute.math.fma(
-                                -8e-07,
-                                scale,
-                                budget,
-                                rounding=cute.math.RoundingMode.DOWN,
+                                -8e-07, scale, budget, rounding=cute.math.RoundingMode.DOWN
                             ),
                         )
                 if shape < 0:
@@ -205,10 +199,7 @@ def plane_accept_point(
                             normal[k], x, budget, rounding=cute.math.RoundingMode.DOWN
                         )
                         closing = cute.math.fma(
-                            -normal[k],
-                            velocity,
-                            closing,
-                            rounding=cute.math.RoundingMode.UP,
+                            -normal[k], velocity, closing, rounding=cute.math.RoundingMode.UP
                         )
                 (fraction,) = local_arrays(1, (1,))
                 curve_fraction(

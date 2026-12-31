@@ -86,15 +86,9 @@ def joint_work_correction(
                 rhs_delta[i] = direction[1, i] - direction[0, i]
                 for side in cutlass.range_constexpr(2):
                     for j in cutlass.range_constexpr(3):
-                        rhs[i] += (
-                            (2 * side - 1)
-                            * states[side, 3 + 3 * j + i]
-                            * frames[side, j]
-                        )
+                        rhs[i] += (2 * side - 1) * states[side, 3 + 3 * j + i] * frames[side, j]
                         rhs_delta[i] += (
-                            (2 * side - 1)
-                            * direction[side, 3 + 3 * j + i]
-                            * frames[side, j]
+                            (2 * side - 1) * direction[side, 3 + 3 * j + i] * frames[side, j]
                         )
         inverse = cute.make_rmem_tensor(
             cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32
@@ -116,8 +110,7 @@ def joint_work_correction(
         angle = cute.math.atan2(relative[1], relative[0])
         square = relative[0] * relative[0] + relative[1] * relative[1]
         slope = (
-            (relative[0] * derivative[1] - relative[1] * derivative[0])
-            / max(square, 1e-12)
+            (relative[0] * derivative[1] - relative[1] * derivative[0]) / max(square, 1e-12)
             if kind == 1
             else derivative[2]
         )
@@ -139,10 +132,7 @@ def joint_work_correction(
             if kind == 1:
                 change = cute.math.atan2(current[1], current[0]) - angle
                 change = cute.math.atan2(cute.math.sin(change), cute.math.cos(change))
-                if (
-                    square < 1e-12
-                    or current[0] * current[0] + current[1] * current[1] < 1e-12
-                ):
+                if square < 1e-12 or current[0] * current[0] + current[1] * current[1] < 1e-12:
                     valid[0] = 0
             if cutlass.const_expr(directional):
                 # Differentiate M(a) y(a) = b(a) in the current joint frame.
@@ -164,17 +154,14 @@ def joint_work_correction(
                 )
                 if kind == 2:
                     for r in cutlass.range_constexpr(2):
-                        value += (rate[r] - derivative[r]) * (
-                            -response[r]
-                        ) + stiffness * (
+                        value += (rate[r] - derivative[r]) * (-response[r]) + stiffness * (
                             (current[r] - relative[r]) * rate[r]
                             - alpha * derivative[r] * derivative[r]
                         )
             else:
                 model = alpha * slope
                 value = cutlass.Float32(
-                    (change - model)
-                    * (-response[12] + 0.5 * drive_stiffness * (change + model)),
+                    (change - model) * (-response[12] + 0.5 * drive_stiffness * (change + model))
                 )
                 if kind == 2:
                     for r in cutlass.range_constexpr(2):
@@ -234,8 +221,7 @@ def update_affine(
                     * dt
                     * (
                         gravity.load((w, a))
-                        + force.load((w, body, a))
-                        / cutlass.Float32(parameters.load((w, body, 0)))
+                        + force.load((w, body, a)) / cutlass.Float32(parameters.load((w, body, 0)))
                     )
                 )
             inertia.store(prediction, (w, body, a))
@@ -249,9 +235,7 @@ def update_affine(
             for a in cutlass.range_constexpr(12):
                 value = cutlass.Float32(0.0)
                 for b in cutlass.range_constexpr(12):
-                    value += cutlass.Float32(
-                        basis.load((w, body, a, b))
-                    ) * cutlass.Float32(
+                    value += cutlass.Float32(basis.load((w, body, a, b))) * cutlass.Float32(
                         displacement.load((soft + 4 * body + b // 3, b % 3, w))
                     )
                 trial.store(trial.load((w, body, a)) + value, (w, body, a))
@@ -284,6 +268,4 @@ def update_affine(
                     / dt,
                     (w, body, a),
                 )
-                committed.store(
-                    cutlass.Float32(anchor.load((w, body, a))), (w, body, a)
-                )
+                committed.store(cutlass.Float32(anchor.load((w, body, a))), (w, body, a))

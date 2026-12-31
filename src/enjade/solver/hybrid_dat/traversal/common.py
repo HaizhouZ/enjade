@@ -52,10 +52,5 @@ def segment_separated(
     values[0], values[1] = dot(p, axis), dot(q, axis)
     values[2], values[3] = dot(r, axis), dot(s, axis)
     return separated(
-        1,
-        values,
-        axis,
-        scale,
-        delta[a, start + 6] + delta[b, start + 6] + margin,
-        slack,
+        1, values, axis, scale, delta[a, start + 6] + delta[b, start + 6] + margin, slack
     )

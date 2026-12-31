@@ -27,11 +27,7 @@ def _direction(solver: DualStateSolve) -> None:
 
 def control(counter: gpu.Tensor, count: int, repeat: int, following: int = 0):
     execution_kernels().loop_control.kernel.run_fixed_sweeps(
-        counter.cute_pointer,
-        count,
-        repeat,
-        following,
-        gpu.current_stream().native_handle,
+        counter.cute_pointer, count, repeat, following, gpu.current_stream().native_handle
     )
 
 
@@ -72,9 +68,7 @@ class OuterSchedule:
             solver.finish_outer(solver.final_accept)
         solver.commit_frame()
 
-    def _capture(
-        self, solver: DualStateSolve, count: int, exit_test: OuterExit | None
-    ) -> None:
+    def _capture(self, solver: DualStateSolve, count: int, exit_test: OuterExit | None) -> None:
         # Only a distinct response or an adaptive warm start needs another
         # solver body. A geometry-only difference can reuse the loop solve.
         regular, initial = solver.contact.response_calls
@@ -89,15 +83,9 @@ class OuterSchedule:
 
         counter = self.counter if exit_test is None else exit_test.count
         start = partial(control, counter, count - int(solve_first))
-        with gpu.conditional(
-            gpu.ConditionalMode.WHILE, self.loop_stream, start
-        ) as repeat:
+        with gpu.conditional(gpu.ConditionalMode.WHILE, self.loop_stream, start) as repeat:
             # Recover mesh multipliers only after line search scales the direction.
-            branches = (
-                solver.assembly_plan.capture_branches
-                if solver.linesearch is None
-                else None
-            )
+            branches = solver.assembly_plan.capture_branches if solver.linesearch is None else None
             if branches is None:
                 if not refresh_ahead:
                     solver.refresh_outer(0)
@@ -119,18 +107,14 @@ class OuterSchedule:
                 )
             if exit_test is not None:
                 decide = partial(exit_test.decide, solver.pcg, count, repeat)
-                with gpu.conditional(
-                    gpu.ConditionalMode.IF, self.branch_stream, decide
-                ):
+                with gpu.conditional(gpu.ConditionalMode.IF, self.branch_stream, decide):
                     solver.finish_outer()
             else:
                 solver.finish_outer(mesh_recovered=branches is not None)
                 if refresh_ahead:
                     # Refresh only if the countdown requests another sweep.
                     follow = partial(control, counter, 0, repeat)
-                    with gpu.conditional(
-                        gpu.ConditionalMode.IF, self.branch_stream, follow
-                    ):
+                    with gpu.conditional(gpu.ConditionalMode.IF, self.branch_stream, follow):
                         solver.refresh_outer(0)
                 else:
                     control(counter, 0, repeat)

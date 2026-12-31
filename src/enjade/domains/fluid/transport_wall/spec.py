@@ -10,10 +10,4 @@ class WallSpec(KernelSpec):
     stage: str
 
     def validate(self) -> None:
-        assert self.stage in (
-            "normalize",
-            "project",
-            "diffuse",
-            "apply_velocity",
-            "normals",
-        )
+        assert self.stage in ("normalize", "project", "diffuse", "apply_velocity", "normals")

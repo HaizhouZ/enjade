@@ -26,20 +26,14 @@ def predict_axis(
 ) -> None:
     dt = cutlass.Float32(scalars.load((world, integers.load((world, Field.dt)))))
     position = cutlass.Float32(positions.load((world, vertex, axis)))
-    scalars.store(
-        position, (world, integers.load((world, Field.old_q)) + vertex * 3 + axis)
-    )
-    scalars.store(
-        position, (world, integers.load((world, Field.reference)) + vertex * 3 + axis)
-    )
+    scalars.store(position, (world, integers.load((world, Field.old_q)) + vertex * 3 + axis))
+    scalars.store(position, (world, integers.load((world, Field.reference)) + vertex * 3 + axis))
     value = cutlass.Float32(target.load((world, vertex, axis)))
     mass = cutlass.Float32(
         scalars.load((world, integers.load((world, Field.particle_mass)) + vertex))
     )
     if (
-        integers.load((world, integers.load((world, Field.particle_flags)) + vertex))
-        & 1
-        != 0
+        integers.load((world, integers.load((world, Field.particle_flags)) + vertex)) & 1 != 0
         and mass > 0
     ):
         load = (
@@ -52,7 +46,5 @@ def predict_axis(
             + dt * cutlass.Float32(velocity.load((world, vertex, axis)))
             + dt * dt * (cutlass.Float32(gravity.load((world, axis))) + load / mass)
         )
-    scalars.store(
-        value, (world, integers.load((world, Field.inertia)) + vertex * 3 + axis)
-    )
+    scalars.store(value, (world, integers.load((world, Field.inertia)) + vertex * 3 + axis))
     displacement.store(value - position, (world, vertex, axis))

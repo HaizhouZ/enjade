@@ -16,67 +16,22 @@ PACKED_COUNTS = (2, 3)
 class PcgSpec(KernelSpec):
     precondition_width: int
 
-    def validate(self) -> None:
-        assert type(self.precondition_width) is int
-        assert (self.precondition_width,) in ((6,), (12,))
-
-
-@dataclass(frozen=True)
-class MultihopSpec(KernelSpec):
-    precondition_width: int
-    factor_slots: int
-    factor_width: int
+    factor_slots: int = 0
+    factor_width: int = 0
+    tiles: int = 0
+    large: bool = False
 
     def validate(self) -> None:
-        assert (
-            type(self.precondition_width) is int
-            and type(self.factor_slots) is int
-            and type(self.factor_width) is int
-        )
-        assert (
-            self.precondition_width,
-            self.factor_slots,
-            self.factor_width,
-        ) in (
-            (6, 0, 7),
-            (6, 0, 10),
-            (6, 24, 7),
-            (6, 24, 10),
-            (12, 0, 7),
-            (12, 0, 10),
-            (12, 24, 7),
-            (12, 24, 10),
-            (6, 12, 7),
-        )
-
-
-@dataclass(frozen=True)
-class AdaptiveHopLargeSpec(KernelSpec):
-    precondition_width: int
-    factor_slots: int
-    factor_width: int
-
-    def validate(self) -> None:
-        assert (
-            type(self.precondition_width) is int
-            and type(self.factor_slots) is int
-            and type(self.factor_width) is int
-        )
-        assert (
-            self.precondition_width,
-            self.factor_slots,
-            self.factor_width,
-        ) in ((6, 0, 7), (6, 0, 10), (12, 0, 7), (12, 0, 10))
-
-
-@dataclass(frozen=True)
-class PackedSpec(KernelSpec):
-    precondition_width: int
-    tiles: int
-
-    def validate(self) -> None:
-        assert type(self.precondition_width) is int and type(self.tiles) is int
-        assert (
-            self.precondition_width,
-            self.tiles,
-        ) in ((6, 2), (6, 3), (12, 2), (12, 3))
+        assert type(self.precondition_width) is int and self.precondition_width in (6, 12)
+        assert type(self.factor_slots) is int and type(self.factor_width) is int
+        assert type(self.tiles) is int and type(self.large) is bool
+        assert self.tiles in (0, *PACKED_COUNTS)
+        assert self.factor_width in (0, 7, 10)
+        if self.tiles:
+            assert not self.large and self.factor_width == 0
+        if self.large or not self.factor_width:
+            assert self.factor_slots == 0
+        elif self.factor_slots == 12:
+            assert self.precondition_width == 6 and self.factor_width == 7
+        else:
+            assert self.factor_slots in (0, 24)

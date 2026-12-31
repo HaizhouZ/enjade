@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-from kCuteDSL.core import (
-    GMemRead,
-    GMemReadWrite,
-    common_kernel,
-)
+from kCuteDSL.core import GMemRead, GMemReadWrite, common_kernel
 from kCuteDSL.dsl import cute, cutlass
 from kCuteDSL.types import F32, I32, CuteTensorLike, IndexLike
 

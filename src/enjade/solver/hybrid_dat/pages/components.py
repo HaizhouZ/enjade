@@ -19,13 +19,10 @@ class PageCounters[S: KernelSpec](KernelComponent[S]):
         self._storage = storage
 
     def __getitem__(
-        self,
-        key: tuple[Integer, Integer | int] | tuple[Integer, Integer | int, Integer],
+        self, key: tuple[Integer, Integer | int] | tuple[Integer, Integer | int, Integer]
     ) -> Int32:
         if len(key) == 3:
-            return cute.arch.atomic_add(
-                element_ptr(self._storage, key[0], key[1]), key[2]
-            )
+            return cute.arch.atomic_add(element_ptr(self._storage, key[0], key[1]), key[2])
         return cutlass.Int32(self._storage[key])
 
     def __setitem__(self, key: tuple[Integer, int], value: Integer) -> None:
@@ -56,8 +53,6 @@ class PageFlags[S: KernelSpec](KernelComponent[S]):
         self._storage = storage
 
     def __setitem__(
-        self,
-        key: tuple[Integer, int | Integer] | tuple[Integer, Integer, Integer],
-        value: Integer,
+        self, key: tuple[Integer, int | Integer] | tuple[Integer, Integer, Integer], value: Integer
     ) -> None:
         cute.arch.atomic_or(element_ptr(self._storage, *key), value)

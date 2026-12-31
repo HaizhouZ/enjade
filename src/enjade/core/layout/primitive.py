@@ -63,9 +63,7 @@ class Primitive:
         try:
             self.kind = PrimitiveKind(kind)
         except ValueError as exc:
-            raise ValueError(
-                "Primitive kind must be sphere, box, capsule or cylinder"
-            ) from exc
+            raise ValueError("Primitive kind must be sphere, box, capsule or cylinder") from exc
         self.size = np.asarray(size, np.float32).reshape(-1).copy()
         self.validate()
 
@@ -82,15 +80,10 @@ class Primitive:
             raise ValueError("Invalid primitive dimensions")
         # A zero-length capsule is a sphere. A cylinder needs positive height.
         if np.any(self.size <= 0) and not (
-            self.kind == PrimitiveKind.CAPSULE
-            and self.size[0] > 0
-            and self.size[1] == 0
+            self.kind == PrimitiveKind.CAPSULE and self.size[0] > 0 and self.size[1] == 0
         ):
             raise ValueError("Primitive dimensions must be positive")
-        if (
-            not np.isfinite(self.translation).all()
-            or not np.isfinite(self.rotation).all()
-        ):
+        if not np.isfinite(self.translation).all() or not np.isfinite(self.rotation).all():
             raise ValueError("Nonfinite primitive transform")
         r = self.rotation.astype(float)
         if not np.allclose(r.T @ r, np.eye(3), rtol=0, atol=2e-6) or not np.isclose(
@@ -166,9 +159,7 @@ class Primitive:
                 point[:2] = size[0] * local[:2] / length
         else:
             length = _norm(local)
-            point = (
-                size[0] * local / length if length > 0 else np.array([size[0], 0, 0])
-            )
+            point = size[0] * local / length if length > 0 else np.array([size[0], 0, 0])
             if self.kind == PrimitiveKind.CAPSULE:
                 point[2] += size[1] if local[2] >= 0 else -size[1]
         return self.translation.astype(float) + r @ point
@@ -188,10 +179,7 @@ class Primitive:
         elif self.kind == PrimitiveKind.BOX:
             radius = _norm(abs(t) + size)
         elif self.kind == PrimitiveKind.CAPSULE:
-            radius = (
-                _norm(np.array([t[0], t[1], abs(t[2]) + size[1]], dtype=np.float64))
-                + size[0]
-            )
+            radius = _norm(np.array([t[0], t[1], abs(t[2]) + size[1]], dtype=np.float64)) + size[0]
         else:
             radius = np.hypot(_norm(t[:2]) + size[0], abs(t[2]) + size[1])
         # Allow for rounding in the stored FP32 rotation.
@@ -202,9 +190,7 @@ class Primitive:
         """Compose a rigid transform. Nonuniform scale must never distort a sphere."""
         r = np.asarray(rotation, float).reshape(3, 3)
         t = np.asarray(translation, float).reshape(3)
-        return Primitive(
-            self.kind, self.size, t + r @ self.translation, r @ self.rotation
-        )
+        return Primitive(self.kind, self.size, t + r @ self.translation, r @ self.rotation)
 
     def rescale(self, scale: float) -> None:
         if not np.isfinite(scale) or scale <= 0:
@@ -245,20 +231,14 @@ class ConvexPolyhedron:
     faces: tuple[NDArray[np.int32], ...]
 
     def __post_init__(self):
-        self.vertices = (
-            np.asarray(self.vertices, dtype=np.float32).reshape(-1, 3).copy()
-        )
-        self.faces = tuple(
-            np.asarray(f, dtype=np.int32).reshape(-1).copy() for f in self.faces
-        )
+        self.vertices = np.asarray(self.vertices, dtype=np.float32).reshape(-1, 3).copy()
+        self.faces = tuple(np.asarray(f, dtype=np.int32).reshape(-1).copy() for f in self.faces)
         self.validate()
 
     def validate(self):
         v = self.vertices.astype(np.float32)
         if len(v) < 4 or not np.isfinite(v).all() or len(self.faces) < 4:
-            raise ValueError(
-                "A convex solid needs finite vertices and at least four faces"
-            )
+            raise ValueError("A convex solid needs finite vertices and at least four faces")
         scale = np.ptp(v, axis=0).max()
         if scale <= 0 or np.linalg.matrix_rank((v - v.mean(0)) / scale) != 3:
             raise ValueError("Convex collision requires a three-dimensional solid")
@@ -282,27 +262,20 @@ class ConvexPolyhedron:
             normal /= norm
             signed = (x - p[0]) @ normal
             if np.max(signed) > 2e-6 or np.max(abs(signed[face])) > 2e-6:
-                raise ValueError(
-                    "Faces must be outward, planar and bound a convex solid"
-                )
+                raise ValueError("Faces must be outward, planar and bound a convex solid")
                 # Convex ordered boundary: reject folded/reordered polygon loops.
             for i in range(len(face)):
                 a, b, c = p[i - 1], p[i], p[(i + 1) % len(face)]
                 if np.dot(np.cross(b - a, c - b), normal) <= 1e-12:
-                    raise ValueError(
-                        "Polygon boundary must be strictly convex and ordered"
-                    )
+                    raise ValueError("Polygon boundary must be strictly convex and ordered")
             for a, b in zip(face, np.roll(face, -1)):
                 key = (int(a), int(b))
                 directed[key] = directed.get(key, 0) + 1
             used.update(map(int, face))
         if used != set(range(len(v))) or any(
-            count != 1 or directed.get((b, a)) != 1
-            for (a, b), count in directed.items()
+            count != 1 or directed.get((b, a)) != 1 for (a, b), count in directed.items()
         ):
-            raise ValueError(
-                "Convex boundary must be a closed, consistently oriented manifold"
-            )
+            raise ValueError("Convex boundary must be a closed, consistently oriented manifold")
 
     def plane_samples(self) -> int:
         return 4
@@ -314,9 +287,7 @@ class ConvexPolyhedron:
             raise ValueError("Support direction must be a finite 3-vector")
         return int(np.argmax(self.vertices @ direction))
 
-    def transformed(
-        self, matrix: ArrayLike, translation: ArrayLike
-    ) -> "ConvexPolyhedron":
+    def transformed(self, matrix: ArrayLike, translation: ArrayLike) -> "ConvexPolyhedron":
         matrix = np.asarray(matrix, dtype=np.float32).reshape(3, 3)
         translation = np.asarray(translation, dtype=np.float32).reshape(3)
         if not np.isfinite(matrix).all() or np.linalg.det(matrix) <= 0:
@@ -335,7 +306,4 @@ class ConvexPolyhedron:
         with allow_host_comm(
             reason="Serialize analytic primitive parameters into the model archive"
         ):
-            return {
-                "vertices": self.vertices.tolist(),
-                "faces": [f.tolist() for f in self.faces],
-            }
+            return {"vertices": self.vertices.tolist(), "faces": [f.tolist() for f in self.faces]}

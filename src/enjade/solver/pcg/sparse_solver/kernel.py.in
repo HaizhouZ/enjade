@@ -1,0 +1,345 @@
+"""Cooperative and packed sparse BSR PCG specializations."""
+
+from cutlass.cute import Boolean, Float32, Int32
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, aot_kernel, variants
+from kCuteDSL.core import CuteKernel, GMemRead, GMemReadWrite, GMemWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, I32, CuteStreamLike, CuteTensorLike
+
+from enjade.backend.device.spec import (
+    DYNAMIC_1D,
+    DYNAMIC_2D,
+    DYNAMIC_3D,
+    DYNAMIC_4D,
+    ROW_MAJOR,
+    Addressable,
+)
+from enjade.solver.pcg.sparse_solver.common import solve_cooperative, solve_packed
+from enjade.solver.pcg.sparse_solver.components import SparseState
+from enjade.solver.pcg.sparse_solver.spec import PACKED_WORDS, PARTITION_THREADS, PcgSpec
+
+# Keep only reachable specializations. Packed partitions never use multihop,
+# and only early exit uses the three-block cooperative residency target.
+_BASE = (
+    PcgSpec(6),
+    PcgSpec(12),
+    PcgSpec(6, 0, 7),
+    PcgSpec(6, 0, 10),
+    PcgSpec(6, 24, 7),
+    PcgSpec(6, 24, 10),
+    PcgSpec(12, 0, 7),
+    PcgSpec(12, 0, 10),
+    PcgSpec(12, 24, 7),
+    PcgSpec(12, 24, 10),
+    PcgSpec(6, 12, 7),
+    PcgSpec(6, tiles=2),
+    PcgSpec(6, tiles=3),
+    PcgSpec(12, tiles=2),
+    PcgSpec(12, tiles=3),
+)
+
+
+@aot_kernel("solver_pcg_pcg")
+@variants(*_BASE)
+class PcgKernel(CuteKernel[PcgSpec]):
+    @classmethod
+    def default_spec(cls) -> PcgSpec:
+        return PcgSpec(6)
+
+    aot_name = "solver_pcg_pcg"
+
+    def launch_config(self, blocks: int, cache_blocks: int) -> LaunchConfig:
+        assert blocks > 0 and cache_blocks >= 0
+        if self.spec.tiles:
+            return LaunchConfig(
+                grid=(1, 1, 1),
+                block=(PARTITION_THREADS * self.spec.tiles, 1, 1),
+                smem_bytes=self.spec.tiles * (PACKED_WORDS * 4 + 40 * cache_blocks),
+            )
+        return LaunchConfig(
+            grid=(blocks, 1, 1), block=(288, 1, 1), smem_bytes=512 * 4 + (9 * 4 + 4) * cache_blocks
+        )
+
+    @cute.jit
+    def launch(
+        self,
+        assembly_bounds: Read("int32", DYNAMIC_1D),
+        assembly_rhs: Read("float32", DYNAMIC_1D),
+        history_data: ReadWrite("float32", DYNAMIC_3D, addressable=True),
+        assembly_solution: ReadWrite("float32", DYNAMIC_3D, addressable=True),
+        workspace_residual: ReadWrite("float32", DYNAMIC_3D, addressable=True),
+        workspace_work: ReadWrite("float32", DYNAMIC_3D),
+        assembly_diagnostic: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        assembly_cache_control: Read("int32", DYNAMIC_1D),
+        assembly_rows: Read("int32", DYNAMIC_1D),
+        assembly_unit_start: Read("int32", DYNAMIC_1D),
+        assembly_unit_size: Read("int32", DYNAMIC_1D),
+        assembly_metadata: Read("int32", DYNAMIC_2D),
+        assembly_coefficients: Read("float32", DYNAMIC_1D, addressable=True),
+        assembly_inverse: Read("float32", DYNAMIC_2D),
+        workspace_exchange: ReadWrite("float32", DYNAMIC_1D),
+        soft_result: Write("float32", DYNAMIC_2D),
+        assembly_body_basis: Read(
+            "float32", DYNAMIC_4D, enabled=self.spec.precondition_width == 12
+        ),
+        assembly_body_direction: Write(
+            "float32", DYNAMIC_3D, enabled=self.spec.precondition_width == 12
+        ),
+        inner: Int32,
+        residual_forwarding: Boolean,
+        solver_soft: Int32,
+        cache_blocks: Int32,
+        hop_index: Read("int32", DYNAMIC_1D, enabled=self.spec.factor_width != 0),
+        hop_values: ReadWrite("float32", DYNAMIC_1D, enabled=self.spec.factor_width != 0),
+        stream: CuteStreamLike,
+    ) -> None:
+        blocks = cutlass.Int32(cute.size(assembly_bounds, mode=[0]) - 1)
+        dofs = cutlass.Int32(cute.size(assembly_rhs, mode=[0]))
+        exchange_count = cutlass.Int32(cute.size(workspace_exchange, mode=[0]))
+        coefficient_ptr = assembly_coefficients.iterator
+        diagnostic_ptr = assembly_diagnostic.iterator
+        history_data = cute.make_tensor(history_data.iterator, cute.make_layout((dofs,)))
+        assembly_solution = cute.make_tensor(assembly_solution.iterator, cute.make_layout((dofs,)))
+        workspace_residual = cute.make_tensor(
+            workspace_residual.iterator, cute.make_layout((dofs,))
+        )
+        assembly_body_basis_view: GMemRead[F32] | None = None
+        if cutlass.const_expr(self.spec.precondition_width == 12):
+            assert assembly_body_basis is not None
+            assembly_body_basis_view = views.assembly_body_basis
+        assembly_body_direction_view: GMemWrite[F32] | None = None
+        if cutlass.const_expr(self.spec.precondition_width == 12):
+            assert assembly_body_direction is not None
+            assembly_body_direction_view = views.assembly_body_direction
+        hop_index_view: GMemRead[I32] | None = None
+        hop_values_view: GMemReadWrite[F32] | None = None
+        if cutlass.const_expr(self.spec.factor_width != 0):
+            assert hop_index is not None and hop_values is not None
+            hop_index_view = views.hop_index
+            hop_values_view = views.hop_values
+        record_view: GMemReadWrite[I32] | None = None
+        tolerance2 = cutlass.Float32(0)
+        a = SparseState(
+            self.spec,
+            views.assembly_bounds,
+            views.assembly_rhs,
+            views.history_data,
+            views.assembly_solution,
+            views.workspace_residual,
+            views.workspace_work,
+            views.assembly_diagnostic,
+            views.assembly_cache_control,
+            views.assembly_rows,
+            views.assembly_unit_start,
+            views.assembly_unit_size,
+            views.assembly_metadata,
+            views.assembly_coefficients,
+            views.assembly_inverse,
+            views.workspace_exchange,
+            views.soft_result,
+            assembly_body_basis_view,
+            assembly_body_direction_view,
+            hop_index_view,
+            hop_values_view,
+            record_view,
+            inner,
+            residual_forwarding,
+            solver_soft,
+            cache_blocks,
+            tolerance2,
+            blocks,
+            dofs,
+            exchange_count,
+            coefficient_ptr,
+            diagnostic_ptr,
+        )
+        if cutlass.const_expr(self.spec.tiles != 0):
+            self.kernel(a).launch(
+                grid=(1, 1, 1),
+                block=(PARTITION_THREADS * self.spec.tiles, 1, 1),
+                smem=self.spec.tiles * (PACKED_WORDS * 4 + 40 * cache_blocks),
+                min_blocks_per_mp=1,
+                stream=stream,
+            )
+        else:
+            occupancy = 3 if self.spec.large else 2 if self.spec.factor_slots == 12 else 0
+            self.kernel(a).launch(
+                grid=(blocks, 1, 1),
+                block=(PARTITION_THREADS, 1, 1),
+                smem=512 * 4 + (9 * 4 + 4) * cache_blocks,
+                cooperative=True,
+                min_blocks_per_mp=occupancy,
+                preferred_smem_carveout=100 if occupancy else None,
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(self, a: SparseState) -> None:
+        if cutlass.const_expr(self.spec.tiles != 0):
+            solve_packed(a, self.spec.precondition_width, 0, 0, False, False, self.spec.tiles)
+        else:
+            solve_cooperative(
+                a,
+                self.spec.precondition_width,
+                self.spec.factor_slots,
+                self.spec.factor_width,
+                False,
+                self.spec.factor_width != 0,
+            )
+
+
+@aot_kernel("solver_pcg_adaptive")
+@variants(
+    *_BASE,
+    PcgSpec(6, large=True),
+    PcgSpec(12, large=True),
+    PcgSpec(6, 0, 7, large=True),
+    PcgSpec(6, 0, 10, large=True),
+    PcgSpec(12, 0, 7, large=True),
+    PcgSpec(12, 0, 10, large=True),
+)
+class AdaptiveKernel(CuteKernel[PcgSpec]):
+    @classmethod
+    def default_spec(cls) -> PcgSpec:
+        return PcgSpec(6)
+
+    aot_name = "solver_pcg_adaptive"
+
+    def launch_config(self, blocks: int, cache_blocks: int) -> LaunchConfig:
+        assert blocks > 0 and cache_blocks >= 0
+        if self.spec.tiles:
+            return LaunchConfig(
+                grid=(1, 1, 1),
+                block=(PARTITION_THREADS * self.spec.tiles, 1, 1),
+                smem_bytes=self.spec.tiles * (PACKED_WORDS * 4 + 40 * cache_blocks),
+            )
+        return LaunchConfig(
+            grid=(blocks, 1, 1), block=(288, 1, 1), smem_bytes=512 * 4 + (9 * 4 + 4) * cache_blocks
+        )
+
+    @cute.jit
+    def launch(
+        self,
+        assembly_bounds: Read("int32", DYNAMIC_1D),
+        assembly_rhs: Read("float32", DYNAMIC_1D),
+        history_data: ReadWrite("float32", DYNAMIC_3D, addressable=True),
+        assembly_solution: ReadWrite("float32", DYNAMIC_3D, addressable=True),
+        workspace_residual: ReadWrite("float32", DYNAMIC_3D, addressable=True),
+        workspace_work: ReadWrite("float32", DYNAMIC_3D),
+        assembly_diagnostic: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        assembly_cache_control: Read("int32", DYNAMIC_1D),
+        assembly_rows: Read("int32", DYNAMIC_1D),
+        assembly_unit_start: Read("int32", DYNAMIC_1D),
+        assembly_unit_size: Read("int32", DYNAMIC_1D),
+        assembly_metadata: Read("int32", DYNAMIC_2D),
+        assembly_coefficients: Read("float32", DYNAMIC_1D, addressable=True),
+        assembly_inverse: Read("float32", DYNAMIC_2D),
+        workspace_exchange: ReadWrite("float32", DYNAMIC_1D),
+        soft_result: Write("float32", DYNAMIC_2D),
+        assembly_body_basis: Read(
+            "float32", DYNAMIC_4D, enabled=self.spec.precondition_width == 12
+        ),
+        assembly_body_direction: Write(
+            "float32", DYNAMIC_3D, enabled=self.spec.precondition_width == 12
+        ),
+        inner: Int32,
+        residual_forwarding: Boolean,
+        solver_soft: Int32,
+        cache_blocks: Int32,
+        hop_index: Read("int32", DYNAMIC_1D, enabled=self.spec.factor_width != 0),
+        hop_values: ReadWrite("float32", DYNAMIC_1D, enabled=self.spec.factor_width != 0),
+        record: ReadWrite("int32", DYNAMIC_1D),
+        tolerance2: Float32,
+        stream: CuteStreamLike,
+    ) -> None:
+        blocks = cutlass.Int32(cute.size(assembly_bounds, mode=[0]) - 1)
+        dofs = cutlass.Int32(cute.size(assembly_rhs, mode=[0]))
+        exchange_count = cutlass.Int32(cute.size(workspace_exchange, mode=[0]))
+        coefficient_ptr = assembly_coefficients.iterator
+        diagnostic_ptr = assembly_diagnostic.iterator
+        history_data = cute.make_tensor(history_data.iterator, cute.make_layout((dofs,)))
+        assembly_solution = cute.make_tensor(assembly_solution.iterator, cute.make_layout((dofs,)))
+        workspace_residual = cute.make_tensor(
+            workspace_residual.iterator, cute.make_layout((dofs,))
+        )
+        assembly_body_basis_view: GMemRead[F32] | None = None
+        if cutlass.const_expr(self.spec.precondition_width == 12):
+            assert assembly_body_basis is not None
+            assembly_body_basis_view = views.assembly_body_basis
+        assembly_body_direction_view: GMemWrite[F32] | None = None
+        if cutlass.const_expr(self.spec.precondition_width == 12):
+            assert assembly_body_direction is not None
+            assembly_body_direction_view = views.assembly_body_direction
+        hop_index_view: GMemRead[I32] | None = None
+        hop_values_view: GMemReadWrite[F32] | None = None
+        if cutlass.const_expr(self.spec.factor_width != 0):
+            assert hop_index is not None and hop_values is not None
+            hop_index_view = views.hop_index
+            hop_values_view = views.hop_values
+        a = SparseState(
+            self.spec,
+            views.assembly_bounds,
+            views.assembly_rhs,
+            views.history_data,
+            views.assembly_solution,
+            views.workspace_residual,
+            views.workspace_work,
+            views.assembly_diagnostic,
+            views.assembly_cache_control,
+            views.assembly_rows,
+            views.assembly_unit_start,
+            views.assembly_unit_size,
+            views.assembly_metadata,
+            views.assembly_coefficients,
+            views.assembly_inverse,
+            views.workspace_exchange,
+            views.soft_result,
+            assembly_body_basis_view,
+            assembly_body_direction_view,
+            hop_index_view,
+            hop_values_view,
+            views.record,
+            inner,
+            residual_forwarding,
+            solver_soft,
+            cache_blocks,
+            tolerance2,
+            blocks,
+            dofs,
+            exchange_count,
+            coefficient_ptr,
+            diagnostic_ptr,
+        )
+        if cutlass.const_expr(self.spec.tiles != 0):
+            self.kernel(a).launch(
+                grid=(1, 1, 1),
+                block=(PARTITION_THREADS * self.spec.tiles, 1, 1),
+                smem=self.spec.tiles * (PACKED_WORDS * 4 + 40 * cache_blocks),
+                min_blocks_per_mp=1,
+                stream=stream,
+            )
+        else:
+            occupancy = 3 if self.spec.large else 2 if self.spec.factor_slots == 12 else 0
+            self.kernel(a).launch(
+                grid=(blocks, 1, 1),
+                block=(PARTITION_THREADS, 1, 1),
+                smem=512 * 4 + (9 * 4 + 4) * cache_blocks,
+                cooperative=True,
+                min_blocks_per_mp=occupancy,
+                preferred_smem_carveout=100 if occupancy else None,
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(self, a: SparseState) -> None:
+        if cutlass.const_expr(self.spec.tiles != 0):
+            solve_packed(a, self.spec.precondition_width, 0, 0, True, False, self.spec.tiles)
+        else:
+            solve_cooperative(
+                a,
+                self.spec.precondition_width,
+                self.spec.factor_slots,
+                self.spec.factor_width,
+                True,
+                self.spec.factor_width != 0,
+            )

@@ -37,19 +37,11 @@ def _general(pcg: PCGAlgo, adaptive: bool) -> None:
 
     kernels = programs().solver.pcg.sparse_solver.kernel
     sms = gpu.device_properties(pcg.assembly.residual.device).multi_processor_count
-    if adaptive:
-        solve = (
-            kernels.solver_pcg_adaptive_large
-            if pcg.blocks > 2 * sms
-            else kernels.solver_pcg_adaptive
-        )
-    else:
-        solve = kernels.solver_pcg_pcg
+    solve = kernels.solver_pcg_adaptive if adaptive else kernels.solver_pcg_pcg
+    general = solve(pcg.assembly.body_dofs, 0, 0, 0, adaptive and pcg.blocks > 2 * sms)
     args = pcg.solve_arguments()
     general_args = (*args[:21], pcg.cache_blocks, *args[22:])
-    gpu.BoundLaunch.from_arguments(
-        solve(pcg.assembly.body_dofs), lambda: general_args
-    )()
+    gpu.BoundLaunch.from_arguments(general, lambda: general_args)()
 
 
 @pytest.mark.parametrize("edge", [8, 10])

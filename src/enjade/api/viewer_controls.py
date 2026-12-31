@@ -8,9 +8,7 @@ import viser
 type VisualMeshes = Sequence[tuple[int, np.ndarray, np.ndarray, tuple[int, int, int]]]
 
 
-def display_controls(
-    gui: viser.GuiApi, *, visual: bool = True, recorded_forces: bool = True
-):
+def display_controls(gui: viser.GuiApi, *, visual: bool = True, recorded_forces: bool = True):
     modes = ("Visual", "Collision", "Both") if visual else ("Collision",)
     mesh = gui.add_dropdown("Mesh", modes)
     wire = gui.add_checkbox("Wireframe", False)
@@ -22,9 +20,7 @@ def display_controls(
         hint=None if recorded_forces else "No contact forces in this recording.",
     )
     if not recorded_forces:
-        gui.add_markdown(
-            "Contacts show surface proximity. Contact forces were not recorded."
-        )
+        gui.add_markdown("Contacts show surface proximity. Contact forces were not recorded.")
     return mesh, wire, contacts, forces
 
 

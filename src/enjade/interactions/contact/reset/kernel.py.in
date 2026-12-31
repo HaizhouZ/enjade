@@ -1,0 +1,147 @@
+"""Reset live contact state on the resident stream."""
+
+from cutlass.cute import Int32
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, aot_kernel
+from kCuteDSL.core import CuteKernel, GMemRead, GMemReadWrite, GMemWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, I32, CuteStreamLike, CuteTensorLike
+
+from enjade.backend.device.components import StatusFlags
+from enjade.backend.device.spec import DYNAMIC_2D, DYNAMIC_3D, ROW_MAJOR, Addressable
+from enjade.backend.math.common import dot
+from enjade.backend.views.common import local_arrays
+from enjade.core.operators.witness.common import EPISODE_DECAY
+from enjade.interactions.contact.reset.common import reset_rows
+from enjade.interactions.contact.reset.spec import ResetSpec
+
+
+@aot_kernel("contact_contact_area_clear_reset")
+class ResetKernel(CuteKernel[ResetSpec]):
+    default_spec = ResetSpec
+
+    aot_name = "clear_reset"
+
+    def launch_config(self, jobs: int, worlds: int = 1) -> LaunchConfig:
+        assert jobs > 0 and worlds > 0
+        return LaunchConfig(grid=(jobs, worlds, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        arg_cursor: Write("int32", DYNAMIC_2D),
+        arg_degrees: Write("int32", DYNAMIC_2D),
+        arg_history_control: ReadWrite("int32", DYNAMIC_2D),
+        arg_history_numeric_counts: Write("int32", DYNAMIC_2D),
+        arg_integration_integers: Write("int32", DYNAMIC_2D),
+        arg_integration_status: Write("int32", DYNAMIC_2D, addressable=True),
+        arg_integration_trial: Read("float32", DYNAMIC_3D),
+        jobs: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        flags = StatusFlags(
+            self.spec,
+            arg_integration_status.iterator,
+            cutlass.Int64(arg_integration_status.stride[0]),
+        )
+        self.kernel(*operands, cute.size(arg_integration_trial, mode=[1]), flags).launch(
+            grid=(jobs, cute.size(arg_integration_status, mode=[0]), 1),
+            block=(128, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        arg_cursor: GMemWrite[I32],
+        arg_degrees: GMemWrite[I32],
+        arg_history_control: GMemReadWrite[I32],
+        arg_history_numeric_counts: GMemWrite[I32],
+        arg_integration_integers: GMemWrite[I32],
+        arg_integration_status: GMemWrite[I32],
+        arg_integration_trial: GMemRead[F32],
+        jobs: Int32,
+        arg_integration_trial_extent1: Int32,
+        flags: StatusFlags[ResetSpec],
+    ) -> None:
+        reset_rows(
+            arg_cursor,
+            arg_degrees,
+            arg_history_control,
+            arg_history_numeric_counts,
+            arg_integration_integers,
+            arg_integration_status,
+            jobs,
+            arg_integration_trial_extent1,
+            flags,
+        )
+
+
+@aot_kernel("contact_contact_area_finish")
+class FinishKernel(CuteKernel[ResetSpec]):
+    default_spec = ResetSpec
+
+    aot_name = "finish"
+
+    def launch_config(self, jobs: int, worlds: int = 1) -> LaunchConfig:
+        assert jobs > 0 and worlds > 0
+        return LaunchConfig(grid=(jobs, worlds, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        arg_history_control: Write("int32", DYNAMIC_2D),
+        arg_history_previous: Write("int32", DYNAMIC_2D),
+        arg_history_rows: Read("int32", DYNAMIC_2D),
+        arg_history_state: ReadWrite("float32", DYNAMIC_3D),
+        arg_inputs: Read("float32", DYNAMIC_3D),
+        arg_integration_status: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        jobs: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        flags = StatusFlags(
+            self.spec,
+            arg_integration_status.iterator,
+            cutlass.Int64(arg_integration_status.stride[0]),
+        )
+        self.kernel(*operands, cute.size(arg_history_rows, mode=[1]), flags).launch(
+            grid=(jobs, cute.size(arg_integration_status, mode=[0]), 1),
+            block=(128, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        arg_history_control: GMemWrite[I32],
+        arg_history_previous: GMemWrite[I32],
+        arg_history_rows: GMemRead[I32],
+        arg_history_state: GMemReadWrite[F32],
+        arg_inputs: GMemRead[F32],
+        arg_integration_status: GMemReadWrite[I32],
+        jobs: Int32,
+        capacity: Int32,
+        flags: StatusFlags[ResetSpec],
+    ) -> None:
+        bx, world, _ = cute.arch.block_idx()
+        count = min(arg_integration_status.load((world, 1)), capacity)
+        if bx == 0:
+            arg_history_control.store(count, (world, 1))
+        for row in cutlass.range(bx * 128 + cute.arch.thread_idx()[0], count, jobs * 128):
+            slot = cutlass.Int32(arg_history_rows.load((world, row)))
+            if slot >= 0:
+                arg_history_previous.store(slot, (world, row))
+                (packet,) = local_arrays(1, (8,), cutlass.Float32)
+                normal, force = local_arrays(2)
+                for k in cutlass.range_constexpr(8):
+                    packet[k] = arg_history_state.load((world, slot, k))
+                for k in cutlass.range_constexpr(3):
+                    normal[k] = packet[4 + k]
+                    force[k] = cutlass.Float32(arg_inputs.load((world, slot, 17 + k)))
+                fn = dot(force, normal)
+                for k in cutlass.range_constexpr(3):
+                    packet[k] = force[k]
+                    if not abs(force[k]) < cutlass.Float32(float("inf")):
+                        flags.set(world, cutlass.Int32(2))
+                packet[7] = 1.0 if fn > 0 else packet[7] * EPISODE_DECAY
+                for k in cutlass.range_constexpr(8):
+                    arg_history_state.store(packet[k], (world, slot, k))

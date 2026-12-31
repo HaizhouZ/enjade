@@ -8,9 +8,7 @@ from enjade.core.geometry.wide_bvh.spec import WideBvhSpec
 
 
 class WideChildren(KernelComponent[WideBvhSpec]):
-    def __init__(
-        self, spec: WideBvhSpec, tree: GMemRead[I32], children: GMemWrite[I32]
-    ) -> None:
+    def __init__(self, spec: WideBvhSpec, tree: GMemRead[I32], children: GMemWrite[I32]) -> None:
         super().__init__(spec, tree, children)
         self._tree = tree
         self._children = children
@@ -22,9 +20,7 @@ class WideChildren(KernelComponent[WideBvhSpec]):
         for level in cutlass.range_constexpr(3):
             if child >= 0:
                 if cutlass.Int32(self._tree.load((world, child, 3))) < 0:
-                    child = cutlass.Int32(
-                        self._tree.load((world, child, lane >> 2 - level & 1))
-                    )
+                    child = cutlass.Int32(self._tree.load((world, child, lane >> 2 - level & 1)))
                 elif lane & (1 << 3 - level) - 1 != 0:
                     valid = False
         self._children.store(child if valid else -1, (world, node, 0, lane))

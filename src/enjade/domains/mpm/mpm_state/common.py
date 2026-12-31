@@ -16,13 +16,8 @@ def moduli(young: Float64, poisson: Float64) -> tuple[Float64, Float64]:
 @common_kernel
 @cute.jit
 def geometry_row(
-    layout: GMemRead[I32],
-    grid_count: int | Integer,
-    id_count: int | Integer,
-    row: int | Integer,
+    layout: GMemRead[I32], grid_count: int | Integer, id_count: int | Integer, row: int | Integer
 ) -> int | Integer:
     return (
-        row
-        if row < layout.load(0)
-        else grid_count + id_count + row - cutlass.Int32(layout.load(0))
+        row if row < layout.load(0) else grid_count + id_count + row - cutlass.Int32(layout.load(0))
     )

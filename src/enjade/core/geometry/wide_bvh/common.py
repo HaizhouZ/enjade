@@ -86,27 +86,18 @@ def diagonal_bounds(
             at = I[Field.inertia] + 3 * vertex
             end_a, end_b = F[at + a], F[at + b]
             end = end_a + sign * end_b
-    proxy = (
-        motion.analytic and vertex_shape(GMemRead(I, alignment_bytes=4), vertex) >= 0
-    )
+    proxy = motion.analytic and vertex_shape(GMemRead(I, alignment_bytes=4), vertex) >= 0
     if proxy:
         for side in cutlass.range_constexpr(2):
             other = side if sign > 0 else 1 - side
             result[side] = (
-                delta[w, vertex, 4 + 3 * side + a]
-                + sign * delta[w, vertex, 4 + 3 * other + b]
+                delta[w, vertex, 4 + 3 * side + a] + sign * delta[w, vertex, 4 + 3 * other + b]
             )
         if cute.size(delta, mode=[2]) == SEGMENT_WIDTH:
             # Intersect the box projection with the capsule projection.
             # Diagonals are unnormalised, so the radial support is sqrt(2) r.
-            p = (
-                delta[w, vertex, SEGMENT_START + a]
-                + sign * delta[w, vertex, SEGMENT_START + b]
-            )
-            q = (
-                delta[w, vertex, SEGMENT_END + a]
-                + sign * delta[w, vertex, SEGMENT_END + b]
-            )
+            p = delta[w, vertex, SEGMENT_START + a] + sign * delta[w, vertex, SEGMENT_START + b]
+            q = delta[w, vertex, SEGMENT_END + a] + sign * delta[w, vertex, SEGMENT_END + b]
             extent = 1.414214 * delta[w, vertex, SEGMENT_RADIUS]
             result[0] = max(result[0], min(p, q) - extent)
             result[1] = min(result[1], max(p, q) + extent)
@@ -117,9 +108,7 @@ def diagonal_bounds(
         bend = 2 * delta[w, vertex, 3] if motion.curved else 0.0
         result[0], result[1] = min(start, end) - bend, max(start, end) + bend
     if not body_box or proxy:
-        scale = max(
-            1.0, abs(Q[vertex, a]) + abs(Q[vertex, b]) + abs(end_a) + abs(end_b)
-        )
+        scale = max(1.0, abs(Q[vertex, a]) + abs(Q[vertex, b]) + abs(end_a) + abs(end_b))
         result[0] -= 8e-6 * scale
         result[1] += 8e-6 * scale
 

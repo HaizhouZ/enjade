@@ -11,15 +11,7 @@ from enjade.core.budget import MeshBudget
 from enjade.solver.hybrid_dat.bounded_admission import Admission, AdmissionGraph
 
 type PackedRows = (
-    tuple[
-        gpu.Tensor,
-        gpu.Tensor,
-        gpu.Tensor,
-        gpu.Tensor,
-        gpu.Tensor,
-        cutlass.Int32,
-        gpu.Tensor,
-    ]
+    tuple[gpu.Tensor, gpu.Tensor, gpu.Tensor, gpu.Tensor, gpu.Tensor, cutlass.Int32, gpu.Tensor]
     | tuple[
         gpu.Tensor,
         gpu.Tensor,
@@ -59,9 +51,7 @@ def simplex_bank(points: int, capacity: int) -> gpu.Tensor:
 
     bound = max(capacity, 2 * points) if capacity >= 4096 else capacity
     return gpu.empty(
-        SimplexSpec.workspace_words(points + 9, bound),
-        dtype="float64",
-        sparse=bound >= 1 << 18,
+        SimplexSpec.workspace_words(points + 9, bound), dtype="float64", sparse=bound >= 1 << 18
     )
 
 
@@ -151,32 +141,17 @@ def bind_admission(
 
     def bind_gate(tag: Admission):
         return RowLaunch(
-            solver_kernels().hybrid_dat.admission.kernel.state_gate,
-            state,
-            i32(int(tag)),
-            blocks=1,
+            solver_kernels().hybrid_dat.admission.kernel.state_gate, state, i32(int(tag)), blocks=1
         )
 
     def bind_core(q: PackedRows, basis: tuple[gpu.Tensor, ...] | None):
         size = i64(q[1].numel())
         if basis is None:
-            components = RowLaunch(
-                simplex.direct_solve, *q, *common, size, *pricing, blocks=None
-            )
+            components = RowLaunch(simplex.direct_solve, *q, *common, size, *pricing, blocks=None)
         else:
             solve = simplex.subset_solve if basis else simplex.full_solve
             components = RowLaunch(
-                solve,
-                *q,
-                *work,
-                mapping,
-                x,
-                *compact,
-                backing,
-                size,
-                *basis,
-                *pricing,
-                blocks=None,
+                solve, *q, *work, mapping, x, *compact, backing, size, *basis, *pricing, blocks=None
             )
         price_args = (*q, *work, *compact, x, mapping, masks, backing)
         price_kernel = simplex.subset_price if basis else simplex.full_price
@@ -241,9 +216,7 @@ def bind_admission(
         if compact_rigid:
             # Coupled joint rows usually force the subset solver to restart.
             # Start from the full row set and retain the final certificate.
-            initialize = RowLaunch(
-                simplex.initialize_batch, work[0], mapping, i32(nv), blocks=None
-            )
+            initialize = RowLaunch(simplex.initialize_batch, work[0], mapping, i32(nv), blocks=None)
 
             def complete():
                 initialize()
@@ -335,10 +308,7 @@ def bind_admission(
         gate_stats.zero_()
         keep, ids = scratch(cap, "uint8"), scratch(cap)
         subset_owners = scratch((16 if owners.numel() > 2 * capacity else 2) * small)
-        subset_values, subset_rhs = (
-            scratch(TERMS * small, "float64"),
-            scratch(small, "float64"),
-        )
+        subset_values, subset_rhs = (scratch(TERMS * small, "float64"), scratch(small, "float64"))
         pattern, subset_mask = scratch(cap, "uint32"), scratch(small, "uint32")
         seed, epoch, wide = scratch(n + 10), scratch(nv), scratch(15 * nv)
         position = alloc(cap)
@@ -399,9 +369,7 @@ def bind_admission(
             blocks=workers,
         )
         select = RowLaunch(
-            solver_kernels().hybrid_dat.selection.kernel.live_select(
-                component_width(n)
-            ),
+            solver_kernels().hybrid_dat.selection.kernel.live_select(component_width(n)),
             owners,
             values,
             rhs,
@@ -468,9 +436,7 @@ def bind_admission(
                     temporary.zero_()
                     predict()
                     select()
-                    with gpu.conditional(
-                        gpu.ConditionalMode.WHILE, retry, repeat
-                    ) as handle:
+                    with gpu.conditional(gpu.ConditionalMode.WHILE, retry, repeat) as handle:
                         subset_solve()
                         select()
                         repeat(handle)
@@ -486,9 +452,7 @@ def bind_admission(
         native_direct = bind_gate(Admission.NATIVE_DIRECT)
         direct_components, direct_price = bind_core(direct, None)
         direct_args = (*direct, *work, mapping, x, masks)
-        direct_prepare = RowLaunch(
-            simplex.direct_prepare, *direct_args, state, blocks=None
-        )
+        direct_prepare = RowLaunch(simplex.direct_prepare, *direct_args, state, blocks=None)
         direct_finish = RowLaunch(
             simplex.direct_finish,
             *direct_args,
@@ -502,9 +466,7 @@ def bind_admission(
         )
 
         def run_direct() -> None:
-            with gpu.conditional(
-                gpu.ConditionalMode.WHILE, outer, native_direct
-            ) as handle:
+            with gpu.conditional(gpu.ConditionalMode.WHILE, outer, native_direct) as handle:
                 direct_prepare()
                 direct_components()
                 direct_price()

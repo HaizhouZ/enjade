@@ -36,9 +36,7 @@ class WorldStatus(KernelComponent[StateSpec]):
         return self._tensor[coord]
 
     def __setitem__(self, coord: tuple[int, int], value: Int32) -> None:
-        cute.arch.atomic_or(
-            self._tensor.iterator + cute.crd2idx(coord, self._tensor.layout), value
-        )
+        cute.arch.atomic_or(self._tensor.iterator + cute.crd2idx(coord, self._tensor.layout), value)
 
 
 class VectorAdd(KernelComponent[StateSpec]):
@@ -56,8 +54,6 @@ class MatrixAdd(KernelComponent[StateSpec]):
         self._address = address
         self._stride = stride
 
-    def __setitem__(
-        self, coord: tuple[int | Integer, int | Integer], value: Float32
-    ) -> None:
+    def __setitem__(self, coord: tuple[int | Integer, int | Integer], value: Float32) -> None:
         row, col = coord
         cute.arch.atomic_add(self._address + row * self._stride + col, value)

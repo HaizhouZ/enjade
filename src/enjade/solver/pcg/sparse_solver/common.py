@@ -2,13 +2,7 @@
 
 from cutlass.base_dsl.typing import Constexpr
 from cutlass.cute import Boolean, Float, Float32, Int32
-from kCuteDSL.core import (
-    GMemRead,
-    GMemReadWrite,
-    SMemProducer,
-    SMemReadView,
-    common_kernel,
-)
+from kCuteDSL.core import GMemRead, GMemReadWrite, SMemProducer, SMemReadView, common_kernel
 from kCuteDSL.dsl import cute, cutlass
 from kCuteDSL.types import F32, I32, CuteTensorLike
 
@@ -22,15 +16,8 @@ from enjade.solver.pcg.sparse_solver.components import (
     PackedReduction,
     SparseState,
 )
-from enjade.solver.pcg.sparse_solver.spec import (
-    LOCAL_WORDS,
-    PACKED_WORDS,
-    PARTITION_THREADS,
-)
-from enjade.solver.pcg.sparse_solver.workspace import (
-    PcgFloatWorkspace,
-    PcgIndexWorkspace,
-)
+from enjade.solver.pcg.sparse_solver.spec import LOCAL_WORDS, PACKED_WORDS, PARTITION_THREADS
+from enjade.solver.pcg.sparse_solver.workspace import PcgFloatWorkspace, PcgIndexWorkspace
 
 
 @common_kernel
@@ -225,22 +212,16 @@ def fill_cache(
                 reference = cutlass.Int32(metadata.load((address + j - cache_first, 1)))
                 scale = 3 if cutlass.const_expr(prescaled) else 1
                 columns.store(
-                    scale
-                    * cutlass.Int32(metadata.load((address + j - cache_first, 0))),
-                    j,
+                    scale * cutlass.Int32(metadata.load((address + j - cache_first, 0))), j
                 )
             reference = cute.arch.shuffle_sync(reference, 0, mask_and_clamp=0x1C1F)
             if j < stop:
                 if reference & 2 != 0:
                     if lane < 3:
-                        pair = cute.make_rmem_tensor(
-                            cute.make_layout((2,)), cutlass.Float32
-                        )
+                        pair = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
                         for component in cutlass.range_constexpr(2):
                             pair[component] = cutlass.Float32(
-                                coefficients.load(
-                                    (reference >> 2) + lane * 2 + component
-                                )
+                                coefficients.load((reference >> 2) + lane * 2 + component)
                             )
                         if lane == 0:
                             cached.store(pair[0], (j, 0))
@@ -259,9 +240,7 @@ def fill_cache(
                         k = lane + 4 * part
                         if k < 9:
                             at = (k % 3) * 3 + k // 3 if reference & 1 != 0 else k
-                            cached.store(
-                                reader.read(reference, k, cutlass.Float32), (j, at)
-                            )
+                            cached.store(reader.read(reference, k, cutlass.Float32), (j, at))
             start += 8
         r += 9
 
@@ -343,9 +322,7 @@ def solve_cooperative(
                 offsets_view = off.as_read_view()
                 begin = cutlass.Int32(offsets_view.load(thread // 3) if active else 0)
                 end = cutlass.Int32(offsets_view.load(thread // 3 + 1) if active else 0)
-                base = cutlass.Int32(
-                    a.assembly_rows.load(4 * (row // 3)) if active else 0
-                )
+                base = cutlass.Int32(a.assembly_rows.load(4 * (row // 3)) if active else 0)
                 residual = scalar(0)
                 history = scalar(0)
                 first = cutlass.Int32(0)
@@ -357,14 +334,10 @@ def solve_cooperative(
                     )
                     first = cutlass.Int32(a.assembly_unit_start.load(row)) - lo
                     count = cutlass.Int32(a.assembly_unit_size.load(row))
-                inverse_row = cute.make_rmem_tensor(
-                    cute.make_layout((precondition_width,)), scalar
-                )
+                inverse_row = cute.make_rmem_tensor(cute.make_layout((precondition_width,)), scalar)
                 for j in cutlass.range_constexpr(precondition_width):
                     inverse_row[j] = (
-                        scalar(a.assembly_inverse.load((row, j)))
-                        if active
-                        else scalar(0)
+                        scalar(a.assembly_inverse.load((row, j))) if active else scalar(0)
                     )
                 with (
                     cache_ws.produce_stage() as cache_dst,
@@ -384,10 +357,7 @@ def solve_cooperative(
                         cached_entries,
                         prescaled,
                     )
-            with (
-                cache_ws.consume_stage() as cache_src,
-                columns_ws.consume_stage() as columns_src,
-            ):
+            with cache_ws.consume_stage() as cache_src, columns_ws.consume_stage() as columns_src:
                 row_state = MatrixRow(
                     a.spec,
                     a.assembly_metadata,
@@ -413,7 +383,7 @@ def solve_cooperative(
                     history = scalar(0)
                 row_state.condition(residual, conditioned, residuals, thread)
                 origz = scalar(conditioned[0])
-                row_state.action_history(a.history_data, image, prescaled, scalar)
+                row_state.action(a.history_data, image, prescaled, scalar)
                 if not free_dof:
                     image[0] = scalar(0)
                 terms[0], terms[1], terms[2], terms[3] = (
@@ -436,14 +406,10 @@ def solve_cooperative(
                 if cutlass.const_expr(adaptive):
                     assert a.record is not None
                     terms[4] = residual * residual
-                    reduction.reduce(
-                        5, terms, reduced, generation, block, blocks, thread
-                    )
+                    reduction.reduce(5, terms, reduced, generation, block, blocks, thread)
                     target = scalar(scalar(reduced[4]) * tolerance2)
                 else:
-                    reduction.reduce(
-                        4, terms, reduced, generation, block, blocks, thread
-                    )
+                    reduction.reduce(4, terms, reduced, generation, block, blocks, thread)
                 h = scalar(reduced[1])
                 valid = cutlass.Boolean(
                     cute.math.isfinite(scalar(reduced[0]))
@@ -461,14 +427,8 @@ def solve_cooperative(
                     and (thread == 0)
                 ):
                     a.flag_error()
-                seed = ratio(
-                    scalar(reduced[2]), h, valid and scalar(reduced[0]) > 0, scalar
-                )
-                threshold = (
-                    scalar(reduced[3]) * 2 ** (-40)
-                    if dofs > 3 * solver_soft
-                    else scalar(0)
-                )
+                seed = ratio(scalar(reduced[2]), h, valid and scalar(reduced[0]) > 0, scalar)
+                threshold = scalar(reduced[3]) * 2 ** (-40) if dofs > 3 * solver_soft else scalar(0)
                 solution = scalar(seed * history)
                 if cutlass.const_expr(hop):
                     assert a.hop_index is not None and a.hop_values is not None
@@ -506,17 +466,11 @@ def solve_cooperative(
                 if cutlass.const_expr(adaptive):
                     assert a.record is not None
                     terms[2] = residual * residual
-                    reduction.reduce(
-                        3, terms, reduced, generation, block, blocks, thread
-                    )
+                    reduction.reduce(3, terms, reduced, generation, block, blocks, thread)
                     norm2 = scalar(reduced[2])
                 else:
-                    reduction.reduce(
-                        2, terms, reduced, generation, block, blocks, thread
-                    )
-                rho = scalar(
-                    scalar(0) if scalar(reduced[0]) <= threshold else scalar(reduced[0])
-                )
+                    reduction.reduce(2, terms, reduced, generation, block, blocks, thread)
+                rho = scalar(scalar(0) if scalar(reduced[0]) <= threshold else scalar(reduced[0]))
                 if (
                     not cute.math.isfinite(scalar(reduced[0]))
                     or scalar(reduced[0]) < 0
@@ -524,9 +478,7 @@ def solve_cooperative(
                     or (not valid)
                 ):
                     rho = scalar(0)
-                gamma = ratio(
-                    scalar(reduced[1]), h, valid and h > 0 and (rho > 0), scalar
-                )
+                gamma = ratio(scalar(reduced[1]), h, valid and h > 0 and (rho > 0), scalar)
                 direction = scalar(z - gamma * history)
                 previous_action = scalar(0)
                 beta_image = scalar(0)
@@ -544,9 +496,7 @@ def solve_cooperative(
                         budget = cutlass.Int32(0)
                 while iteration < budget:
                     iteration += 1
-                    row_state.action_exchange(
-                        a.workspace_exchange, action, prescaled, scalar
-                    )
+                    row_state.action(a.workspace_exchange, action, prescaled, scalar)
                     action[0] = (
                         scalar(0)
                         if zero_direction or not free_dof
@@ -564,23 +514,12 @@ def solve_cooperative(
                             a.hop_values.store(residual, base)
                             a.hop_values.store(action[0], base + 1)
                     if cutlass.const_expr(hop or precondition_width == 6):
-                        terms[1], terms[2] = (
-                            history * residual,
-                            history * scalar(action[0]),
-                        )
-                        reduction.reduce(
-                            3, terms, reduced, generation, block, blocks, thread
-                        )
+                        terms[1], terms[2] = (history * residual, history * scalar(action[0]))
+                        reduction.reduce(3, terms, reduced, generation, block, blocks, thread)
                     else:
-                        reduction.reduce(
-                            1, terms, reduced, generation, block, blocks, thread
-                        )
+                        reduction.reduce(1, terms, reduced, generation, block, blocks, thread)
                     curvature = scalar(reduced[0])
-                    if (
-                        not cute.math.isfinite(curvature)
-                        and block == 0
-                        and (thread == 0)
-                    ):
+                    if not cute.math.isfinite(curvature) and block == 0 and (thread == 0):
                         a.flag_error()
                     alpha = ratio(rho, curvature, rho > 0 and curvature > 0, scalar)
                     residual -= alpha * scalar(action[0])
@@ -619,9 +558,7 @@ def solve_cooperative(
                                 a.exchange_count,
                             )
                         else:
-                            row_state.condition(
-                                residual, conditioned, residuals, thread
-                            )
+                            row_state.condition(residual, conditioned, residuals, thread)
                     else:
                         row_state.condition(residual, conditioned, residuals, thread)
                     z = scalar(conditioned[0])
@@ -635,9 +572,7 @@ def solve_cooperative(
                     if cutlass.const_expr(adaptive):
                         assert a.record is not None
                         terms[3] = residual * residual
-                        reduction.reduce(
-                            4, terms, reduced, generation, block, blocks, thread
-                        )
+                        reduction.reduce(4, terms, reduced, generation, block, blocks, thread)
                         norm2 = scalar(reduced[3])
                         if (
                             cute.math.isfinite(norm2)
@@ -646,14 +581,8 @@ def solve_cooperative(
                         ):
                             budget = iteration
                     else:
-                        reduction.reduce(
-                            3, terms, reduced, generation, block, blocks, thread
-                        )
-                    newrho = (
-                        scalar(0)
-                        if scalar(reduced[0]) <= threshold
-                        else scalar(reduced[0])
-                    )
+                        reduction.reduce(3, terms, reduced, generation, block, blocks, thread)
+                    newrho = scalar(0) if scalar(reduced[0]) <= threshold else scalar(reduced[0])
                     beta = ratio(newrho, rho, rho > 0 and curvature > 0, scalar)
                     numerator = (
                         scalar(reduced[1]) + beta * scalar(reduced[2])
@@ -668,9 +597,7 @@ def solve_cooperative(
                         valid = False
                     if not valid and block == 0 and (thread == 0):
                         a.flag_error()
-                    gamma = ratio(
-                        numerator, h, valid and h > 0 and (newrho > 0), scalar
-                    )
+                    gamma = ratio(numerator, h, valid and h > 0 and (newrho > 0), scalar)
                     direction = z + beta * direction - gamma * history
                     if newrho <= 0:
                         direction = scalar(0)
@@ -690,13 +617,10 @@ def solve_cooperative(
                     )
                     a.workspace_residual.store(residual, row)
                     if row < 3 * solver_soft:
-                        a.soft_result.store(
-                            cutlass.Float32(solution), (row // 3, row % 3)
-                        )
+                        a.soft_result.store(cutlass.Float32(solution), (row // 3, row % 3))
                 if cutlass.const_expr(precondition_width == 12):
                     assert (
-                        a.assembly_body_basis is not None
-                        and a.assembly_body_direction is not None
+                        a.assembly_body_basis is not None and a.assembly_body_direction is not None
                     )
                     row_state.publish_body(
                         solution,
@@ -735,17 +659,13 @@ def solve_packed(
         cute.arch.get_dyn_smem(cutlass.Int32) + tile_base, cute.make_layout((97,))
     )
     residuals = cute.make_tensor(words + tile_base + 97, cute.make_layout((288,)))
-    scratch = cute.make_tensor(
-        words + tile_base + 385, cute.make_layout((5, 9), stride=(9, 1))
-    )
+    scratch = cute.make_tensor(words + tile_base + 385, cute.make_layout((5, 9), stride=(9, 1)))
     output = cute.make_tensor(words + tile_base + 430, cute.make_layout((5,)))
     work = cute.make_tensor(
-        words + LOCAL_WORDS * tiles,
-        cute.make_layout((2, 5, tiles), stride=(5 * tiles, tiles, 1)),
+        words + LOCAL_WORDS * tiles, cute.make_layout((2, 5, tiles), stride=(5 * tiles, tiles, 1))
     )
     exchange = cute.make_tensor(
-        words + (LOCAL_WORDS + 16) * tiles,
-        cute.make_layout((PARTITION_THREADS * tiles,)),
+        words + (LOCAL_WORDS + 16) * tiles, cute.make_layout((PARTITION_THREADS * tiles,))
     )
     cache_base = PACKED_WORDS * tiles + 10 * block * cache_blocks
     reduction = PackedReduction(a.spec, scratch, output, work)
@@ -794,9 +714,7 @@ def solve_packed(
                 offsets_view = off.as_read_view()
                 begin = cutlass.Int32(offsets_view.load(thread // 3) if active else 0)
                 end = cutlass.Int32(offsets_view.load(thread // 3 + 1) if active else 0)
-                base = cutlass.Int32(
-                    a.assembly_rows.load(4 * (row // 3)) if active else 0
-                )
+                base = cutlass.Int32(a.assembly_rows.load(4 * (row // 3)) if active else 0)
                 residual = scalar(0)
                 history = scalar(0)
                 first = cutlass.Int32(0)
@@ -808,14 +726,10 @@ def solve_packed(
                     )
                     first = cutlass.Int32(a.assembly_unit_start.load(row)) - lo
                     count = cutlass.Int32(a.assembly_unit_size.load(row))
-                inverse_row = cute.make_rmem_tensor(
-                    cute.make_layout((precondition_width,)), scalar
-                )
+                inverse_row = cute.make_rmem_tensor(cute.make_layout((precondition_width,)), scalar)
                 for j in cutlass.range_constexpr(precondition_width):
                     inverse_row[j] = (
-                        scalar(a.assembly_inverse.load((row, j)))
-                        if active
-                        else scalar(0)
+                        scalar(a.assembly_inverse.load((row, j))) if active else scalar(0)
                     )
                 with (
                     cache_ws.produce_stage() as cache_dst,
@@ -835,10 +749,7 @@ def solve_packed(
                         cached_entries,
                         prescaled,
                     )
-            with (
-                cache_ws.consume_stage() as cache_src,
-                columns_ws.consume_stage() as columns_src,
-            ):
+            with cache_ws.consume_stage() as cache_src, columns_ws.consume_stage() as columns_src:
                 row_state = MatrixRow(
                     a.spec,
                     a.assembly_metadata,
@@ -864,7 +775,7 @@ def solve_packed(
                     history = scalar(0)
                 row_state.condition(residual, conditioned, residuals, thread)
                 origz = scalar(conditioned[0])
-                row_state.action_history(a.history_data, image, prescaled, scalar)
+                row_state.action(a.history_data, image, prescaled, scalar)
                 if not free_dof:
                     image[0] = scalar(0)
                 terms[0], terms[1], terms[2], terms[3] = (
@@ -887,14 +798,10 @@ def solve_packed(
                 if cutlass.const_expr(adaptive):
                     assert a.record is not None
                     terms[4] = residual * residual
-                    reduction.reduce(
-                        5, terms, reduced, generation, block, blocks, thread
-                    )
+                    reduction.reduce(5, terms, reduced, generation, block, blocks, thread)
                     target = scalar(scalar(reduced[4]) * tolerance2)
                 else:
-                    reduction.reduce(
-                        4, terms, reduced, generation, block, blocks, thread
-                    )
+                    reduction.reduce(4, terms, reduced, generation, block, blocks, thread)
                 h = scalar(reduced[1])
                 valid = cutlass.Boolean(
                     cute.math.isfinite(scalar(reduced[0]))
@@ -912,14 +819,8 @@ def solve_packed(
                     and (thread == 0)
                 ):
                     a.flag_error()
-                seed = ratio(
-                    scalar(reduced[2]), h, valid and scalar(reduced[0]) > 0, scalar
-                )
-                threshold = (
-                    scalar(reduced[3]) * 2 ** (-40)
-                    if dofs > 3 * solver_soft
-                    else scalar(0)
-                )
+                seed = ratio(scalar(reduced[2]), h, valid and scalar(reduced[0]) > 0, scalar)
+                threshold = scalar(reduced[3]) * 2 ** (-40) if dofs > 3 * solver_soft else scalar(0)
                 solution = scalar(seed * history)
                 if cutlass.const_expr(hop):
                     assert a.hop_index is not None and a.hop_values is not None
@@ -995,9 +896,7 @@ def solve_packed(
                         0,
                         target,
                     )
-                rho = scalar(
-                    scalar(0) if scalar(reduced[0]) <= threshold else scalar(reduced[0])
-                )
+                rho = scalar(scalar(0) if scalar(reduced[0]) <= threshold else scalar(reduced[0]))
                 if (
                     not cute.math.isfinite(scalar(reduced[0]))
                     or scalar(reduced[0]) < 0
@@ -1005,9 +904,7 @@ def solve_packed(
                     or (not valid)
                 ):
                     rho = scalar(0)
-                gamma = ratio(
-                    scalar(reduced[1]), h, valid and h > 0 and (rho > 0), scalar
-                )
+                gamma = ratio(scalar(reduced[1]), h, valid and h > 0 and (rho > 0), scalar)
                 direction = scalar(z - gamma * history)
                 previous_action = scalar(0)
                 beta_image = scalar(0)
@@ -1042,23 +939,12 @@ def solve_packed(
                             a.hop_values.store(residual, base)
                             a.hop_values.store(action[0], base + 1)
                     if cutlass.const_expr(hop or precondition_width == 6):
-                        terms[1], terms[2] = (
-                            history * residual,
-                            history * scalar(action[0]),
-                        )
-                        reduction.reduce(
-                            3, terms, reduced, generation, block, blocks, thread
-                        )
+                        terms[1], terms[2] = (history * residual, history * scalar(action[0]))
+                        reduction.reduce(3, terms, reduced, generation, block, blocks, thread)
                     else:
-                        reduction.reduce(
-                            1, terms, reduced, generation, block, blocks, thread
-                        )
+                        reduction.reduce(1, terms, reduced, generation, block, blocks, thread)
                     curvature = scalar(reduced[0])
-                    if (
-                        not cute.math.isfinite(curvature)
-                        and block == 0
-                        and (thread == 0)
-                    ):
+                    if not cute.math.isfinite(curvature) and block == 0 and (thread == 0):
                         a.flag_error()
                     alpha = ratio(rho, curvature, rho > 0 and curvature > 0, scalar)
                     residual -= alpha * scalar(action[0])
@@ -1097,9 +983,7 @@ def solve_packed(
                                 a.exchange_count,
                             )
                         else:
-                            row_state.condition(
-                                residual, conditioned, residuals, thread
-                            )
+                            row_state.condition(residual, conditioned, residuals, thread)
                     else:
                         row_state.condition(residual, conditioned, residuals, thread)
                     z = scalar(conditioned[0])
@@ -1157,11 +1041,7 @@ def solve_packed(
                             0,
                             target,
                         )
-                    newrho = (
-                        scalar(0)
-                        if scalar(reduced[0]) <= threshold
-                        else scalar(reduced[0])
-                    )
+                    newrho = scalar(0) if scalar(reduced[0]) <= threshold else scalar(reduced[0])
                     beta = ratio(newrho, rho, rho > 0 and curvature > 0, scalar)
                     numerator = (
                         scalar(reduced[1]) + beta * scalar(reduced[2])
@@ -1176,9 +1056,7 @@ def solve_packed(
                         valid = False
                     if not valid and block == 0 and (thread == 0):
                         a.flag_error()
-                    gamma = ratio(
-                        numerator, h, valid and h > 0 and (newrho > 0), scalar
-                    )
+                    gamma = ratio(numerator, h, valid and h > 0 and (newrho > 0), scalar)
                     direction = z + beta * direction - gamma * history
                     if newrho <= 0:
                         direction = scalar(0)
@@ -1198,13 +1076,10 @@ def solve_packed(
                     )
                     a.workspace_residual.store(residual, row)
                     if row < 3 * solver_soft:
-                        a.soft_result.store(
-                            cutlass.Float32(solution), (row // 3, row % 3)
-                        )
+                        a.soft_result.store(cutlass.Float32(solution), (row // 3, row % 3))
                 if cutlass.const_expr(precondition_width == 12):
                     assert (
-                        a.assembly_body_basis is not None
-                        and a.assembly_body_direction is not None
+                        a.assembly_body_basis is not None and a.assembly_body_direction is not None
                     )
                     row_state.publish_body(
                         solution,

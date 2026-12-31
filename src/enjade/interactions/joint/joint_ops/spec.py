@@ -37,6 +37,4 @@ class JointIOStateSpec(KernelSpec):
     body_dofs: int
 
     def validate(self) -> None:
-        assert (
-            self.column in (0, 2) and self.mode in (2, 4) and self.body_dofs in (6, 12)
-        )
+        assert self.column in (0, 2) and self.mode in (2, 4) and self.body_dofs in (6, 12)

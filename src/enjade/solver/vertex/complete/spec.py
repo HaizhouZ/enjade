@@ -14,13 +14,7 @@ class CompleteSpec(KernelSpec):
     cloth_fb: bool
 
     def validate(self) -> None:
-        assert (
-            self.prediction,
-            self.tile,
-            self.analytic,
-            self.with_bodies,
-            self.cloth_fb,
-        ) in (
+        assert (self.prediction, self.tile, self.analytic, self.with_bodies, self.cloth_fb) in (
             (False, 128, False, 0, False),
             (False, 128, False, 1, False),
             (False, 128, False, 12, False),

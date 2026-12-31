@@ -11,11 +11,7 @@ from kCuteDSL.core import allow_host_comm
 from numpy.typing import ArrayLike, DTypeLike
 
 from enjade.backend import runtime as gpu
-from enjade.backend.aot.dispatch import (
-    backend_kernels,
-    core_kernels,
-    elasticity_kernels,
-)
+from enjade.backend.aot.dispatch import backend_kernels, core_kernels, elasticity_kernels
 from enjade.core import prepare as device
 from enjade.core.state import Lifetime, StateRecord
 
@@ -46,9 +42,7 @@ class SurfaceTopologyAlgo:
     ):
         if positions is not None:
             if triangles is None or keys is None or metadata is None:
-                raise ValueError(
-                    "Surface topology requires triangles, keys and metadata"
-                )
+                raise ValueError("Surface topology requires triangles, keys and metadata")
             self.positions, self.triangles = positions, triangles
             self.keys, self.metadata, self.spacing = keys, metadata, spacing
 
@@ -67,10 +61,7 @@ class MeshGeometryData[MeshTensor](StateRecord, lifetime=Lifetime.WORLD):
     tet_poses: MeshTensor
 
     def __init__(
-        self,
-        *,
-        tri_indices: MeshTensor | None = None,
-        tet_indices: MeshTensor | None = None,
+        self, *, tri_indices: MeshTensor | None = None, tet_indices: MeshTensor | None = None
     ):
         if tri_indices is not None:
             self.tri_indices = tri_indices
@@ -101,14 +92,10 @@ class MeshGeometryAlgo[MeshTensor]:
             metadata = gpu.zeros(1, dtype=gpu.int32)
             keys = mesh_edge_keys(triangles, scratch=scratch)
             reps, inverse = device.unique(keys, metadata, 0, scratch=scratch)
-            with allow_host_comm(
-                reason="Check mesh layout and validation flags before binding"
-            ):
+            with allow_host_comm(reason="Check mesh layout and validation flags before binding"):
                 edges = int(metadata.numpy()[0])
             reps = reps[:edges]
-            permutation = device.order(
-                reps.view("uint32").view(edges, 1), scratch=scratch
-            )
+            permutation = device.order(reps.view("uint32").view(edges, 1), scratch=scratch)
             second = gpu.zeros((edges, 2), dtype=gpu.int32)
             result = gpu.empty((edges, 4), dtype=gpu.int32)
             kernels = core_kernels().layout.mesh_init.kernel
@@ -156,9 +143,7 @@ class MeshGeometryAlgo[MeshTensor]:
                 error.as_cute(0),
                 gpu.current_stream().native_handle,
             )
-        with allow_host_comm(
-            reason="Check mesh layout and validation flags before binding"
-        ):
+        with allow_host_comm(reason="Check mesh layout and validation flags before binding"):
             status = int(error.numpy()[0])
         if omit_nonmanifold_hinges:
             # mesh_edge_publish already leaves the second opposite vertex unset
@@ -223,9 +208,7 @@ def scale(value: gpu.Tensor | ArrayLike, factor: float) -> gpu.Tensor:
     if result.numel():
         flat = result.view(-1)
         core_kernels().layout.mesh_init.kernel.scale(
-            flat.as_cute(0),
-            float(factor),
-            gpu.current_stream().native_handle,
+            flat.as_cute(0), float(factor), gpu.current_stream().native_handle
         )
     return result
 
@@ -269,13 +252,9 @@ def incidence(
     if not flat.numel():
         return offsets, flat
     out = scratch(slot + "_entries", (len(flat),), gpu.int32) if scratch else None
-    permutation = device.order(
-        flat.view("uint32").view(-1, 1), out=out, scratch=scratch
-    )
+    permutation = device.order(flat.view("uint32").view(-1, 1), out=out, scratch=scratch)
     core_kernels().layout.mesh_init.kernel.incidence_offsets(
-        flat.as_cute(0),
-        offsets.as_cute(0),
-        gpu.current_stream().native_handle,
+        flat.as_cute(0), offsets.as_cute(0), gpu.current_stream().native_handle
     )
     device.scan(offsets, inplace=True, scratch=scratch)
     return offsets, permutation
@@ -291,9 +270,7 @@ def mesh_edge_keys(triangles: gpu.Tensor, *, scratch: device.Scratch | None = No
     )
     if len(triangles):
         core_kernels().layout.mesh_init.kernel.surface_keys(
-            triangles.as_cute(1),
-            keys.as_cute(1),
-            gpu.current_stream().native_handle,
+            triangles.as_cute(1), keys.as_cute(1), gpu.current_stream().native_handle
         )
     return keys
 
@@ -360,10 +337,7 @@ def validate_elasticity(values: gpu.Tensor | np.ndarray, error: gpu.Tensor):
 
 
 def validate_array(
-    value: gpu.Tensor | ArrayLike,
-    *,
-    lower: float = float("-inf"),
-    upper: float = float("inf"),
+    value: gpu.Tensor | ArrayLike, *, lower: float = float("-inf"), upper: float = float("inf")
 ) -> None:
     value = tensor(value)
     if not value.numel():
@@ -382,10 +356,7 @@ def offset_indices(rows: gpu.Tensor | ArrayLike, offset: int) -> gpu.Tensor:
     if not len(rows):
         return result
     core_kernels().layout.mesh_init.kernel.offset_indices(
-        rows.as_cute(1),
-        result.as_cute(1),
-        offset,
-        gpu.current_stream().native_handle,
+        rows.as_cute(1), result.as_cute(1), offset, gpu.current_stream().native_handle
     )
     return result
 
@@ -397,9 +368,7 @@ def rigid_edges(triangles: gpu.Tensor | ArrayLike, offset: int) -> gpu.Tensor:
     keys = mesh_edge_keys(triangles)
     metadata = gpu.zeros(1, dtype=gpu.int32)
     reps, _ = device.unique(keys, metadata, 0)
-    with allow_host_comm(
-        reason="Check mesh layout and validation flags before binding"
-    ):
+    with allow_host_comm(reason="Check mesh layout and validation flags before binding"):
         count = int(metadata.numpy()[0])
     result = gpu.empty((count, 4), dtype=gpu.int32)
     reps = reps[:count]
@@ -413,13 +382,7 @@ def rigid_edges(triangles: gpu.Tensor | ArrayLike, offset: int) -> gpu.Tensor:
     return result
 
 
-def _lumped_mass(
-    q: gpu.Tensor,
-    elements: gpu.Tensor,
-    density: float,
-    *,
-    volume: bool,
-):
+def _lumped_mass(q: gpu.Tensor, elements: gpu.Tensor, density: float, *, volume: bool):
     """Accumulate incident element masses in stable vertex order on device."""
     validate_array(elements, lower=0, upper=len(q) - 1)
     offsets, entries = incidence(elements, len(q))
@@ -442,12 +405,7 @@ def _lumped_mass(
 def shell_mass(
     q: gpu.Tensor | ArrayLike, faces: gpu.Tensor | ArrayLike, density: float
 ) -> gpu.Tensor:
-    return _lumped_mass(
-        tensor(q, "float32"),
-        tensor(faces, gpu.int32),
-        density,
-        volume=False,
-    )
+    return _lumped_mass(tensor(q, "float32"), tensor(faces, gpu.int32), density, volume=False)
 
 
 def solid_mass(q: gpu.Tensor, tets: gpu.Tensor, density: float):
@@ -455,10 +413,7 @@ def solid_mass(q: gpu.Tensor, tets: gpu.Tensor, density: float):
 
 
 def gather(
-    value: gpu.Tensor | ArrayLike,
-    order: gpu.Tensor | ArrayLike,
-    *,
-    out: gpu.Tensor | None = None,
+    value: gpu.Tensor | ArrayLike, order: gpu.Tensor | ArrayLike, *, out: gpu.Tensor | None = None
 ) -> gpu.Tensor:
     value, order = tensor(value), tensor(order, gpu.int32)
     shape = (len(order), *value.shape[1:])
@@ -503,14 +458,9 @@ def equal(first: gpu.Tensor | ArrayLike, second: gpu.Tensor | ArrayLike) -> bool
         raise TypeError("Unsupported storage dtype")
     first, second = first.contiguous().view(-1), second.contiguous().view(-1)
     selected_program(
-        first.as_cute(0),
-        second.as_cute(0),
-        error.as_cute(0),
-        gpu.current_stream().native_handle,
+        first.as_cute(0), second.as_cute(0), error.as_cute(0), gpu.current_stream().native_handle
     )
-    with allow_host_comm(
-        reason="Return a scalar mesh equality verdict during compilation"
-    ):
+    with allow_host_comm(reason="Return a scalar mesh equality verdict during compilation"):
         return not int(error.numpy()[0])
 
 
@@ -526,10 +476,7 @@ def active_indices(mask: gpu.Tensor | ArrayLike) -> gpu.Tensor:
 
 
 def _pack_active(
-    mask: gpu.Tensor,
-    order: gpu.Tensor,
-    metadata: gpu.Tensor,
-    scratch: device.Scratch | None = None,
+    mask: gpu.Tensor, order: gpu.Tensor, metadata: gpu.Tensor, scratch: device.Scratch | None = None
 ):
     prefix = device.scan(mask, scratch=scratch)
     core_kernels().layout.mesh_init.kernel.pack_vertices(
@@ -542,9 +489,7 @@ def _pack_active(
     )
 
 
-def select_rows(
-    rows: gpu.Tensor | ArrayLike, mask: gpu.Tensor | ArrayLike
-) -> gpu.Tensor:
+def select_rows(rows: gpu.Tensor | ArrayLike, mask: gpu.Tensor | ArrayLike) -> gpu.Tensor:
     rows = tensor(rows)
     return gather(rows, active_indices(mask)) if len(rows) else rows
 
@@ -556,9 +501,7 @@ def sum_value(value: gpu.Tensor | ArrayLike) -> float:
     while len(value) > 1:
         result = gpu.empty((len(value) + 127) // 128, dtype="float32")
         core_kernels().layout.mesh_init.kernel.sum(
-            value.as_cute(0),
-            result.as_cute(0),
-            gpu.current_stream().native_handle,
+            value.as_cute(0), result.as_cute(0), gpu.current_stream().native_handle
         )
         value = result
     with allow_host_comm(reason="Return the reduced scalar for model compilation"):
@@ -570,10 +513,7 @@ def translate(q: gpu.Tensor | ArrayLike, position: gpu.Tensor | ArrayLike):
     result = gpu.empty_like(q)
     translation = tensor(position, "float32")
     core_kernels().layout.mesh_init.kernel.translate(
-        q.as_cute(1),
-        translation.as_cute(0),
-        result.as_cute(1),
-        gpu.current_stream().native_handle,
+        q.as_cute(1), translation.as_cute(0), result.as_cute(1), gpu.current_stream().native_handle
     )
     return result
 
@@ -598,9 +538,7 @@ def tet_boundary(
     metadata = gpu.zeros(2, dtype=gpu.int32)
     stream = gpu.current_stream().native_handle
     kernels = core_kernels().layout.mesh_init.kernel
-    kernels.tet_boundary_faces(
-        tets.as_cute(1), faces.as_cute(1), keys.as_cute(1), stream
-    )
+    kernels.tet_boundary_faces(tets.as_cute(1), faces.as_cute(1), keys.as_cute(1), stream)
     reps, inverse = device.unique(keys, metadata, 0, scratch=scratch)
     # Group IDs are bounded by the number of input faces. Reuse the
     # histogram for compaction and read only the final length and error.
@@ -616,9 +554,7 @@ def tet_boundary(
         stream,
     )
     _pack_active(flags, counts, metadata, scratch)
-    with allow_host_comm(
-        reason="Size exposed tetrahedral surface storage at initialization"
-    ):
+    with allow_host_comm(reason="Size exposed tetrahedral surface storage at initialization"):
         size, error = metadata.numpy()
     if error:
         raise ValueError("Nonmanifold tetrahedral boundary")
@@ -677,9 +613,7 @@ def pins(n: int, values: gpu.Tensor | ArrayLike) -> gpu.Tensor:
     if len(values):
         validate_array(values, lower=0, upper=n - 1)
         core_kernels().layout.mesh_init.kernel.pins(
-            values.as_cute(0),
-            flags.as_cute(0),
-            gpu.current_stream().native_handle,
+            values.as_cute(0), flags.as_cute(0), gpu.current_stream().native_handle
         )
     return flags
 
@@ -689,9 +623,7 @@ def planes(values: gpu.Tensor | ArrayLike):
     result = gpu.empty(raw.shape)
     if len(raw):
         core_kernels().layout.mesh_init.kernel.normalize_planes(
-            raw.as_cute(1),
-            result.as_cute(1),
-            gpu.current_stream().native_handle,
+            raw.as_cute(1), result.as_cute(1), gpu.current_stream().native_handle
         )
     return result
 
@@ -700,19 +632,13 @@ def scale_planes(value: gpu.Tensor | ArrayLike, factor: float) -> gpu.Tensor:
     result = tensor(value, gpu.float32).clone()
     if len(result):
         core_kernels().layout.mesh_init.kernel.scale_planes(
-            result.as_cute(1),
-            float(factor),
-            gpu.current_stream().native_handle,
+            result.as_cute(1), float(factor), gpu.current_stream().native_handle
         )
     return result
 
 
 def grid(
-    origin: ArrayLike,
-    n: int,
-    size: float,
-    *,
-    alternating: bool = True,
+    origin: ArrayLike, n: int, size: float, *, alternating: bool = True
 ) -> tuple[gpu.Tensor, gpu.Tensor]:
     coordinates = np.asarray(origin, dtype=np.float64)
     q = gpu.empty((n * n, 3), dtype="float32")

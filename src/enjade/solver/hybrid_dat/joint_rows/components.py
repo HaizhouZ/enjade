@@ -14,20 +14,14 @@ from enjade.solver.hybrid_dat.joint_rows.spec import JointRowsSpec
 
 class RowCounter(KernelComponent[JointRowsSpec]):
     def __init__(
-        self,
-        spec: JointRowsSpec,
-        rows: GMemReadWrite[I32],
-        address: Pointer,
-        stride: Int64,
+        self, spec: JointRowsSpec, rows: GMemReadWrite[I32], address: Pointer, stride: Int64
     ) -> None:
         super().__init__(spec, rows, address, stride)
         self.address, self.stride = address, stride
 
     @cute.jit
     def reserve(self, world: Int32) -> Int32:
-        return cute.arch.atomic_add(
-            self.address + world * self.stride, cutlass.Int32(1)
-        )
+        return cute.arch.atomic_add(self.address + world * self.stride, cutlass.Int32(1))
 
 
 class JointRowWriter(KernelComponent[JointRowsSpec]):
@@ -69,12 +63,7 @@ class JointRowWriter(KernelComponent[JointRowsSpec]):
             raw,
             scale,
         )
-        self.soft, self.soft_id, self.headers, self.scalars = (
-            soft,
-            soft_id,
-            headers,
-            scalars,
-        )
+        self.soft, self.soft_id, self.headers, self.scalars = (soft, soft_id, headers, scalars)
         self.capacity, self.counter, self.flags = capacity, counter, flags
 
     @cute.jit
@@ -89,12 +78,8 @@ class JointRowWriter(KernelComponent[JointRowsSpec]):
         kind: int | Int32 = 0,
         key: int | Int32 = 0,
     ) -> None:
-        push = self.scalars.load(
-            (world, self.headers.load((world, Field.dat_bound_push)))
-        )
-        limit = max(
-            0.0, cute.math.add(bound, -push, rounding=cute.math.RoundingMode.DOWN)
-        )
+        push = self.scalars.load((world, self.headers.load((world, Field.dat_bound_push))))
+        limit = max(0.0, cute.math.add(bound, -push, rounding=cute.math.RoundingMode.DOWN))
         if terminal != 1:
             if ids[0] == ids[1] and ids[0] < nq:
                 values[0] += values[1]
@@ -134,8 +119,7 @@ class JointRowWriter(KernelComponent[JointRowsSpec]):
                     self.budget.store(factor * limit, (world, row))
                     if terminal == 2:
                         self.soft.store(
-                            cutlass.Int32(kind).bitcast(cutlass.Float32),
-                            (world, row, 0),
+                            cutlass.Int32(kind).bitcast(cutlass.Float32), (world, row, 0)
                         )
                         self.soft.store(
                             cutlass.Int32(key).bitcast(cutlass.Float32), (world, row, 1)

@@ -198,23 +198,15 @@ class MeshSpatial:
         dat, g = solver.dat, solver.integration
         ns, nb = model.soft_vertex_count, len(model.bodies)
         nv = g.displacement.shape[1]
-        if g.displacement.shape[0] != 1 or (
-            model.data.dat_group is not None and model.mpm is None
-        ):
-            raise ValueError(
-                "Mesh Hybrid DAT requires a single world and independent points"
-            )
+        if g.displacement.shape[0] != 1 or (model.data.dat_group is not None and model.mpm is None):
+            raise ValueError("Mesh Hybrid DAT requires a single world and independent points")
         if j is None:
             if model.joints or any(b.mode != "static" for b in model.bodies):
-                raise ValueError(
-                    "Point-only Hybrid DAT requires stationary mesh obstacles"
-                )
+                raise ValueError("Point-only Hybrid DAT requires stationary mesh obstacles")
             # Fixed surface vertices have zero chord and no rigid motion modes.
             ns, nb = nv, 0
         if (j is not None or len(model.planes)) and not model.single_ground_plane:
-            raise ValueError(
-                "Mesh Hybrid DAT currently requires one horizontal plane at z=0"
-            )
+            raise ValueError("Mesh Hybrid DAT currently requires one horizontal plane at z=0")
         self.buffers: list[gpu.Tensor] = []
 
         def hold(buffer: gpu.Tensor) -> gpu.Tensor:
@@ -246,14 +238,8 @@ class MeshSpatial:
         if nb:
             assert j is not None and model.data.vertex_body is not None
             # Model.validate checks the owner order before World packs it.
-            if model.data.vertex_body.shape != (nv,) or j.rigid.points.shape != (
-                nv - ns,
-                3,
-                1,
-            ):
-                raise ValueError(
-                    "Mesh Hybrid DAT requires contiguous body vertices in body order"
-                )
+            if model.data.vertex_body.shape != (nv,) or j.rigid.points.shape != (nv - ns, 3, 1):
+                raise ValueError("Mesh Hybrid DAT requires contiguous body vertices in body order")
             offset = int(header[Field.vertex_body])
             owner = g.integers[0, offset : offset + nv]
             ranges = j.rigid.ranges
@@ -276,23 +262,16 @@ class MeshSpatial:
             if len(triangles):
                 edges = gpu.empty((0, 4), dtype=gpu.int32)
                 kernels.membership_geometry_surface(
-                    triangles.as_cute(1),
-                    edges.as_cute(1),
-                    scalar_cloth.as_cute(0),
-                    stream,
+                    triangles.as_cute(1), edges.as_cute(1), scalar_cloth.as_cute(0), stream
                 )
             if len(tets):
-                kernels.membership_tetrahedra(
-                    tets.as_cute(1), scalar_cloth.as_cute(0), stream
-                )
+                kernels.membership_tetrahedra(tets.as_cute(1), scalar_cloth.as_cute(0), stream)
             if nv > model.soft_vertex_count:
                 scalar_cloth[model.soft_vertex_count :].fill_(0)
         if model.mpm is not None:
             group = model.mpm.fem_offset
             assert isinstance(model.data.dat_group, gpu.Tensor)
-            with allow_host_comm(
-                reason="Validate plane and contact group layouts at bind time"
-            ):
+            with allow_host_comm(reason="Validate plane and contact group layouts at bind time"):
                 invalid_groups = not np.array_equal(
                     model.data.dat_group.numpy()[group:], np.arange(group, ns)
                 )
@@ -320,9 +299,7 @@ class MeshSpatial:
         local = model.mpm is not None
         self.local_grid: LocalGridDAT | None = None
         self.preclip: Callable[[], None] | None = None
-        lp = allocate_rows(
-            rows, local=local, storage=j.row_storage if j is not None else None
-        )
+        lp = allocate_rows(rows, local=local, storage=j.row_storage if j is not None else None)
         self.buffers.extend(lp)
         cols, vals, bounds, count = lp
         prefix = None if local else empty((words + 1,), "int32")
@@ -383,15 +360,7 @@ class MeshSpatial:
             if ratio_probe != 3 or cloth_final_lp != "scalar":
                 raise ValueError("Cosserat sections require scalar unit DAT")
             self.rod = SectionMotion(
-                budget,
-                model.rod_sections,
-                g,
-                plane,
-                count,
-                cols,
-                vals,
-                packed,
-                unit,
+                budget, model.rod_sections, g, plane, count, cols, vals, packed, unit
             )
             self.stages.append(self.rod.caps)
         if nb:
@@ -409,7 +378,14 @@ class MeshSpatial:
         self.stages.append(
             RowLaunch(
                 solver_kernels().hybrid_dat.joint_sources.kernel.prepare_point_modes,
-                *src,
+                src.owner,
+                src.points,
+                src.modes,
+                src.anchor,
+                src.trial,
+                src.soft,
+                src.ns,
+                src.scalar_cloth,
                 plane,
                 fixed,
                 i32(nb),
@@ -452,7 +428,14 @@ class MeshSpatial:
                 (
                     RowLaunch(
                         solver_kernels().hybrid_dat.joint_sources.kernel.spatial_select_prepared,
-                        *src,
+                        src.pairs,
+                        src.geometry,
+                        src.coeff,
+                        src.status,
+                        src.capacity,
+                        src.ns,
+                        src.stride,
+                        src.gamma,
                         chords,
                         self.live_count,
                         i32(capacity),

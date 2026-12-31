@@ -55,28 +55,17 @@ _modules = {
     "ContactModel": ".interactions.contact",
     "STFLIPSettings": ".domains.fluid.stflip",
     **dict.fromkeys(
-        (
-            "MPMSettings",
-            "MPMMaterial",
-            "MPMSand",
-            "MPMSnow",
-            "MPMClay",
-            "MPMPaper",
-            "MPMRod",
-        ),
+        ("MPMSettings", "MPMMaterial", "MPMSand", "MPMSnow", "MPMClay", "MPMPaper", "MPMRod"),
         ".domains.mpm.particles",
     ),
     "Topology": ".api.topology",
     **dict.fromkeys(("ContactSettings", "Model"), ".api.model"),
     **dict.fromkeys(
-        ("AffineMaterial", "ShellMaterial", "SolidMaterial", "Plasticity"),
-        ".api.materials",
+        ("AffineMaterial", "ShellMaterial", "SolidMaterial", "Plasticity"), ".api.materials"
     ),
     **dict.fromkeys(("RodMaterial", "FibericFEM"), ".api.fiberic_fem"),
     "CosseratMaterial": ".core.layout.cosserat",
-    **dict.fromkeys(
-        ("Simulation", "SimulationCfg", "SolverSettings", "World"), ".api.simulation"
-    ),
+    **dict.fromkeys(("Simulation", "SimulationCfg", "SolverSettings", "World"), ".api.simulation"),
     **dict.fromkeys(
         (
             "ClothCfg",

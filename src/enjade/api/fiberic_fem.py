@@ -38,9 +38,7 @@ class FibericFEM(ShellMaterial):
 
     def __post_init__(self):
         super().__post_init__()
-        if not all(
-            np.isfinite(k) and k >= 0 for k in (self.longitudinal, self.transverse)
-        ):
+        if not all(np.isfinite(k) and k >= 0 for k in (self.longitudinal, self.transverse)):
             raise ValueError("Fiber moduli must be finite and nonnegative")
 
     def box(
@@ -55,11 +53,7 @@ class FibericFEM(ShellMaterial):
         """Return a ClothCfg for a welded carton, open at +Z by default."""
         size = np.asarray(size, dtype=float)
         origin = np.asarray(origin, dtype=float)
-        if (
-            size.shape != (3,)
-            or not np.all(np.isfinite(size) & (size > 0))
-            or origin.shape != (3,)
-        ):
+        if size.shape != (3,) or not np.all(np.isfinite(size) & (size > 0)) or origin.shape != (3,):
             raise ValueError("Expected positive xyz size and xyz origin")
         setting_value(divisions, int, "Expected positive subdivisions")
         if divisions < 1:
@@ -80,9 +74,7 @@ class FibericFEM(ShellMaterial):
                 warp.append(0 if normal == 2 else 2)
         # Weld seams in first-appearance order so pins and score IDs stay stable.
         keys = np.concatenate(panels).reshape(-1, 3)
-        _, first, index = np.unique(
-            keys, axis=0, return_index=True, return_inverse=True
-        )
+        _, first, index = np.unique(keys, axis=0, return_index=True, return_inverse=True)
         order = first.argsort()
         vertices = origin + keys[first[order]] * (size / n)
         quads = order.argsort()[index.reshape(-1, 4)]
@@ -114,12 +106,9 @@ class RodMaterial:
 
     def __post_init__(self):
         if not all(
-            np.isfinite(k) and k > 0
-            for k in (self.radius, self.young, self.shear, self.density)
+            np.isfinite(k) and k > 0 for k in (self.radius, self.young, self.shear, self.density)
         ):
-            raise ValueError(
-                "Rod radius, density and moduli must be finite and positive"
-            )
+            raise ValueError("Rod radius, density and moduli must be finite and positive")
         if self.young < 2 * self.shear:
             raise ValueError("The rod matrix requires young >= 2 * shear")
 

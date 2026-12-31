@@ -12,10 +12,7 @@ class BodyChunksSpec(KernelSpec):
 
     def validate(self) -> None:
         assert type(self.analytic) is bool and type(self.body_dofs) is int
-        assert (
-            self.analytic,
-            self.body_dofs,
-        ) in ((False, 6), (True, 6), (False, 12), (True, 12))
+        assert (self.analytic, self.body_dofs) in ((False, 6), (True, 6), (False, 12), (True, 12))
 
 
 @dataclass(frozen=True)
@@ -34,10 +31,7 @@ class BodyPointsSpec(KernelSpec):
 
     def validate(self) -> None:
         assert type(self.phase) is int and type(self.body_dofs) is int
-        assert (
-            self.phase,
-            self.body_dofs,
-        ) in ((0, 6), (2, 6), (0, 12), (2, 12))
+        assert (self.phase, self.body_dofs) in ((0, 6), (2, 6), (0, 12), (2, 12))
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,91 @@
+"""Affine body load for refinement."""
+
+from cutlass.cute import Float32
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, aot_kernel
+from kCuteDSL.core import CuteKernel, GMemRead, GMemWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, I32, CuteStreamLike, CuteTensorLike
+
+from enjade.backend.device.spec import DYNAMIC_1D, DYNAMIC_3D, DYNAMIC_4D, ROW_MAJOR
+from enjade.solver.refinement_ops.spec import RefinementSpec
+
+
+@aot_kernel("refinement_body_load")
+class BodyLoadKernel(CuteKernel[RefinementSpec]):
+    default_spec = RefinementSpec
+
+    aot_name = "refinement_body_load"
+
+    def launch_config(self, n: int, worlds: int) -> LaunchConfig:
+        assert n > 0 and worlds > 0
+        return LaunchConfig(grid=(n, worlds, 1), block=(32, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        pose: Read("float32", DYNAMIC_3D),
+        target: Read("float32", DYNAMIC_3D),
+        params: Read("float32", DYNAMIC_3D),
+        basis: Read("float32", DYNAMIC_4D),
+        mode: Read("int32", DYNAMIC_1D),
+        rhs: Write("float32", DYNAMIC_3D),
+        inv_dt2: Float32,
+        stream: CuteStreamLike,
+    ) -> None:
+        n = cute.size(pose, mode=[1])
+        self.kernel(*operands).launch(
+            grid=(n, cute.size(pose, mode=[0]), 1), block=(32, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        pose: GMemRead[F32],
+        target: GMemRead[F32],
+        params: GMemRead[F32],
+        basis: GMemRead[F32],
+        mode: GMemRead[I32],
+        rhs: GMemWrite[F32],
+        inv_dt2: Float32,
+    ) -> None:
+        body, w, _ = cute.arch.block_idx()
+        col = cute.arch.thread_idx()[0]
+        if col < 12 and mode.load(body) == 0:
+            load = cutlass.Float64(0)
+            trace = (
+                params.load((w, body, 1)) + params.load((w, body, 5)) + params.load((w, body, 9))
+            )
+            for i in cutlass.range_constexpr(3):
+                load -= (
+                    cutlass.Float64(basis.load((w, body, i, col)))
+                    * params.load((w, body, 0))
+                    * inv_dt2
+                    * (pose.load((w, body, i)) - target.load((w, body, i)))
+                )
+                for j in cutlass.range_constexpr(3):
+                    f = cutlass.Float64(0)
+                    for k in cutlass.range_constexpr(3):
+                        moment = 0.5 * trace * cutlass.Float32(j == k) - params.load(
+                            (w, body, 1 + 3 * j + k)
+                        )
+                        f -= (
+                            cutlass.Float64(moment)
+                            * inv_dt2
+                            * (
+                                pose.load((w, body, 3 + 3 * k + i))
+                                - target.load((w, body, 3 + 3 * k + i))
+                            )
+                        )
+                        gram = cutlass.Float32(-cutlass.Float32(j == k))
+                        for h in cutlass.range_constexpr(3):
+                            gram += pose.load((w, body, 3 + 3 * j + h)) * pose.load(
+                                (w, body, 3 + 3 * k + h)
+                            )
+                        f -= (
+                            4.0
+                            * cutlass.Float64(params.load((w, body, 10)))
+                            * pose.load((w, body, 3 + 3 * k + i))
+                            * gram
+                        )
+                    load += cutlass.Float64(basis.load((w, body, 3 + 3 * j + i, col))) * f
+            rhs.store(cutlass.Float32(load), (w, body, col))

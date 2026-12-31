@@ -44,9 +44,7 @@ def interpolate_boundary(
             fill += w * volume
             for k in cutlass.range_constexpr(3):
                 result[k] += (
-                    volume
-                    * (w + shape(r, c ^ (4 >> k)))
-                    * (1.0 if (c & (4 >> k)) == 0 else -1.0)
+                    volume * (w + shape(r, c ^ (4 >> k))) * (1.0 if (c & (4 >> k)) == 0 else -1.0)
                 )
     return cutlass.Float32(mass), cutlass.Float32(fill)
 
@@ -54,11 +52,7 @@ def interpolate_boundary(
 @common_kernel
 @cute.jit
 def section_distance(
-    q: CuteTensorLike,
-    info: CuteTensorLike,
-    mass: Float32,
-    h: Float32,
-    normal: LocalTensor,
+    q: CuteTensorLike, info: CuteTensorLike, mass: Float32, h: Float32, normal: LocalTensor
 ) -> Float32:
     d, axis = local_arrays(2)
     for k in cutlass.range_constexpr(3):

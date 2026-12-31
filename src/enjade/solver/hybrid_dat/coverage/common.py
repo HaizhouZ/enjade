@@ -29,9 +29,9 @@ def affine_sweep(
         for j in cutlass.range_constexpr(3):
             entry = cutlass.Float32(0)
             for k in cutlass.range_constexpr(3):
-                entry += state.pose.load(
-                    (world, body, 3 + 3 * i + k)
-                ) * state.pose.load((world, body, 3 + 3 * j + k))
+                entry += state.pose.load((world, body, 3 + 3 * i + k)) * state.pose.load(
+                    (world, body, 3 + 3 * j + k)
+                )
             row += abs(entry)
             delta = state.motion.load((world, body, 3 + 3 * i + j))
             motion2 += delta * delta
@@ -46,9 +46,7 @@ def proxy_motion(
 ) -> float | Float:
     # local_pair_radius adds the rest extent. Include any expansion of
     # the offset from the proxy to the shape under the affine map.
-    return length + max(0.0, stretch - 1.0) * vertex_extent(
-        GMemRead(I, alignment_bytes=4), vertex
-    )
+    return length + max(0.0, stretch - 1.0) * vertex_extent(GMemRead(I, alignment_bytes=4), vertex)
 
 
 @common_kernel
@@ -81,19 +79,14 @@ def publish_coverage(
     arg_data_counts_extent1: int | Integer,
 ) -> None:
     if tid < 14 and forced != 0:
-        arg_data_saved_settings.store(
-            arg_integration_settings.load((world, tid)), (world, tid)
-        )
+        arg_data_saved_settings.store(arg_integration_settings.load((world, tid)), (world, tid))
     if tid == 0:
         if cutlass.const_expr(arg_data_rebuild_stats is not None):
-            assert (
-                arg_data_query_sizes is not None and arg_data_rebuild_stats is not None
-            )
+            assert arg_data_query_sizes is not None and arg_data_rebuild_stats is not None
             if any_changed == 0:
                 arg_data_query_sizes.store(0, world)
             arg_data_rebuild_stats.store(
-                arg_data_rebuild_stats.load((world, any_changed)) + 1,
-                (world, any_changed),
+                arg_data_rebuild_stats.load((world, any_changed)) + 1, (world, any_changed)
             )
             if cutlass.const_expr(segments):
                 arg_data_control.store(force, (world, 6))
@@ -116,8 +109,7 @@ def publish_coverage(
         arg_data_control.store(forced, (world, 5))
         if any_changed != 0:
             arg_data_control.store(
-                0 if forced != 0 else cutlass.Int32(arg_data_control.load((world, 1))),
-                (world, 4),
+                0 if forced != 0 else cutlass.Int32(arg_data_control.load((world, 1))), (world, 4)
             )
             arg_data_control.store(0, (world, 1))
             arg_data_control.store(1, (world, 2))
@@ -129,15 +121,12 @@ def publish_coverage(
         for bucket in cutlass.range(tid, 1024, cute.arch.block_dim()[0]):
             dirty = cutlass.Int32(0)
             for v in cutlass.range(
-                cute.ceil_div(bucket * vertices, 1024),
-                cute.ceil_div((bucket + 1) * vertices, 1024),
+                cute.ceil_div(bucket * vertices, 1024), cute.ceil_div((bucket + 1) * vertices, 1024)
             ):
                 dirty |= arg_data_vertex_dirty.load((world, v))
             bits = cutlass.Uint32(cute.arch.vote_ballot_sync(dirty != 0))
             if tid % 32 == 0:
-                arg_data_DependencyMask.store(
-                    cutlass.Int32(bits), (world, bucket // 32)
-                )
+                arg_data_DependencyMask.store(cutlass.Int32(bits), (world, bucket // 32))
         for g in cutlass.range(tid, arg_data_counts_extent1, cute.arch.block_dim()[0]):
             arg_data_Counts.store(0, (world, g))
     if tid == 0 and prepared != 0:

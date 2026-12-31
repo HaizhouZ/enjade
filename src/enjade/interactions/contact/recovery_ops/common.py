@@ -35,10 +35,7 @@ def point_step(
         assert body_mode is not None and body_trial is not None
         body = cutlass.Int32(
             integers.load(
-                (
-                    world,
-                    cutlass.Int32(integers.load((world, Field.vertex_body))) + vertex,
-                )
+                (world, cutlass.Int32(integers.load((world, Field.vertex_body))) + vertex)
             )
         )
         if cutlass.Int32(body_mode.load(body)) == 0:
@@ -46,9 +43,7 @@ def point_step(
                 assert body_basis is not None
                 for k in cutlass.range_constexpr(3):
                     for j in cutlass.range_constexpr(12):
-                        coefficient = affine_point_jacobian(
-                            body_basis, world, body, material, k, j
-                        )
+                        coefficient = affine_point_jacobian(body_basis, world, body, material, k, j)
                         out[k] += coefficient * displacement.load(
                             (soft + 4 * body + j // 3, j % 3, world)
                         )
@@ -57,12 +52,8 @@ def point_step(
                     a, b = (k + 1) % 3, (k + 2) % 3
                     out[k] = (
                         cutlass.Float32(displacement.load((soft + 2 * body, k, world)))
-                        + cutlass.Float32(
-                            displacement.load((soft + 2 * body + 1, a, world))
-                        )
+                        + cutlass.Float32(displacement.load((soft + 2 * body + 1, a, world)))
                         * (point[b] - body_trial.load((world, body, b)))
-                        - cutlass.Float32(
-                            displacement.load((soft + 2 * body + 1, b, world))
-                        )
+                        - cutlass.Float32(displacement.load((soft + 2 * body + 1, b, world)))
                         * (point[a] - body_trial.load((world, body, a)))
                     )

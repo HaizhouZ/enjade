@@ -115,9 +115,7 @@ def bind[DatT: SpatialDAT](
             or jacobi_sweeps
             or joint_solver != "maximal_jacobi"
         ):
-            raise ValueError(
-                "Local grid DAT does not support analytic or joint LP comparisons"
-            )
+            raise ValueError("Local grid DAT does not support analytic or joint LP comparisons")
         if solver.grid_limits.spatial:
             from enjade.solver.hybrid_dat.grid import bind_mixed_dat
 
@@ -143,9 +141,7 @@ def bind[DatT: SpatialDAT](
         if joint_solver == "primal_simplex_jacobi":
             raise ValueError("Primal joint baseline requires mesh contacts")
         if coordinates != "unit" or final_ubt or jacobi_sweeps:
-            raise ValueError(
-                "Analytic Hybrid DAT supports unit weights and dat_max_passes"
-            )
+            raise ValueError("Analytic Hybrid DAT supports unit weights and dat_max_passes")
         return _bind_analytic(
             solver, model, joint_solver, scalar_final, record_stats, motion_bounds
         )
@@ -154,8 +150,7 @@ def bind[DatT: SpatialDAT](
     if scalar_final:
         raise ValueError("Scalar final LP requires analytic contacts")
     if model.soft_vertex_count and (
-        not solver.point_publish
-        or (solver.joint_acceptance is not None and not solver.point_calls)
+        not solver.point_publish or (solver.joint_acceptance is not None and not solver.point_calls)
     ):
         raise ValueError("Hybrid DAT requires point projection")
     tables = joint_tables(model.joints)
@@ -217,22 +212,16 @@ def bind[DatT: SpatialDAT](
                 local_upper_bound_pass=False,
             )
         if dual.rod is not None:
-            result.update(
-                section_projection=True, grid_preclip=dual.preclip is not None
-            )
+            result.update(section_projection=True, grid_preclip=dual.preclip is not None)
         if model.mpm is not None:
             result["dat_solver"] = "local grid DAT, final spatial dual"
         if record_stats:
             result["final_direct_passes"] = direct_passes(dual.admission)
-            with allow_host_comm(
-                reason="Collect requested HybridDAT admission and row statistics"
-            ):
+            with allow_host_comm(reason="Collect requested HybridDAT admission and row statistics"):
                 result["final_dual"] = dual.admission.stats.numpy().tolist()
                 state = dual.admission.admission_state.numpy()
             result["final_route"] = Admission(int(state[0])).name
-            with allow_host_comm(
-                reason="Collect requested HybridDAT admission and row statistics"
-            ):
+            with allow_host_comm(reason="Collect requested HybridDAT admission and row statistics"):
                 result["final_rows"] = int(dual.row_count.numpy()[0])
                 result["selected_endpoints"] = int(dual.selected_count.numpy()[0])
         return result
@@ -291,18 +280,12 @@ def _bind_analytic[DatT: SpatialDAT](
         from enjade.solver.hybrid_dat.analytic import bind_spatial
 
         tables = joint_tables(model.joints)
-        report = bind_spatial(
-            solver, model, tables, record_stats, motion_bounds=motion_bounds
-        )
+        report = bind_spatial(solver, model, tables, record_stats, motion_bounds=motion_bounds)
         width = _bind_intermediate(solver, tables, joint_solver)
 
         def analytic_report() -> DATReport:
             result = report()
-            return {
-                **result,
-                "hybrid_joint_solver": joint_solver,
-                "joint_columns": width,
-            }
+            return {**result, "hybrid_joint_solver": joint_solver, "joint_columns": width}
 
         return analytic_report
     if motion_bounds and not j.round_pairs:
@@ -410,16 +393,12 @@ def _bind_analytic[DatT: SpatialDAT](
             "final_columns": n + ns,
         }
         if j.candidate_rows:
-            result["final_motion"] = (
-                "body_and_point_fraction" if ns else "body_fraction"
-            )
+            result["final_motion"] = "body_and_point_fraction" if ns else "body_fraction"
         if j.round_pairs:
             result["primitive_pair_rows"] = True
             result["final_motion"] = "body_fraction"
         if record_stats:
-            with allow_host_comm(
-                reason="Collect requested HybridDAT admission and row statistics"
-            ):
+            with allow_host_comm(reason="Collect requested HybridDAT admission and row statistics"):
                 result.update(
                     final_rows=int(j.Rows.numpy()[0]),
                     final_dual=device.stats.numpy().tolist(),

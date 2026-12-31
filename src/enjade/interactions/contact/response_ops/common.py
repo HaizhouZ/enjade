@@ -8,32 +8,20 @@ from kCuteDSL.types import F32, I32, CuteTensorLike
 
 from enjade.backend.views.common import local_arrays
 from enjade.core.fields.spec import Field
-from enjade.core.geometry.distance.common import (
-    primitive_ids,
-    primitive_pair,
-    vertex_shape,
-)
-from enjade.core.geometry.features.common import (
-    feature_ids,
-    geometry_support,
-    reduce_key,
-)
+from enjade.core.geometry.distance.common import primitive_ids, primitive_pair, vertex_shape
+from enjade.core.geometry.features.common import feature_ids, geometry_support, reduce_key
 from enjade.core.geometry.features.components import ContactGeometryData
 from enjade.core.geometry.queries.common import prepare_mesh, primitive_distance
 from enjade.core.geometry.simplex.common import pair_geometry
 from enjade.interactions.contact.response_ops.components import CarrierAtomics
-from enjade.interactions.contact.response_ops.spec import (
-    ResponseGeometrySpec,
-    RoundHistorySpec,
-)
+from enjade.interactions.contact.response_ops.spec import ResponseGeometrySpec, RoundHistorySpec
 
 
 @common_kernel
 @cute.jit
 def key_hash(a: int | Integer, b: int | Integer, size: int | Integer) -> Int32:
     value = cutlass.Uint32(
-        cutlass.Uint32(a) * cutlass.Uint32(73856093)
-        ^ cutlass.Uint32(b) * cutlass.Uint32(19349663)
+        cutlass.Uint32(a) * cutlass.Uint32(73856093) ^ cutlass.Uint32(b) * cutlass.Uint32(19349663)
     )
     value = value ^ (value >> 16)
     value *= cutlass.Uint32(2246822507)
@@ -71,9 +59,7 @@ def stage_active_response(
         assert support_given is not None
         support[0], support[1] = support_given[0], support_given[1]
     empty = (cutlass.Int64(-1)).bitcast(cutlass.Uint64)
-    token = cutlass.Uint64(cutlass.Uint32(key[0])) | (
-        cutlass.Uint64(cutlass.Uint32(key[1])) << 32
-    )
+    token = cutlass.Uint64(cutlass.Uint32(key[0])) | (cutlass.Uint64(cutlass.Uint32(key[1])) << 32)
     index = key_hash(key[0], key[1], capacity)
     found = cutlass.Boolean(False)
     inserted = cutlass.Boolean(False)
@@ -103,34 +89,26 @@ def stage_active_response(
                     history_keys.load((world, 0, current)),
                     history_keys.load((world, 1, current)),
                 )
-                ua, ub = (
-                    history_keys.load((world, 0, own)),
-                    history_keys.load((world, 1, own)),
-                )
+                ua, ub = (history_keys.load((world, 0, own)), history_keys.load((world, 1, own)))
                 old_same = ka == key[0] and kb == key[1]
                 own_same = ua == key[0] and ub == key[1]
                 oa = history_data.load((world, 3, current)).bitcast(cutlass.Int32)
                 ob = history_data.load((world, 4, current)).bitcast(cutlass.Int32)
                 sa, sb = support[0], support[1]
                 earlier_key = ua < ka or (ua == ka and ub < kb)
-                before = sa < oa or (
-                    sa == oa and (sb < ob or (sb == ob and earlier_key))
-                )
+                before = sa < oa or (sa == oa and (sb < ob or (sb == ob and earlier_key)))
                 if (own_same and not old_same) or (own_same == old_same and before):
                     observed = atomics.claim_slot(
-                        world,
-                        2 * capacity + index,
-                        cutlass.Int32(current),
-                        cutlass.Int32(own),
+                        world, 2 * capacity + index, cutlass.Int32(current), cutlass.Int32(own)
                     )
                     done = observed == current
                     current = observed
                 else:
                     done = True
         else:
-            support_token = (
-                cutlass.Uint64(cutlass.Uint32(support[0])) << 32
-            ) | cutlass.Uint64(cutlass.Uint32(support[1]))
+            support_token = (cutlass.Uint64(cutlass.Uint32(support[0])) << 32) | cutlass.Uint64(
+                cutlass.Uint32(support[1])
+            )
             atomics.min_support(world, index, support_token)
         if inserted:
             output = atomics.reserve(world, 4 * capacity)
@@ -172,9 +150,7 @@ def contact_radius(
     for corner in cutlass.range_constexpr(4):
         vertex = ids[corner]
         if vertex >= 0:
-            radius += abs(weights[corner]) * cutlass.Float32(
-                scalars.load((world, base + vertex))
-            )
+            radius += abs(weights[corner]) * cutlass.Float32(scalars.load((world, base + vertex)))
     return radius
 
 
@@ -297,12 +273,8 @@ def resolve_mesh_pair(
     pair_geometry(kind, x, weights, normal, distance)
     reduce_key(world, key, ids, weights, source_integers=integers)
     meta = integers.load((world, Field.contact_features))
-    if key[0] < integers.load((world, meta)) and key[1] < integers.load(
-        (world, meta + 1)
-    ):
-        point_feature_geometry(
-            world, key, ids, weights, normal, distance, integers, positions
-        )
+    if key[0] < integers.load((world, meta)) and key[1] < integers.load((world, meta + 1)):
+        point_feature_geometry(world, key, ids, weights, normal, distance, integers, positions)
     else:
         magnitude = cute.math.sqrt(
             normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]
@@ -345,14 +317,8 @@ def emit_pair_geometry(
     (normal,) = local_arrays(1)
     (distance,) = local_arrays(1, (1,))
     (status,) = local_arrays(1, (1,), cutlass.Int32)
-    points = (
-        cute.make_rmem_tensor(cute.make_layout((4, 3)), cutlass.Float32)
-        if primitive
-        else None
-    )
-    pair = ContactGeometryData(
-        ids, weights, normal, points, distance, status, physical_key
-    )
+    points = cute.make_rmem_tensor(cute.make_layout((4, 3)), cutlass.Float32) if primitive else None
+    pair = ContactGeometryData(ids, weights, normal, points, distance, status, physical_key)
     valid = cutlass.Boolean(True)
     if cutlass.const_expr(primitive):
         primitive_ids(I, left, right, ids)
@@ -389,25 +355,14 @@ def emit_pair_geometry(
         if valid:
             meta = I.load(Field.contact_features)
             physical_key[0] = ids[0] if kind == 0 else I.load(meta) + left
-            physical_key[1] = (
-                I.load(meta + 1) + right if kind == 0 else I.load(meta) + right
-            )
+            physical_key[1] = I.load(meta + 1) + right if kind == 0 else I.load(meta) + right
             resolve_mesh_pair(
-                world,
-                kind,
-                x,
-                physical_key,
-                ids,
-                weights,
-                normal,
-                distance,
-                integers,
-                positions,
+                world, kind, x, physical_key, ids, weights, normal, distance, integers, positions
             )
     if valid:
-        distance_active = distance[0] <= settings.load((world, 1)) and distance[
-            0
-        ] > 1e-12 * F.load(I.load(Field.length_scale))
+        distance_active = distance[0] <= settings.load((world, 1)) and distance[0] > 1e-12 * F.load(
+            I.load(Field.length_scale)
+        )
         if distance_active:
             stage_response(
                 kind,
@@ -464,9 +419,7 @@ def emit_pair(
     shape = cutlass.Boolean(False)
     if analytic and kind == 0:
         sa = vertex_shape(I, left)
-        sb = vertex_shape(
-            I, I.load(cutlass.Int32(I.load(Field.surface_tri_indices)) + 3 * right)
-        )
+        sb = vertex_shape(I, I.load(cutlass.Int32(I.load(Field.surface_tri_indices)) + 3 * right))
         shape = sa >= 0 or sb >= 0
     if analytic and shape:
         (pair,) = local_arrays(1, (2,), cutlass.Int32)
@@ -549,9 +502,7 @@ def mesh_geometry(
     face = cutlass.Int32(integers.load((world, meta + 1)))
     feature_ids(world, key[0], key[1], ids, source_integers=integers)
     if key[0] < edge and key[1] < face:
-        point_feature_geometry(
-            world, key, ids, weights, normal, distance, integers, positions
-        )
+        point_feature_geometry(world, key, ids, weights, normal, distance, integers, positions)
     else:
         x = cute.make_rmem_tensor(cute.make_layout((4, 3)), cutlass.Float32)
         for h in cutlass.range_constexpr(4):
@@ -612,11 +563,7 @@ def persistent_contact(
     (normal,) = local_arrays(1)
     (distance,) = local_arrays(1, (1,))
     (status,) = local_arrays(1, (1,), cutlass.Int32)
-    points = (
-        cute.make_rmem_tensor(cute.make_layout((4, 3)), cutlass.Float32)
-        if primitive
-        else None
-    )
+    points = cute.make_rmem_tensor(cute.make_layout((4, 3)), cutlass.Float32) if primitive else None
     pair = ContactGeometryData(ids, weights, normal, points, distance, status, key)
     status[0] = 1
     meta = cutlass.Int32(I.load(Field.contact_features))
@@ -727,14 +674,9 @@ def persistent_rows(
     block, world, _ = cute.arch.block_idx()
     shape = integers.load((world, integers.load((world, Field.contact_features)) + 2))
     for row in cutlass.range(
-        block * 128 + cute.arch.thread_idx()[0],
-        history_control.load((world, 1)),
-        jobs * 128,
+        block * 128 + cute.arch.thread_idx()[0], history_control.load((world, 1)), jobs * 128
     ):
-        if (
-            analytic
-            and history_keys.load((world, 0, previous.load((world, row)))) >= shape
-        ):
+        if analytic and history_keys.load((world, 0, previous.load((world, row)))) >= shape:
             persistent_contact(
                 world,
                 row,

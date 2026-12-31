@@ -33,11 +33,7 @@ def clear_contact_slot(
         )
     if v == local_n:
         arg_integration_integers.store(
-            0,
-            (
-                w,
-                arg_integration_integers.load((0, Field.contact_offsets)) + local_n,
-            ),
+            0, (w, arg_integration_integers.load((0, Field.contact_offsets)) + local_n)
         )
     if v == 0:
         arg_integration_integers.store(0, (w, Field.candidate_count))
@@ -48,9 +44,7 @@ def clear_contact_slot(
         if cutlass.Int32(arg_plane_data_counts.load(w)) > local_capacity:
             flags.set(w, cutlass.Int32(1))
         if cutlass.Int32(arg_history_control.load((w, 0))) < 2147483647:
-            arg_history_control.store(
-                cutlass.Int32(arg_history_control.load((w, 0))) + 1, (w, 0)
-            )
+            arg_history_control.store(cutlass.Int32(arg_history_control.load((w, 0))) + 1, (w, 0))
         else:
             flags.set(w, cutlass.Int32(2))
         arg_history_control.store(0, (w, 1))

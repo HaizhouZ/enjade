@@ -4,22 +4,13 @@ from dataclasses import dataclass
 
 from cutlass.cute import Float32, Int32, Integer, Pointer
 from kCuteDSL.contracts import ContractBase
-from kCuteDSL.core import (
-    GMemRead,
-    GMemReadWrite,
-    GMemWrite,
-    KernelComponent,
-    KernelSpec,
-)
+from kCuteDSL.core import GMemRead, GMemReadWrite, GMemWrite, KernelComponent, KernelSpec
 from kCuteDSL.dsl import cute
 from kCuteDSL.dsl import cutlass as c
 from kCuteDSL.types import F32, I32, CuteTensorLike
 
 from enjade.backend.views.common import local_arrays
-from enjade.execution.scheduler.broadphase.spec import (
-    BuildSpec,
-    TileSpec,
-)
+from enjade.execution.scheduler.broadphase.spec import BuildSpec, TileSpec
 
 
 @dataclass(frozen=True)
@@ -72,9 +63,7 @@ class BucketWriter(KernelComponent[BuildSpec]):
     def __getitem__(self, index: int | Integer) -> Int32:
         return cute.arch.atomic_add(self._base + index, c.Int32(1))
 
-    def __setitem__(
-        self, index: int | Integer | tuple[Int32, Int32], value: int | Integer
-    ) -> None:
+    def __setitem__(self, index: int | Integer | tuple[Int32, Int32], value: int | Integer) -> None:
         if isinstance(index, tuple):
             offset, slot = index
             address = cute.recast_ptr(self._base + offset, dtype=c.Uint16) + slot
@@ -96,9 +85,7 @@ class BucketReader[S: KernelSpec](KernelComponent[S]):
         if isinstance(index, tuple):
             if len(index) == 1:
                 (record,) = local_arrays(1, (8,), c.Int32)
-                src = cute.make_tensor(
-                    (self._base + index[0]).align(16), cute.make_layout(8)
-                )
+                src = cute.make_tensor((self._base + index[0]).align(16), cute.make_layout(8))
                 cute.autovec_copy(src, record)
                 return record
             offset, slot = index

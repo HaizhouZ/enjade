@@ -17,11 +17,7 @@ class JointDriveSpec(KernelSpec):
             and type(self.sampled) is bool
             and type(self.body_dofs) is int
         )
-        assert (
-            self.gravity_compensation,
-            self.sampled,
-            self.body_dofs,
-        ) in (
+        assert (self.gravity_compensation, self.sampled, self.body_dofs) in (
             (False, False, 6),
             (False, True, 6),
             (True, False, 6),
@@ -38,10 +34,7 @@ class RecordedDriveIoSpec(KernelSpec):
 
     def validate(self) -> None:
         assert type(self.gravity_compensation) is bool and type(self.body_dofs) is int
-        assert (
-            self.gravity_compensation,
-            self.body_dofs,
-        ) in ((False, 6), (True, 6), (True, 12))
+        assert (self.gravity_compensation, self.body_dofs) in ((False, 6), (True, 6), (True, 12))
 
 
 @dataclass(frozen=True)

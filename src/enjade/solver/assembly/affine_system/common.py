@@ -11,11 +11,7 @@ from enjade.solver.assembly.affine_system.components import AffineDiagnostic
 @common_kernel
 @cute.jit
 def contact_partial(
-    ranges: GMemRead[I32],
-    partial: GMemRead[F32],
-    owner: Int32,
-    world: Int32,
-    channel: Int32,
+    ranges: GMemRead[I32], partial: GMemRead[F32], owner: Int32, world: Int32, channel: Int32
 ) -> Float32:
     value = cutlass.Float32(0)
     for at in cutlass.range(ranges.load(owner), ranges.load(owner + 1)):

@@ -54,9 +54,7 @@ def membrane_geometry(x: CuteTensorLike, p: CuteTensorLike, geometry: CuteTensor
     geometry[6, 0] = aa
     geometry[6, 1] = bb
     geometry[6, 2] = ab
-    normal = cute.make_rmem_tensor(
-        cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32
-    )
+    normal = cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
     for k in cutlass.range_constexpr(3):
         product = cutlass.Float32(
             cute.math.mul(
@@ -100,12 +98,7 @@ def membrane_geometry(x: CuteTensorLike, p: CuteTensorLike, geometry: CuteTensor
 @common_kernel
 @cute.jit
 def nh_sigma_objective(
-    p0: Float32,
-    p1: Float32,
-    s0: Float32,
-    s1: Float32,
-    ratio: Float32,
-    value: CuteTensorLike,
+    p0: Float32, p1: Float32, s0: Float32, s1: Float32, ratio: Float32, value: CuteTensorLike
 ):
     p0d, p1d = (cutlass.Float64(p0), cutlass.Float64(p1))
     s0d, s1d = (cutlass.Float64(s0), cutlass.Float64(s1))
@@ -133,12 +126,8 @@ def nh_sigma_projection(sigma: CuteTensorLike, ratio: Float32, result: CuteTenso
     done = cutlass.Boolean(False)
     iterations = cutlass.Int32(0)
     relative = cutlass.Float32(float("inf"))
-    current = cute.make_rmem_tensor(
-        cute.make_ordered_layout((1,), order=(0,)), cutlass.Float64
-    )
-    candidate = cute.make_rmem_tensor(
-        cute.make_ordered_layout((1,), order=(0,)), cutlass.Float64
-    )
+    current = cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Float64)
+    candidate = cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Float64)
     for _iteration in cutlass.range(50):
         if not done:
             log_j = cute.math.log(p0) + cute.math.log(p1)
@@ -211,15 +200,9 @@ def nh_membrane_projection(
         area2 += normal * normal
     angle = 0.5 * cute.math.atan2(2.0 * ab, aa - bb)
     cosine, sine = (cute.math.cos(angle), cute.math.sin(angle))
-    frame = cute.make_rmem_tensor(
-        cute.make_ordered_layout((2, 3), order=(1, 0)), cutlass.Float32
-    )
-    sigma = cute.make_rmem_tensor(
-        cute.make_ordered_layout((2,), order=(0,)), cutlass.Float32
-    )
-    local = cute.make_rmem_tensor(
-        cute.make_ordered_layout((5,), order=(0,)), cutlass.Float32
-    )
+    frame = cute.make_rmem_tensor(cute.make_ordered_layout((2, 3), order=(1, 0)), cutlass.Float32)
+    sigma = cute.make_rmem_tensor(cute.make_ordered_layout((2,), order=(0,)), cutlass.Float32)
+    local = cute.make_rmem_tensor(cute.make_ordered_layout((5,), order=(0,)), cutlass.Float32)
     norm0 = cutlass.Float32(0.0)
     for axis in cutlass.range_constexpr(3):
         frame[0, axis] = cosine * deformation[0, axis] + sine * deformation[1, axis]
@@ -251,20 +234,14 @@ def nh_membrane_projection(
             basis = 2
         norm1 = 0.0
         for axis in cutlass.range_constexpr(3):
-            frame[1, axis] = (
-                cutlass.Float32(axis == basis) - frame[0, basis] * frame[0, axis]
-            )
+            frame[1, axis] = cutlass.Float32(axis == basis) - frame[0, basis] * frame[0, axis]
             norm1 += frame[1, axis] * frame[1, axis]
         for axis in cutlass.range_constexpr(3):
             frame[1, axis] /= cute.math.sqrt(norm1)
     nh_sigma_projection(sigma, ratio, local)
     for axis in cutlass.range_constexpr(3):
-        projected[0, axis] = (
-            local[0] * frame[0, axis] * cosine - local[1] * frame[1, axis] * sine
-        )
-        projected[1, axis] = (
-            local[0] * frame[0, axis] * sine + local[1] * frame[1, axis] * cosine
-        )
+        projected[0, axis] = local[0] * frame[0, axis] * cosine - local[1] * frame[1, axis] * sine
+        projected[1, axis] = local[0] * frame[0, axis] * sine + local[1] * frame[1, axis] * cosine
     diagnostic[0], diagnostic[1] = (local[2], local[4])
 
 
@@ -283,24 +260,16 @@ def membrane_factors(
     positions = cute.make_rmem_tensor(
         cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32
     )
-    rest = cute.make_rmem_tensor(
-        cute.make_ordered_layout((4,), order=(0,)), cutlass.Float32
-    )
+    rest = cute.make_rmem_tensor(cute.make_ordered_layout((4,), order=(0,)), cutlass.Float32)
     coefficients = cute.make_rmem_tensor(
         cute.make_ordered_layout((5,), order=(0,)), cutlass.Float32
     )
-    metric = cute.make_rmem_tensor(
-        cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32
-    )
+    metric = cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
     geometry = cute.make_rmem_tensor(
         cute.make_ordered_layout((8, 3), order=(1, 0)), cutlass.Float32
     )
-    correction = cute.make_rmem_tensor(
-        cute.make_ordered_layout((5,), order=(0,)), cutlass.Float32
-    )
-    packed = cute.make_rmem_tensor(
-        cute.make_ordered_layout((4,), order=(0,)), cutlass.Float32
-    )
+    correction = cute.make_rmem_tensor(cute.make_ordered_layout((5,), order=(0,)), cutlass.Float32)
+    packed = cute.make_rmem_tensor(cute.make_ordered_layout((4,), order=(0,)), cutlass.Float32)
     flags = cutlass.Int32(elements.load((element, 6)))
     prior = cutlass.Int32(elements.load((element, 5)))
     for corner in cutlass.range_constexpr(3):
@@ -339,15 +308,11 @@ def membrane_factors(
             correction,
         )
     measure = elements.load((element, 16)).bitcast(cutlass.Float32)
-    force = cute.make_rmem_tensor(
-        cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32
-    )
+    force = cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
     for corner in cutlass.range_constexpr(3):
         for k in cutlass.range_constexpr(3):
             force[k] = cutlass.Float32(0)
-        ff = cute.make_rmem_tensor(
-            cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32
-        )
+        ff = cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
         mu = cutlass.Float32(coefficients[0])
         damp = cutlass.Float32(coefficients[2])
         if flags & 1 != 0:
@@ -437,28 +402,16 @@ def bending_factors(
     tetrahedral: Boolean,
 ):
     factors_out.store(1.0, 31)
-    x = cute.make_rmem_tensor(
-        cute.make_ordered_layout((4, 3), order=(1, 0)), cutlass.Float32
-    )
-    ids = cute.make_rmem_tensor(
-        cute.make_ordered_layout((4, 1), order=(1, 0)), cutlass.Int32
-    )
-    packet = cute.make_rmem_tensor(
-        cute.make_ordered_layout((4,), order=(0,)), cutlass.Float32
-    )
+    x = cute.make_rmem_tensor(cute.make_ordered_layout((4, 3), order=(1, 0)), cutlass.Float32)
+    ids = cute.make_rmem_tensor(cute.make_ordered_layout((4, 1), order=(1, 0)), cutlass.Int32)
+    packet = cute.make_rmem_tensor(cute.make_ordered_layout((4,), order=(0,)), cutlass.Float32)
     edge, eh, a, b, c, d, n1, n2, cr = local_arrays(9)
     gradient = cute.make_rmem_tensor(
         cute.make_ordered_layout((4, 3), order=(1, 0)), cutlass.Float32
     )
-    theta = cute.make_rmem_tensor(
-        cute.make_ordered_layout((1,), order=(0,)), cutlass.Float32
-    )
-    valid = cute.make_rmem_tensor(
-        cute.make_ordered_layout((1,), order=(0,)), cutlass.Int32
-    )
-    force = cute.make_rmem_tensor(
-        cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32
-    )
+    theta = cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Float32)
+    valid = cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Int32)
+    force = cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
     flags = cutlass.Int32(elements.load((element, 6)))
     if tetrahedral:
         factors_out.store(1.0, 31)
@@ -501,9 +454,7 @@ def bending_factors(
                     n2[k] *= 1.0 / l2
                     factors_out.store(n1[k] * (-le * (1.0 / l1)), k)
                     factors_out.store(n2[k] * (-le * (1.0 / l2)), 3 + k)
-                    factors_out.store(
-                        n1[k] * (db * (1.0 / l1)) + n2[k] * (dc * (1.0 / l2)), 6 + k
-                    )
+                    factors_out.store(n1[k] * (db * (1.0 / l1)) + n2[k] * (dc * (1.0 / l2)), 6 + k)
                     factors_out.store(
                         n1[k] * (-da * (1.0 / l1)) + n2[k] * (-dd * (1.0 / l2)), 9 + k
                     )
@@ -540,9 +491,7 @@ def bending_factors(
         if flags & 1 != 0 and ids[0, 0] >= 0 and (ids[1, 0] >= 0) and (valid[0] != 0):
             stiffness_scale = stiffness * rest_length
             for k in cutlass.range_constexpr(3):
-                force[k] += (
-                    -stiffness_scale * (theta[0] - rest_angle) * gradient[corner, k]
-                )
+                force[k] += -stiffness_scale * (theta[0] - rest_angle) * gradient[corner, k]
             if flags & 2 != 0 and cutlass.Int32(previous_valid) != 0:
                 delta = cutlass.Float32(theta[0] - previous_angle)
                 if delta > 3.141592653589793:
@@ -550,9 +499,7 @@ def bending_factors(
                 elif delta < -3.141592653589793:
                     delta += 6.283185307179586
                 for k in cutlass.range_constexpr(3):
-                    force[k] += (
-                        -damping * rest_length * (delta / dt) * gradient[corner, k]
-                    )
+                    force[k] += -damping * rest_length * (delta / dt) * gradient[corner, k]
         for k in cutlass.range_constexpr(3):
             forces.store(force[k], (corner * 3 + k, element))
 
@@ -576,9 +523,7 @@ def tetrahedron_factors(
     lam = cutlass.Float32(scalars.load((0, properties + 1)))
     damping = cutlass.Float32(scalars.load((0, properties + 2)))
     active = mu > 0 or lam > 0
-    rest = cute.make_rmem_tensor(
-        cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32
-    )
+    rest = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
     deformation = cute.make_rmem_tensor(
         cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32
     )
@@ -588,12 +533,8 @@ def tetrahedron_factors(
     cofactor = cute.make_rmem_tensor(
         cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32
     )
-    rates = cute.make_rmem_tensor(
-        cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32
-    )
-    vertices = cute.make_rmem_tensor(
-        cute.make_ordered_layout((4,), order=(0,)), cutlass.Int32
-    )
+    rates = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
+    vertices = cute.make_rmem_tensor(cute.make_ordered_layout((4,), order=(0,)), cutlass.Int32)
     for corner in cutlass.range_constexpr(4):
         vertices[corner] = cutlass.Int32(elements.load((element, corner)))
     for i in cutlass.range_constexpr(3):
@@ -648,9 +589,7 @@ def tetrahedron_factors(
         jacobian += deformation[axis, 0] * cofactor[axis, 0]
     stress = bulk * (jacobian - 1.0 - mu / signed_floor(bulk, 1e-06))
     for corner in cutlass.range_constexpr(4):
-        shape = cute.make_rmem_tensor(
-            cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32
-        )
+        shape = cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
         for column in cutlass.range_constexpr(3):
             shape[column] = (
                 -(rest[0, column] + rest[1, column] + rest[2, column])
@@ -668,16 +607,9 @@ def tetrahedron_factors(
             if damping > 0:
                 for j in cutlass.range_constexpr(3):
                     for k in cutlass.range_constexpr(j, 3):
-                        gradient = (
-                            deformation[axis, k] * shape[j]
-                            + deformation[axis, j] * shape[k]
-                        )
+                        gradient = deformation[axis, k] * shape[j] + deformation[axis, j] * shape[k]
                         force -= (
-                            volume
-                            * damping
-                            * (1.0 if j == k else 2.0)
-                            * rates[j, k]
-                            * gradient
+                            volume * damping * (1.0 if j == k else 2.0) * rates[j, k] * gradient
                         )
             forces.store(force if active else 0.0, (3 * corner + axis, element))
     for axis in cutlass.range_constexpr(3):
@@ -690,9 +622,7 @@ def tetrahedron_factors(
             factors_out.store(cg, 18 + 3 * axis + column)
     factors_out.store(volume * mu if active else 0.0, 27)
     factors_out.store(volume * bulk if active else 0.0, 28)
-    factors_out.store(
-        2.0 * volume * damping / dt if active and damping > 0 else 0.0, 29
-    )
+    factors_out.store(2.0 * volume * damping / dt if active and damping > 0 else 0.0, 29)
     factors_out.store(2.0, 31)
 
 
@@ -714,19 +644,15 @@ def element_factors(
     element_count: Int32,
 ):
     if element < element_count:
-        dt = cutlass.Float32(
-            scalars.load((0, cutlass.Int32(integers.load((0, Field.dt)))))
-        )
+        dt = cutlass.Float32(scalars.load((0, cutlass.Int32(integers.load((0, Field.dt))))))
         if element < tri_count:
             fibers = None
             if cutlass.const_expr(reinforced):
-                base = cutlass.Int32(
-                    integers.load((0, Field.tri_materials))
-                ) + 5 * cutlass.Int32(elements.load((element, 5)))
+                base = cutlass.Int32(integers.load((0, Field.tri_materials))) + 5 * cutlass.Int32(
+                    elements.load((element, 5))
+                )
                 fibers = (scalars.load((0, base + 3)), scalars.load((0, base + 4)))
-            membrane_factors(
-                factors_out, forces, elements, aligned, prior0, element, dt, fibers
-            )
+            membrane_factors(factors_out, forces, elements, aligned, prior0, element, dt, fibers)
         elif not tetrahedral or elements.load((element, 4)) == 1:
             if cutlass.Uint32(elements.load((element, 6))) & 4:
                 origin = cutlass.Int32(elements.load((element, 0)))
@@ -750,18 +676,9 @@ def element_factors(
                         curvature[k] += weight * current_offset
                         previous[k] += weight * old_offset
                 length = cute.math.sqrt(dot(curvature, curvature))
-                stiffness = cutlass.Uint32(elements.load((element, 11))).bitcast(
-                    cutlass.Float32
-                )
-                damping = (
-                    cutlass.Uint32(elements.load((element, 12))).bitcast(
-                        cutlass.Float32
-                    )
-                    / dt
-                )
-                rest_length = cutlass.Uint32(elements.load((element, 16))).bitcast(
-                    cutlass.Float32
-                )
+                stiffness = cutlass.Uint32(elements.load((element, 11))).bitcast(cutlass.Float32)
+                damping = cutlass.Uint32(elements.load((element, 12))).bitcast(cutlass.Float32) / dt
+                rest_length = cutlass.Uint32(elements.load((element, 16))).bitcast(cutlass.Float32)
                 for k in cutlass.range_constexpr(3):
                     target = cutlass.Uint32(elements.load((element, 13 + k))).bitcast(
                         cutlass.Float32
@@ -773,8 +690,7 @@ def element_factors(
                     )
                     for c in cutlass.range_constexpr(4):
                         forces.store(
-                            cutlass.Float32(factors_out.load(c)) * force,
-                            (3 * c + k, element),
+                            cutlass.Float32(factors_out.load(c)) * force, (3 * c + k, element)
                         )
                 factors_out.store(stiffness + damping, 4)
                 factors_out.store(3.0, 31)
@@ -788,9 +704,7 @@ def element_factors(
                     element,
                     dt,
                     cutlass.Float32(
-                        scalars.load(
-                            (0, cutlass.Int32(integers.load((0, Field.length_scale))))
-                        )
+                        scalars.load((0, cutlass.Int32(integers.load((0, Field.length_scale)))))
                     ),
                     tetrahedral,
                 )

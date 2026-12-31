@@ -64,12 +64,7 @@ class Chain:
 
 def _properties(r: CosseratRod) -> np.ndarray[tuple[int, int], np.dtype[np.float64]]:
     m = r.material
-    law = (
-        *r.stiffness,
-        m.yield_strain or 0,
-        m.yield_curvature or 0,
-        m.yield_twist or 0,
-    )
+    law = (*r.stiffness, m.yield_strain or 0, m.yield_curvature or 0, m.yield_twist or 0)
     return np.column_stack(
         (
             r.mass,
@@ -141,18 +136,11 @@ class RodState:
         _contact: ContactT | None = None,
     ) -> None:
         coupled = bool(
-            contact
-            or ground
-            or mesh is not None
-            or obstacles
-            or mpm is not None
-            or _packed
+            contact or ground or mesh is not None or obstacles or mpm is not None or _packed
         )
         if coupled:
             if sweeps is not None and iterations is not None and sweeps != iterations:
-                raise ValueError(
-                    "Use one outer iteration budget for the coupled system"
-                )
+                raise ValueError("Use one outer iteration budget for the coupled system")
             sweeps = iterations if iterations is not None else sweeps
         elif inner is not None or sweeps is not None:
             raise ValueError("Standalone PCR uses iterations, without a PCG budget")
@@ -198,22 +186,13 @@ class RodState:
         self.props = gpu.tensor(np.vstack([_properties(r) for r in self.rods]))
         if _packed is None and self.k:
             assert _builder is not None
-            self.model = _builder(
-                self, mesh, mpm, obstacles, joints, ground, _planes, _contact
-            )
+            self.model = _builder(self, mesh, mpm, obstacles, joints, ground, _planes, _contact)
         if _compile:
             return
         nodes = gpu.tensor(
-            np.vstack(
-                [
-                    np.column_stack((r.x, r.R.reshape(-1, 9), r.v, r.omega))
-                    for r in self.rods
-                ]
-            )
+            np.vstack([np.column_stack((r.x, r.R.reshape(-1, 9), r.v, r.omega)) for r in self.rods])
         )
-        rest = gpu.tensor(
-            np.vstack([np.vstack((r.rest, np.zeros(6))) for r in self.rods])
-        )
+        rest = gpu.tensor(np.vstack([np.vstack((r.rest, np.zeros(6))) for r in self.rods]))
         self.initial, self.original = nodes, rest
         self.nodes, self.rest = nodes.clone(), rest.clone()
         self.command_buffer = gpu.empty_like(rest)
@@ -248,12 +227,7 @@ class RodState:
         device_status = self.status
         if generation is not None:
             assert status is not None and triangles is not None and vel is not None
-            assert (
-                q is not None
-                and inertia is not None
-                and gravity is not None
-                and rhs is not None
-            )
+            assert q is not None and inertia is not None and gravity is not None and rhs is not None
             device_status = status
             self._generation = ref(generation)
             self._contact_status = status
@@ -412,9 +386,7 @@ class RodState:
     def surface(self) -> npt.NDArray[np.float64]:
         return np.vstack(
             [
-                _surface(
-                    r.x, r.R, ring_coordinates(self.sides, 0.98 * r.material.radius)
-                )
+                _surface(r.x, r.R, ring_coordinates(self.sides, 0.98 * r.material.radius))
                 for r in self.rods
             ]
         )
@@ -424,29 +396,22 @@ class RodState:
         self.check_bindings()
         assert self._generation is not None and self.ring is not None
         span = slice(self.offset, self.offset + self.n * self.k)
-        with allow_host_comm(
-            reason="Reconstruct rod frames for an explicit user ring-state edit"
-        ):
+        with allow_host_comm(reason="Reconstruct rod frames for an explicit user ring-state edit"):
             q, v = (
                 a[span].numpy().astype(float).reshape(self.n, self.k, 3)
                 for a in (positions, velocities)
             )
         # Contact velocities are finite differences of FP32 chords. Preserve
         # the exact section state when editing other vertices in the world.
-        with allow_host_comm(
-            reason="Reconstruct rod frames for an explicit user ring-state edit"
-        ):
+        with allow_host_comm(reason="Reconstruct rod frames for an explicit user ring-state edit"):
             old_q, old_v = (
-                a[: self.n * self.k].numpy().reshape(q.shape)
-                for a in (self._q, self._velocity)
+                a[: self.n * self.k].numpy().reshape(q.shape) for a in (self._q, self._velocity)
             )
         same_q = (old_q == q).all(axis=(1, 2))
         same_v = (old_v == v).all(axis=(1, 2))
         if same_q.all() and same_v.all():
             return
-        with allow_host_comm(
-            reason="Reconstruct rod frames for an explicit user ring-state edit"
-        ):
+        with allow_host_comm(reason="Reconstruct rod frames for an explicit user ring-state edit"):
             ring = self.ring.numpy(expected=np.float64).reshape(q.shape)
         x, velocity = q.mean(1), v.mean(1)
         # Fit the two in-plane directors and complete a proper rotation.
@@ -456,18 +421,13 @@ class RodState:
         axes = u @ vt
         rotation = np.dstack((axes, np.cross(axes[:, :, 0], axes[:, :, 1])))
         lever = ring @ rotation.transpose(0, 2, 1)
-        spin = np.asarray(
-            np.cross(lever, v - velocity[:, None]).sum(1), dtype=np.float64
-        )
+        spin = np.asarray(np.cross(lever, v - velocity[:, None]).sum(1), dtype=np.float64)
         inertia = np.asarray(
-            np.eye(3) * (lever**2).sum((1, 2))[:, None, None]
-            - lever.transpose(0, 2, 1) @ lever,
+            np.eye(3) * (lever**2).sum((1, 2))[:, None, None] - lever.transpose(0, 2, 1) @ lever,
             dtype=np.float64,
         )
         omega = np.linalg.solve(inertia, spin[..., None])[..., 0]
-        if not np.allclose(
-            q, x[:, None] + lever, atol=1e-6, rtol=1e-6
-        ) or not np.allclose(
+        if not np.allclose(q, x[:, None] + lever, atol=1e-6, rtol=1e-6) or not np.allclose(
             v[~same_v],
             (velocity[:, None] + np.cross(omega[:, None], lever))[~same_v],
             atol=1e-6,
@@ -475,9 +435,7 @@ class RodState:
         ):
             raise ValueError("Rod rings require rigid section positions and velocities")
         nodes = np.column_stack((x, rotation.reshape(-1, 9), velocity, omega))
-        with allow_host_comm(
-            reason="Reconstruct rod frames for an explicit user ring-state edit"
-        ):
+        with allow_host_comm(reason="Reconstruct rod frames for an explicit user ring-state edit"):
             previous = self.nodes.numpy()
         nodes[same_q, :12] = previous[same_q, :12]
         nodes[same_v, 12:] = previous[same_v, 12:]
@@ -518,9 +476,7 @@ class RodState:
         )
 
     def motion_samples(self) -> MotionSamples:
-        return MotionSamples(
-            self.nodes[:, :3], self.nodes[:, 12:15], self.initial[:, :3]
-        )
+        return MotionSamples(self.nodes[:, :3], self.nodes[:, 12:15], self.initial[:, :3])
 
     @property
     @ordered
@@ -540,9 +496,7 @@ class RodState:
         with allow_host_comm(reason="Export the requested rod torque commands"):
             return self.command_buffer.numpy()[:, 3:]
 
-    def _section_load(
-        self, commands: gpu.Tensor, props: gpu.Tensor, load: gpu.Tensor
-    ) -> None:
+    def _section_load(self, commands: gpu.Tensor, props: gpu.Tensor, load: gpu.Tensor) -> None:
         gx, gy, gz = map(cutlass.Float64, self.gravity)
         fem_kernels().rod.kernel.section_load(
             commands.cute_flat,
@@ -587,9 +541,7 @@ class RodState:
         gravity = finite_vectors(gravity, (3,))
         if not hasattr(self, "gravity") or not np.array_equal(self.gravity, gravity):
             self.gravity = gravity.copy()
-            self._section_load(
-                self.command_buffer.zero_(), self.props, self.gravity_load
-            )
+            self._section_load(self.command_buffer.zero_(), self.props, self.gravity_load)
         self.command_buffer[:, 3:].copy_(torque)
         self.set_forces(force)
 
@@ -603,17 +555,11 @@ class RodState:
 
     def status_value(self) -> gpu.Scalar:
         self.check_bindings()
-        with allow_host_comm(
-            reason="Check device rod status before returning to the host"
-        ):
+        with allow_host_comm(reason="Check device rod status before returning to the host"):
             error = self.status[:1].item()
         if error:
-            raise RuntimeError(
-                f"Invalid GPU rod state {error}, reset and refine the step"
-            )
-        with allow_host_comm(
-            reason="Check device rod status before returning to the host"
-        ):
+            raise RuntimeError(f"Invalid GPU rod state {error}, reset and refine the step")
+        with allow_host_comm(reason="Check device rod status before returning to the host"):
             return self._contact_status[2].item() if self._generation is not None else 0
 
     @ordered
@@ -628,9 +574,7 @@ class RodState:
         return self.download_state()
 
     def download_state(self) -> tuple[CosseratRod, ...]:
-        with allow_host_comm(
-            reason="Export rod nodes and rest state to the host snapshot"
-        ):
+        with allow_host_comm(reason="Export rod nodes and rest state to the host snapshot"):
             nodes = self.nodes.numpy(expected=np.float64)
             rest = self.rest.numpy(expected=np.float64)
         first = 0
@@ -643,11 +587,7 @@ class RodState:
             r.rest = rest[first : first + n - 1].copy()
             first += n
         if self._generation is not None:
-            with allow_host_comm(
-                reason="Export rod nodes and rest state to the host snapshot"
-            ):
+            with allow_host_comm(reason="Export rod nodes and rest state to the host snapshot"):
                 self.vertices = self._q[: self.n * self.k].numpy().astype(float)
-            self.fit_error = float(
-                np.linalg.norm(self.surface() - self.vertices, axis=1).max()
-            )
+            self.fit_error = float(np.linalg.norm(self.surface() - self.vertices, axis=1).max())
         return self.rods

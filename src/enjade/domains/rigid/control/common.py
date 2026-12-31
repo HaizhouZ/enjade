@@ -30,19 +30,12 @@ def position(
     found = cutlass.Boolean(False)
     for key in cutlass.range(keys_extent0 - 1):
         if not found and time <= cutlass.Float32(keys.load(key + 1)):
-            duration = cutlass.Float32(keys.load(key + 1)) - cutlass.Float32(
-                keys.load(key)
-            )
+            duration = cutlass.Float32(keys.load(key + 1)) - cutlass.Float32(keys.load(key))
             a = dtype(
-                min(
-                    scalar(1),
-                    max(scalar(0), (time - cutlass.Float32(keys.load(key))) / duration),
-                )
+                min(scalar(1), max(scalar(0), (time - cutlass.Float32(keys.load(key))) / duration))
             )
             a = a * a * (3 - 2 * a)
-            result[0] = (1 - a) * targets.load((key, joint)) + a * targets.load(
-                (key + 1, joint)
-            )
+            result[0] = (1 - a) * targets.load((key, joint)) + a * targets.load((key + 1, joint))
             found = True
 
 
@@ -62,9 +55,7 @@ def joint_transform(
     child_r: CuteTensorLike,
     target_extent2: int | Integer,
 ) -> None:
-    parent_q, frame_q, turn, inverse, child_q, temporary = local_arrays(
-        6, (4,), cutlass.Float32
-    )
+    parent_q, frame_q, turn, inverse, child_q, temporary = local_arrays(6, (4,), cutlass.Float32)
     for k in cutlass.range_constexpr(4):
         parent_q[k] = cutlass.Float32(k == 0)
         if parent >= 0 and target_extent2 == 7:
@@ -118,9 +109,7 @@ def joint_transform(
         for axis in cutlass.range_constexpr(3):
             value += parent_r[k, axis] * cutlass.Float32(
                 joint_frames.load((w, joint, 0, axis))
-            ) - child_r[k, axis] * cutlass.Float32(
-                joint_frames.load((w, joint, 1, axis))
-            )
+            ) - child_r[k, axis] * cutlass.Float32(joint_frames.load((w, joint, 1, axis)))
         if kind == 2:
             value += frame_r[k, 2] * angle
         target.store(cutlass.Float32(value), (w, child, k))
@@ -167,16 +156,14 @@ def joint_drive(
                 ) or not cute.math.isfinite(targets.load((key, joint))):
                     valid = False
                 if key > 0:
-                    keys_active = cutlass.Float32(
-                        keys_views[0].load(key)
-                    ) <= cutlass.Float32(keys_views[0].load(key - 1))
+                    keys_active = cutlass.Float32(keys_views[0].load(key)) <= cutlass.Float32(
+                        keys_views[0].load(key - 1)
+                    )
                     if keys_active:
                         valid = False
         if cutlass.const_expr(gravity_compensation):
             valid = (
-                valid
-                and cutlass.Int32(descendants_views[0].load((joint, committed_extent1)))
-                >= 0
+                valid and cutlass.Int32(descendants_views[0].load((joint, committed_extent1))) >= 0
             )
         if not valid:
             status.store(cutlass.Int32(2), w)
@@ -189,9 +176,7 @@ def joint_drive(
                 old_target[0] = targets.load((cutlass.Int32(clock.load(1)), joint))
             else:
                 position(keys_views[0], targets, joint, time, target, keys_extent0)
-                position(
-                    keys_views[0], targets, joint, previous, old_target, keys_extent0
-                )
+                position(keys_views[0], targets, joint, previous, old_target, keys_extent0)
             joint_control.store(cutlass.Float32(target[0]), (w, joint, 0))
             if cutlass.const_expr(recorded):
                 action_views[0].store(cutlass.Float32(target[0]), (w, joint))
@@ -226,22 +211,16 @@ def joint_drive(
                 for k in cutlass.range_constexpr(3):
                     axis[k] = scalar(0)
                     origin[k] = (
-                        scalar(committed.load((w, max(parent, 0), k)))
-                        if parent >= 0
-                        else scalar(0)
+                        scalar(committed.load((w, max(parent, 0), k))) if parent >= 0 else scalar(0)
                     )
                     force[k], torque[k] = (scalar(0), scalar(0))
                     for a in cutlass.range_constexpr(3):
                         axis[k] += R[k, a] * U[a, 2]
-                        origin[k] += R[k, a] * scalar(
-                            joint_frames.load((w, joint, 0, a))
-                        )
+                        origin[k] += R[k, a] * scalar(joint_frames.load((w, joint, 0, a)))
                 affine_work = cutlass.Float32(0.0)
                 frame, inverse = local_arrays(2, (3, 3))
                 if affine:
-                    frame_valid = cute.make_rmem_tensor(
-                        cute.make_layout((1,)), cutlass.Int32
-                    )
+                    frame_valid = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Int32)
                     for i in cutlass.range_constexpr(3):
                         for j in cutlass.range_constexpr(3):
                             frame[i, j] = 0.0
@@ -256,20 +235,17 @@ def joint_drive(
                     body = cutlass.Int32(descendants_views[0].load((joint, row)))
                     f, r = local_arrays(2, (3,), cutlass.Float32)
                     for k in cutlass.range_constexpr(3):
-                        f[k] = cutlass.Float32(
-                            masses_views[0].load((w, body))
-                        ) * cutlass.Float32(gravity_views[0].load((w, k)))
+                        f[k] = cutlass.Float32(masses_views[0].load((w, body))) * cutlass.Float32(
+                            gravity_views[0].load((w, k))
+                        )
                         r[k] = scalar(committed.load((w, body, k))) - origin[k]
                         force[k] += f[k]
                     for k in cutlass.range_constexpr(3):
                         torque[k] += (
-                            r[(k + 1) % 3] * f[(k + 2) % 3]
-                            - r[(k + 2) % 3] * f[(k + 1) % 3]
+                            r[(k + 1) % 3] * f[(k + 2) % 3] - r[(k + 2) % 3] * f[(k + 1) % 3]
                         )
                     if affine:
-                        material = cute.make_rmem_tensor(
-                            cute.make_layout((3,)), cutlass.Float32
-                        )
+                        material = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
                         for i in cutlass.range_constexpr(3):
                             material[i] = 0.0
                             for k in cutlass.range_constexpr(3):
@@ -278,16 +254,13 @@ def joint_drive(
                             speed = (
                                 frame[i, 2]
                                 if joint_ids.load((joint, 2)) == 2
-                                else frame[i, 1] * material[0]
-                                - frame[i, 0] * material[1]
+                                else frame[i, 1] * material[0] - frame[i, 0] * material[1]
                             )
                             affine_work -= f[i] * speed
                 effort = scalar(0)
                 for k in cutlass.range_constexpr(3):
                     effort -= axis[k] * (
-                        force[k]
-                        if cutlass.Int32(joint_ids.load((joint, 2))) == 2
-                        else torque[k]
+                        force[k] if cutlass.Int32(joint_ids.load((joint, 2))) == 2 else torque[k]
                     )
                 joint_control.store(
                     affine_work if affine else cutlass.Float32(effort), (w, joint, 2)

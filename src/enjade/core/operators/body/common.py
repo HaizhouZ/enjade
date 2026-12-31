@@ -21,10 +21,7 @@ from enjade.core.layout.body_math.common import (
 @common_kernel
 @cute.jit
 def _advance_rotation(
-    pose: GMemReadWrite[F32],
-    theta: CuteTensorLike,
-    w: int | Integer,
-    body: int | Integer,
+    pose: GMemReadWrite[F32], theta: CuteTensorLike, w: int | Integer, body: int | Integer
 ) -> None:
     q, inc, out = local_arrays(3, (4,))
     for i in cutlass.range_constexpr(4):
@@ -68,9 +65,7 @@ def advance_body(
     dt = cutlass.Float32(scalars.load((w, cutlass.Int32(integers.load((0, Field.dt))))))
     q, qr, out = local_arrays(3, (4,))
     theta = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
-    R = cute.make_rmem_tensor(
-        cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32
-    )
+    R = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
     valid = (
         status.load((w, 2)) == 0
         and diagnostic.load((w, 0)) == 0
@@ -120,9 +115,7 @@ def advance_body(
         factor.store(1.0, (w, body))
         for i in cutlass.range_constexpr(4):
             q[i] = cutlass.Float32(trial.load((w, body, 3 + i)))
-            qr[i] = cutlass.Float32(anchor.load((w, body, 3 + i))) * (
-                1.0 if i == 0 else -1.0
-            )
+            qr[i] = cutlass.Float32(anchor.load((w, body, 3 + i))) * (1.0 if i == 0 else -1.0)
         quaternion_multiply(q, qr, out)
         quaternion_log(out, theta)
         for i in cutlass.range_constexpr(3):
@@ -168,9 +161,7 @@ def advance_body(
                 for j in cutlass.range_constexpr(3):
                     rdot.store((R[i, j] - Rn[i, j]) / dt, (w, body, i, j))
             for i in cutlass.range_constexpr(7):
-                committed.store(
-                    cutlass.Float32(anchor.load((w, body, i))), (w, body, i)
-                )
+                committed.store(cutlass.Float32(anchor.load((w, body, i))), (w, body, i))
 
 
 @common_kernel
@@ -201,9 +192,7 @@ def surface_point(
         square = cutlass.Float32(0.0)
         for i in cutlass.range_constexpr(3):
             value = cutlass.Float32(
-                cutlass.Float32(motion_tensor.load((w, b, i)))
-                if curve
-                else pose.load((w, b, i))
+                cutlass.Float32(motion_tensor.load((w, b, i))) if curve else pose.load((w, b, i))
             )
             for j in cutlass.range_constexpr(3):
                 value = cute.math.fma(
@@ -221,17 +210,13 @@ def surface_point(
                 output.store(value, (w, v, i))
                 positions.store(value, (w, v, i))
                 aligned.store(value, (v, w, i))
-                scalars.store(
-                    value, (w, integers.load((0, Field.reference)) + 3 * v + i)
-                )
+                scalars.store(value, (w, integers.load((0, Field.reference)) + 3 * v + i))
         if curve:
             curve_tensor.store(0.0, (w, v, 3))
             curve_tensor.store(cute.math.sqrt(square), (w, v, 4))
     else:
         q = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
-        R = cute.make_rmem_tensor(
-            cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32
-        )
+        R = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
         rho = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
         for i in cutlass.range_constexpr(4):
             q[i] = pose.load((w, b, 3 + i))
@@ -251,24 +236,19 @@ def surface_point(
                     - cutlass.Float32(motion_tensor.load((w, b, 3 + k))) * rho[j]
                 )
                 perp2 += tang * tang
-                angle2 += cutlass.Float32(
+                angle2 += cutlass.Float32(motion_tensor.load((w, b, 3 + i))) * cutlass.Float32(
                     motion_tensor.load((w, b, 3 + i))
-                ) * cutlass.Float32(motion_tensor.load((w, b, 3 + i)))
-                trans2 += cutlass.Float32(
-                    motion_tensor.load((w, b, i))
-                ) * cutlass.Float32(motion_tensor.load((w, b, i)))
-                curve_tensor.store(
-                    cutlass.Float32(motion_tensor.load((w, b, i))) + tang, (w, v, i)
                 )
+                trans2 += cutlass.Float32(motion_tensor.load((w, b, i))) * cutlass.Float32(
+                    motion_tensor.load((w, b, i))
+                )
+                curve_tensor.store(cutlass.Float32(motion_tensor.load((w, b, i))) + tang, (w, v, i))
             angle = cute.math.sqrt(angle2)
             curve_tensor.store(angle * cute.math.sqrt(perp2), (w, v, 3))
             curve_tensor.store(
                 cute.math.sqrt(trans2)
                 + (
-                    2
-                    * cute.math.sqrt(perp2)
-                    / max(angle, 1e-20)
-                    * cute.math.sin(angle * 0.5)
+                    2 * cute.math.sqrt(perp2) / max(angle, 1e-20) * cute.math.sin(angle * 0.5)
                     if angle2 > 1e-20
                     else 0.0
                 ),
@@ -281,6 +261,4 @@ def surface_point(
                 output.store(value, (w, v, i))
                 positions.store(value, (w, v, i))
                 aligned.store(value, (v, w, i))
-                scalars.store(
-                    value, (w, integers.load((0, Field.reference)) + 3 * v + i)
-                )
+                scalars.store(value, (w, integers.load((0, Field.reference)) + 3 * v + i))

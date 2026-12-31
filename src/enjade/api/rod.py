@@ -50,9 +50,7 @@ def compile_rod(
     n, k = self.n, self.k
     offsets = np.cumsum([0] + self.sizes)
     limits = gpu.tensor(
-        np.column_stack(
-            (offsets[:-1], offsets[1:], [r.material.radius for r in self.rods])
-        )
+        np.column_stack((offsets[:-1], offsets[1:], [r.material.radius for r in self.rods]))
     )
     basis = gpu.tensor(ring_coordinates(k, 1.0))
     self.ring = gpu.empty((n, k, 3), dtype="float64")
@@ -85,13 +83,8 @@ def compile_rod(
     )
     MeshGeometryAlgo(data).prepare(q)
     data.edge_bending_properties = gpu.zeros((len(data.edge_indices), 2))
-    planes = array(
-        [[0.0, 0.0, 1.0, 0.0]] if ground else plane_rows,
-        4,
-    )
-    model = _compile.from_data(
-        q, data, planes, mesh.contact if mesh is not None else contact
-    )
+    planes = array([[0.0, 0.0, 1.0, 0.0]] if ground else plane_rows, 4)
+    model = _compile.from_data(q, data, planes, mesh.contact if mesh is not None else contact)
     if mesh is not None:
         if (
             mesh.bodies
@@ -99,9 +92,7 @@ def compile_rod(
             or mesh.length_unit != "m"
             or mesh.data.surface_tri_indices is not None
         ):
-            raise ValueError(
-                "Supply an SI deformable mesh and pass rigid obstacles separately"
-            )
+            raise ValueError("Supply an SI deformable mesh and pass rigid obstacles separately")
         from enjade.core.layout.mesh import concatenate
 
         data = _compile.concatenate_data([model.data, mesh.data], [0, n * k])
@@ -203,9 +194,7 @@ class CudaRod:
 
     @property
     def state(self) -> RodState:
-        state = (
-            self._standalone if self.simulation is None else self.simulation.world.rod
-        )
+        state = self._standalone if self.simulation is None else self.simulation.world.rod
         assert state is not None
         return state
 

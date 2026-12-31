@@ -68,9 +68,7 @@ class ComponentParents(KernelComponent[MeshSpec]):
                 done = True
             else:
                 high, low = max(a, b), min(a, b)
-                old = cutlass.Int32(
-                    cute.arch.atomic_min(self._address + high * self._stride, low)
-                )
+                old = cutlass.Int32(cute.arch.atomic_min(self._address + high * self._stride, low))
                 if old == high:
                     done = True
                 else:
@@ -89,7 +87,5 @@ class ShellReport(KernelComponent[ComparisonSpec]):
             cute.arch.atomic_or(self._address + cutlass.Int32(2), value)
         else:
             assert index == 4
-            maximum = cute.recast_ptr(
-                self._address + cutlass.Int32(4), dtype=cutlass.Uint64
-            )
+            maximum = cute.recast_ptr(self._address + cutlass.Int32(4), dtype=cutlass.Uint64)
             cute.arch.atomic_max(maximum, value)

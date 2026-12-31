@@ -20,9 +20,7 @@ def save_arrays(
     if isinstance(destination, str) and not destination.endswith(".npz"):
         destination += ".npz"
     compression = ZIP_DEFLATED if compressed else ZIP_STORED
-    with ZipFile(
-        destination, mode="w", compression=compression, allowZip64=True
-    ) as archive:
+    with ZipFile(destination, mode="w", compression=compression, allowZip64=True) as archive:
         for name, value in arrays.items():
             with archive.open(name + ".npy", mode="w", force_zip64=True) as output:
                 np.save(output, value, allow_pickle=False)

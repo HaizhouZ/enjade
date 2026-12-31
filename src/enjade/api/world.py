@@ -255,10 +255,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         return None
 
     def contact_topology(
-        self: World[gpu.Tensor],
-        triangles: gpu.Tensor,
-        edges: gpu.Tensor,
-        error: gpu.Tensor,
+        self: World[gpu.Tensor], triangles: gpu.Tensor, edges: gpu.Tensor, error: gpu.Tensor
     ):
         n = self.n
         from enjade.core import prepare as device
@@ -268,17 +265,13 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         if not len(edges) and not len(triangles):
             return gpu.full(3, n, dtype=gpu.int32)
         keys = self.scratch("contact_keys", (len(edges), 2), gpu.uint32)
-        features = self.scratch(
-            "contact_features", (3 + 3 * len(triangles),), gpu.int32
-        )
+        features = self.scratch("contact_features", (3 + 3 * len(triangles),), gpu.int32)
         if len(edges):
             core_kernels().layout.mesh_init.kernel.topology_keys(
                 edges.as_cute(1), keys.as_cute(1), gpu.current_stream().native_handle
             )
         ordering = device.order(
-            keys,
-            out=self.scratch("contact_order", (len(edges),), gpu.int32),
-            scratch=self.scratch,
+            keys, out=self.scratch("contact_order", (len(edges),), gpu.int32), scratch=self.scratch
         )
         core_kernels().layout.mesh_init.kernel.topology_features(
             triangles.as_cute(1),
@@ -315,17 +308,10 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
                 prefix.as_cute(0), meta.as_cute(0), model.soft_vertex_count, stream
             )
             core_kernels().layout.mesh_init.kernel.pack_vertices(
-                mask.as_cute(0),
-                prefix.as_cute(0),
-                vertices.as_cute(0),
-                meta.as_cute(0),
-                3,
-                stream,
+                mask.as_cute(0), prefix.as_cute(0), vertices.as_cute(0), meta.as_cute(0), 3, stream
             )
         features = self.contact_topology(tri, edge, meta[2:3])
-        with allow_host_comm(
-            reason="Validate body and mesh counts before allocating a World"
-        ):
+        with allow_host_comm(reason="Validate body and mesh counts before allocating a World"):
             summary = meta.numpy(expected=np.int32)
         if summary[2] & 1:
             raise ValueError("Collision edge features must be unique")
@@ -346,9 +332,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         # Signed law code travels with each line-search payload. Negative freezes the friction radius.
         law = CONTACT_FORMS[model.contact.normal_form]
         freeze = model.contact.freeze_friction_limit
-        header[Field.contact_normal_form] = (
-            -law if freeze in ("assembly", "both") else law
-        )
+        header[Field.contact_normal_form] = -law if freeze in ("assembly", "both") else law
         header[Field.freeze_friction_recovery] = int(freeze in ("recovery", "both"))
         header[:4] = [n, int(not model.contact.rigid_dat), 0, 0]
         if model.rod_sections is not None:
@@ -367,34 +351,16 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         integers: list[gpu.Tensor] = []
         floats: list[gpu.Tensor] = []
         ni = self._pack_topology(
-            header,
-            integers,
-            tri,
-            edge,
-            tri_offsets,
-            tri_inc,
-            component,
-            mask,
-            vertices,
-            features,
+            header, integers, tri, edge, tri_offsets, tri_inc, component, mask, vertices, features
         )
         nf = self._pack_scalars(header, floats, area, positions)
         contact_sites = None
         if model.analytic_collision:
             contact_sites = self._pack_shapes(
-                header,
-                integers,
-                floats,
-                ni,
-                nf,
-                tri,
-                len(edges),
-                mask,
+                header, integers, floats, ni, nf, tri, len(edges), mask
             )
         ints = concatenate([tensor(header, gpu.int32), *integers])
-        ints[Field.collision_vertex_count : Field.collision_vertex_count + 1].copy_(
-            meta[3:4]
-        )
+        ints[Field.collision_vertex_count : Field.collision_vertex_count + 1].copy_(meta[3:4])
         scalars = concatenate(floats)
         if model.contact.self_contact and model.analytic_collision:
             self._validate_initial_overlaps(ints, scalars)
@@ -405,15 +371,10 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         from enjade.core.layout.primitive import ROUND_PRIMITIVES
 
         bodies = self.model.bodies
-        if (
-            sum(any(p.kind in ROUND_PRIMITIVES for p in b.primitives) for b in bodies)
-            < 2
-        ):
+        if sum(any(p.kind in ROUND_PRIMITIVES for p in b.primitives) for b in bodies) < 2:
             return
         # Shape IDs include convex parts even though this check only uses round shapes.
-        owners = [
-            (i, j) for i, b in enumerate(bodies) for j in range(len(b.collision_shapes))
-        ]
+        owners = [(i, j) for i, b in enumerate(bodies) for j in range(len(b.collision_shapes))]
         poses = gpu.tensor(
             [[np.r_[b.translation, b.quaternion] for b in bodies]], dtype=gpu.float32
         )
@@ -427,9 +388,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
             hits.as_cute(),
             gpu.current_stream().native_handle,
         )
-        with allow_host_comm(
-            reason="Report overlapping body pairs during scene validation"
-        ):
+        with allow_host_comm(reason="Report overlapping body pairs during scene validation"):
             rows = hits.numpy()
         count = int(rows[0, 0])
         if not count:
@@ -440,16 +399,10 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
             return f"{bodies[body].name or 'body'}[{body}] primitive {local}"
 
         details: list[str] = []
-        with allow_host_comm(
-            reason="Report overlapping body pairs during scene validation"
-        ):
+        with allow_host_comm(reason="Report overlapping body pairs during scene validation"):
             overlaps = sorted(rows[1 : count + 1].tolist())
         for a, b, bits in overlaps:
-            depth = (
-                float(np.int32(bits).view(np.float32))
-                * 1000
-                / self.model.units_per_meter
-            )
+            depth = float(np.int32(bits).view(np.float32)) * 1000 / self.model.units_per_meter
             details.append(f"{label(a)} vs {label(b)}: {depth:.6g} mm")
         if count > len(details):
             details.append(f"and {count - len(details)} more")
@@ -506,9 +459,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         data = model.data
         n = self.n
 
-        widths = np.asarray(
-            [body.soft_contact_width for body in model.bodies], dtype=np.float32
-        )
+        widths = np.asarray([body.soft_contact_width for body in model.bodies], dtype=np.float32)
         return _pack_fields(
             header,
             integers,
@@ -527,10 +478,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
                 (Field.surface_tri_indices, tri),
                 (Field.surface_edge_indices, edge),
                 (Field.vertex_body, data.vertex_body),
-                (
-                    Field.body_soft_contact_width,
-                    widths.view(np.int32) if np.any(widths) else None,
-                ),
+                (Field.body_soft_contact_width, widths.view(np.int32) if np.any(widths) else None),
                 (Field.body_collision_filter, self._body_filter()),
                 (Field.collision_vertex_mask, mask),
                 (Field.dat_group, data.dat_group),
@@ -547,22 +495,17 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         body_filter = gpu.zeros((len(model.bodies), len(model.bodies)), dtype=gpu.int32)
         if model.joints:
             ids = tensor(
-                [[j.parent, j.child, int(j.collide_connected)] for j in model.joints],
-                gpu.int32,
+                [[j.parent, j.child, int(j.collide_connected)] for j in model.joints], gpu.int32
             )
             core_kernels().layout.mesh_init.kernel.collision_filter(
-                ids.as_cute(1),
-                body_filter.as_cute(1),
-                gpu.current_stream().native_handle,
+                ids.as_cute(1), body_filter.as_cute(1), gpu.current_stream().native_handle
             )
         if exclusions is not None and len(exclusions):
             pairs = tensor(exclusions, gpu.int32)
             disabled = gpu.zeros((len(pairs), 3), dtype=gpu.int32)
             disabled[:, :2].copy_(pairs)
             core_kernels().layout.mesh_init.kernel.collision_filter(
-                disabled.as_cute(1),
-                body_filter.as_cute(1),
-                gpu.current_stream().native_handle,
+                disabled.as_cute(1), body_filter.as_cute(1), gpu.current_stream().native_handle
             )
         return body_filter
 
@@ -676,9 +619,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
                 (S.contacts, gpu.zeros((self.cap, 12))),
             ),
         )
-        tags = self._shape_tags(
-            shapes, proxies, radii, collision_triangles[: meta[S.triangles]]
-        )
+        tags = self._shape_tags(shapes, proxies, radii, collision_triangles[: meta[S.triangles]])
         header[Field.shape_geometry] = geometry_offset
         header[Field.vertex_shape] = ni
         integers.insert(metadata_index, tensor(meta))
@@ -690,24 +631,16 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         return contact_sites
 
     def _shape_tags(
-        self,
-        shapes: gpu.Tensor,
-        proxies: gpu.Tensor,
-        radii: gpu.Tensor,
-        triangles: gpu.Tensor,
+        self, shapes: gpu.Tensor, proxies: gpu.Tensor, radii: gpu.Tensor, triangles: gpu.Tensor
     ):
         model = self.model
         tags = gpu.zeros((len(model.rest), 2), dtype=gpu.int32)
         surface_triangles = tensor(triangles, gpu.int32)
         if len(surface_triangles):
             core_kernels().layout.mesh_init.kernel.shape_tags_native(
-                surface_triangles.as_cute(1),
-                tags.as_cute(1),
-                gpu.current_stream().native_handle,
+                surface_triangles.as_cute(1), tags.as_cute(1), gpu.current_stream().native_handle
             )
-        origins = tensor(
-            np.asarray([body.translation for body in model.bodies], dtype=np.float32)
-        )
+        origins = tensor(np.asarray([body.translation for body in model.bodies], dtype=np.float32))
         rest_tensor = tensor(model.rest, gpu.float32)
         core_kernels().layout.mesh_init.kernel.shape_tags_proxy(
             shapes.as_cute(1),
@@ -734,9 +667,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         self.preparation = preparation
         self.scratch_storage = {}
         self.frames = 0
-        self.using_ccd = self.cloth_fb = self.analytic_refresh = self.rigid_batch = (
-            False
-        )
+        self.using_ccd = self.cloth_fb = self.analytic_refresh = self.rigid_batch = False
         self.body_dofs = 6
         self.body_attached = self.joints_attached = False
         self.plane_history = None
@@ -753,10 +684,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
             self.body_force = gpu.zeros((len(model.bodies), 3))
         if model.joints:
             self.initial_control = gpu.tensor(
-                [
-                    [j.target, j.target_velocity, j.effort, j.kp, j.kd]
-                    for j in model.joints
-                ],
+                [[j.target, j.target_velocity, j.effort, j.kp, j.kd] for j in model.joints],
                 dtype=gpu.float32,
             )
             self.joint_control = self.initial_control.clone()
@@ -767,9 +695,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
                 tensor(triangles, gpu.int32).contiguous(),
                 tensor(edges, gpu.int32).contiguous(),
             )
-        self.contact_models = contact_models(
-            model, bool(self.n) and self._needs_pair_search()
-        )
+        self.contact_models = contact_models(model, bool(self.n) and self._needs_pair_search())
         self.contact_dofs = None
         self.cap = 0
         q_public = tensor(model.rest, gpu.float32)
@@ -796,9 +722,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         self.planes = gpu.tensor(
             model.planes if len(model.planes) else np.zeros((1, 4), np.float32)
         )
-        self.settings = tensor(
-            c.packed(self.collision_padding, model.units_per_meter), gpu.float32
-        )
+        self.settings = tensor(c.packed(self.collision_padding, model.units_per_meter), gpu.float32)
         self.count = gpu.zeros(3, dtype=gpu.int32)
         self.degrees = gpu.zeros(self.n + 1, dtype=gpu.int32)
         self.cursor = gpu.zeros(self.n, dtype=gpu.int32)
@@ -809,11 +733,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
             for kind, primitives in enumerate((triangles, edges[:, 2:])):
                 if not len(primitives):
                     continue
-                tree, levels = self.preparation.tree(
-                    self.rest,
-                    tensor(primitives, gpu.int32),
-                    kind,
-                )
+                tree, levels = self.preparation.tree(self.rest, tensor(primitives, gpu.int32), kind)
                 nn = len(tree)
                 self.trees.append((tree, levels))
                 self.tree_specs.append((kind, nn, tuple(len(ids) for ids in levels)))
@@ -836,9 +756,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
     ) -> gpu.Tensor:
         buf = self.scratch_storage.get(name)
         if buf is None or buf.shape != shape or buf.dtype != dtype:
-            buf = self.scratch_storage[name] = gpu.empty(
-                shape, dtype=dtype, sparse=sparse
-            )
+            buf = self.scratch_storage[name] = gpu.empty(shape, dtype=dtype, sparse=sparse)
         elif preserve and self.binding_undo is not None:
             self.binding_undo.append((buf, buf.clone()))
         return buf
@@ -861,12 +779,8 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
                 template = self.prepare_inputs(q_public)
                 self.preparation.statistics["inputs"] += 1
                 templates[key] = template
-            ints, floats, header, self.contact_sites, self.rest, self.contact_dofs = (
-                template
-            )
-            self.cap = model.contact.capacity or contact_capacity(
-                self.contact_dofs, 1024, 8
-            )
+            ints, floats, header, self.contact_sites, self.rest, self.contact_dofs = template
+            self.cap = model.contact.capacity or contact_capacity(self.contact_dofs, 1024, 8)
             self.header = header.copy()
         self.ni, self.nf = (len(ints), len(floats))
         # Candidate records follow the packed geometry. Only the prefix is
@@ -876,16 +790,10 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
             features = self.contact_dofs
             assert features is not None
             corners = 0
-            if (
-                model.bodies
-                and model.soft_vertex_count
-                and self.has_mesh_contact_pairs()
-            ):
+            if model.bodies and model.soft_vertex_count and self.has_mesh_contact_pairs():
                 tri, edge = model.collision_surfaces()
                 corners = 3 * len(tri) + 2 * len(edge)
-            self.default_candidates = contact_capacity(
-                max(features, corners), 32768, 32
-            )
+            self.default_candidates = contact_capacity(max(features, corners), 32768, 32)
         self.scalars = floats.clone()
         self.contact_history = None
         if self.ni and self.header[Field.contact_area_enabled]:
@@ -893,9 +801,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         self.bind_candidates(ints)
 
     def bind_candidates(self: World[gpu.Tensor], ints: gpu.Tensor):
-        self.candidate_capacity = (
-            (self.cache_capacity or self.default_candidates) if self.ni else 0
-        )
+        self.candidate_capacity = (self.cache_capacity or self.default_candidates) if self.ni else 0
         tail = 5 * self.candidate_capacity
         self.candidate_storage = gpu.empty(
             self.ni + tail, dtype=gpu.int32, sparse=tail >= 5 * (1 << 18)
@@ -912,24 +818,17 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         """Set a kinematic goal by body name or ID. Quaternion order is w, x, y, z."""
         if isinstance(body, str):
             body = self.model.body_id(body)
-        if (
-            not 0 <= body < len(self.model.bodies)
-            or self.model.bodies[body].mode != "kinematic"
-        ):
+        if not 0 <= body < len(self.model.bodies) or self.model.bodies[body].mode != "kinematic":
             raise ValueError("Body target requires a kinematic body ID")
         if not self.body_attached:
-            raise RuntimeError(
-                "Body targets require a simulation with active rigid bodies"
-            )
-        pose = np.r_[
-            np.asarray(translation).reshape(3), np.asarray(quaternion).reshape(4)
-        ].astype(np.float32)
+            raise RuntimeError("Body targets require a simulation with active rigid bodies")
+        pose = np.r_[np.asarray(translation).reshape(3), np.asarray(quaternion).reshape(4)].astype(
+            np.float32
+        )
         if not np.isfinite(pose).all() or not np.isclose(
             np.linalg.norm(pose[3:]), 1.0, rtol=0, atol=1e-6
         ):
-            raise ValueError(
-                "Body target requires a finite position and unit quaternion (w,x,y,z)"
-            )
+            raise ValueError("Body target requires a finite position and unit quaternion (w,x,y,z)")
         self._write_body_goal(self.body_target[body], pose)
         self._body_goals[body] = pose
 
@@ -976,9 +875,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
                 or abs(value) > np.finfo(np.float32).max
                 or (col >= 3 and value < 0)
             ):
-                raise ValueError(
-                    "Control values must be finite float32 and gains nonnegative"
-                )
+                raise ValueError("Control values must be finite float32 and gains nonnegative")
         for col, value in enumerate(values):
             if value is not None:
                 self.joint_control[joint_id, col] = float(value)
@@ -986,9 +883,10 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
     def driven_joint_id(self, joint: int | str) -> int:
         if isinstance(joint, str):
             joint = self.model.joint_id(joint)
-        if not 0 <= joint < len(self.model.joints) or self.model.joints[
-            joint
-        ].kind not in ("revolute", "prismatic"):
+        if not 0 <= joint < len(self.model.joints) or self.model.joints[joint].kind not in (
+            "revolute",
+            "prismatic",
+        ):
             raise ValueError("Control requires a revolute/prismatic joint ID")
         if not self.joints_attached:
             raise RuntimeError("Joint controls require a simulation with active joints")
@@ -1002,9 +900,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         if not self.joints_attached:
             raise RuntimeError("Joint state requires a simulation with active joints")
         if not self.body_attached:
-            raise RuntimeError(
-                "Body state requires a simulation with active rigid bodies"
-            )
+            raise RuntimeError("Body state requires a simulation with active rigid bodies")
         affine = self.body_dofs == 12
         with allow_host_comm(
             reason="Export joint controls and state to the requested host snapshot"
@@ -1015,19 +911,14 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
                 "multiplier": self.joint_multiplier.numpy(),
                 "error": self.joint_error.numpy(),
             }
-        for state, pose_data in (
-            ("trial", self.body_trial),
-            ("anchor", self.body_anchor),
-        ):
+        for state, pose_data in (("trial", self.body_trial), ("anchor", self.body_anchor)):
             with allow_host_comm(
                 reason="Export joint controls and state to the requested host snapshot"
             ):
                 poses = pose_data.numpy()
             result[state + "_residual"] = np.array(
                 [
-                    j.affine_joint_residual(poses)
-                    if affine
-                    else j.joint_geometry(poses)[0]
+                    j.affine_joint_residual(poses) if affine else j.joint_geometry(poses)[0]
                     for j in self.model.joints
                 ]
             )
@@ -1039,13 +930,9 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         if not self.model.bodies:
             return {}
         if not self.body_attached:
-            raise RuntimeError(
-                "Body state requires a simulation with active rigid bodies"
-            )
+            raise RuntimeError("Body state requires a simulation with active rigid bodies")
         affine = self.body_dofs == 12
-        with allow_host_comm(
-            reason="Export body pose and velocity to the requested host snapshot"
-        ):
+        with allow_host_comm(reason="Export body pose and velocity to the requested host snapshot"):
             result: dict[str, npt.NDArray[np.float32]] = {
                 "pose": self.body_pose.numpy(expected=np.float32),
                 "trial": self.body_trial.numpy(expected=np.float32),
@@ -1060,9 +947,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
             with allow_host_comm(
                 reason="Export body pose and velocity to the requested host snapshot"
             ):
-                result["rotation_rate"] = self.body_rotation_rate.numpy(
-                    expected=np.float32
-                )
+                result["rotation_rate"] = self.body_rotation_rate.numpy(expected=np.float32)
         return result
 
     @staticmethod
@@ -1079,19 +964,11 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
 
     @overload
     def contact_snapshot(
-        self: World[gpu.Tensor],
-        /,
-        *,
-        forces_only: bool = False,
-        device: Literal["cpu"] = "cpu",
+        self: World[gpu.Tensor], /, *, forces_only: bool = False, device: Literal["cpu"] = "cpu"
     ) -> dict[str, npt.NDArray[np.number]]: ...
     @overload
     def contact_snapshot(
-        self: World[gpu.Tensor],
-        /,
-        *,
-        forces_only: bool = False,
-        device: Literal["cuda"],
+        self: World[gpu.Tensor], /, *, forces_only: bool = False, device: Literal["cuda"]
     ) -> dict[str, gpu.Tensor]: ...
     @overload
     def contact_snapshot(
@@ -1132,9 +1009,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
             plane = self.plane_history
             if plane is not None:
                 views.update(
-                    plane_active=plane.active,
-                    plane_state=plane.state,
-                    planes=self.plane_table,
+                    plane_active=plane.active, plane_state=plane.state, planes=self.plane_table
                 )
                 if self.model.contact.reference_area > 0:
                     start = self.header[Field.contact_area]
@@ -1172,15 +1047,11 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
                     reason="Collect active contact rows for the requested host snapshot"
                 ):
                     state = history.state.numpy(expected=np.float32)[slots]
-                    contact_ids = history.ids.numpy()[:, slots].T.astype(
-                        np.int32, copy=True
-                    )
+                    contact_ids = history.ids.numpy()[:, slots].T.astype(np.int32, copy=True)
                     out.update(
                         keys=history.keys.numpy(expected=np.int32)[:, slots].T.copy(),
                         ids=contact_ids,
-                        weights=history.weights.numpy(expected=np.float32)[
-                            :, slots
-                        ].T.copy(),
+                        weights=history.weights.numpy(expected=np.float32)[:, slots].T.copy(),
                         normals=state[:, 4:7],
                         lam=state[:, :3],
                         params=np.zeros((count, 7), np.float32),
@@ -1190,9 +1061,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
                     with allow_host_comm(
                         reason="Collect active contact rows for the requested host snapshot"
                     ):
-                        data = history.data.numpy(expected=np.float32)[
-                            :, slots
-                        ].T.copy()
+                        data = history.data.numpy(expected=np.float32)[:, slots].T.copy()
                         settings = self.settings.numpy(expected=np.float32)
                     params = out["params"]
                     params[:, 1] = data[:, 12]
@@ -1220,22 +1089,16 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
                                     data[:, 20:32].reshape(-1, 4, 3)[mask],
                                 )
                     weights = np.where(contact_ids >= 0, out["weights"], 0)
-                    out["position"] = np.einsum(
-                        "ij,ijk->ik", weights.clip(min=0), points
-                    )
+                    out["position"] = np.einsum("ij,ijk->ik", weights.clip(min=0), points)
                     separation = np.einsum("ij,ijk->ik", weights, points)
                     out["slip"] = separation - data[:, :3]
-                    depth = data[:, 15] - np.einsum(
-                        "ij,ij->i", out["normals"], separation
-                    )
+                    depth = data[:, 15] - np.einsum("ij,ij->i", out["normals"], separation)
                     params[:, 3] = np.maximum(depth, 0)
                 if self.model.contact.reference_area > 0:
                     with allow_host_comm(
                         reason="Collect active contact rows for the requested host snapshot"
                     ):
-                        area = self.contact_slot_area_weight.numpy(expected=np.float32)[
-                            slots
-                        ]
+                        area = self.contact_slot_area_weight.numpy(expected=np.float32)[slots]
                     out["lam"] *= area[:, None]
                     if not forces_only:
                         out["params"][:, 2] *= area
@@ -1263,9 +1126,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
                     with allow_host_comm(
                         reason="Collect active contact rows for the requested host snapshot"
                     ):
-                        position[:] = self.position_data.numpy(expected=np.float32)[
-                            vertices
-                        ]
+                        position[:] = self.position_data.numpy(expected=np.float32)[vertices]
                     start = self.header[Field.old_q]
                     with allow_host_comm(
                         reason="Collect active contact rows for the requested host snapshot"
@@ -1290,20 +1151,14 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
                                 reason="Collect active contact rows for the requested host snapshot"
                             ):
                                 position[mask] = self._witness_points(
-                                    self.body_pose.numpy(expected=np.float32),
-                                    owners,
-                                    local,
+                                    self.body_pose.numpy(expected=np.float32), owners, local
                                 )
                                 previous[mask] = self._witness_points(
-                                    self.body_prior.numpy(expected=np.float32),
-                                    owners,
-                                    local,
+                                    self.body_prior.numpy(expected=np.float32), owners, local
                                 )
                     slip[:] = position - previous
                     params[:, 1] = table[planes, 8]
-                    params[:, 2] = table[planes, 9] * float(
-                        self.scalars[self.header[Field.dt]]
-                    )
+                    params[:, 2] = table[planes, 9] * float(self.scalars[self.header[Field.dt]])
                     params[:, 4] = table[planes, 10]
                     start = self.header[Field.collision_thickness]
                     with allow_host_comm(
@@ -1313,13 +1168,9 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
                             table[planes, 3]
                             + self.scalars[start : start + self.n].numpy()[vertices]
                         )
-                    params[:, 5] += table[planes, 11] * (
-                        vertices < self.model.soft_vertex_count
-                    )
+                    params[:, 5] += table[planes, 11] * (vertices < self.model.soft_vertex_count)
                     params[:, 3] = np.maximum(
-                        params[:, 5]
-                        - np.einsum("ij,ij->i", table[planes, :3], position),
-                        0,
+                        params[:, 5] - np.einsum("ij,ij->i", table[planes, :3], position), 0
                     )
                 added = {
                     "keys": np.column_stack((-1 - planes, vertices)).astype(np.int32),
@@ -1340,8 +1191,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
                     added["lam"] *= area[:, None]
                     added["params"][:, 2] *= area
                 out = {
-                    key: np.concatenate((value, added[key]), axis=0)
-                    for key, value in out.items()
+                    key: np.concatenate((value, added[key]), axis=0) for key, value in out.items()
                 }
                 # Export logical identities, not the scheduling-dependent slot order.
                 # This also fixes the accumulation order of diagnostic force totals.
@@ -1358,9 +1208,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         self: World[gpu.Tensor], name: str | None = None
     ) -> npt.NDArray[np.float32 | np.float64]:
         """Export all vertex positions or one named shell as an (N, 3) host array."""
-        with allow_host_comm(
-            reason="Return the requested host array of vertex positions"
-        ):
+        with allow_host_comm(reason="Return the requested host array of vertex positions"):
             values = self.sample_tensor(name, False)
             if values.dtype == "float64":
                 return values.numpy(expected=np.float64)
@@ -1372,17 +1220,9 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
 
         result: dict[str, gpu.Tensor] = {}
         data = self.model.data
-        if (
-            self.model.plasticity is not None
-            and self.model.plasticity.yield_stress is not None
-        ):
+        if self.model.plasticity is not None and self.model.plasticity.yield_stress is not None:
             result["equivalent_plastic_strain"] = self.plastic_strain
-        for name in (
-            "tri_poses",
-            "tet_poses",
-            "edge_rest_angle",
-            "edge_bending_properties",
-        ):
+        for name in ("tri_poses", "tet_poses", "edge_rest_angle", "edge_bending_properties"):
             field: int = getattr(Field, name)
             shape = getattr(data, name).shape
             start = int(self.header[field])
@@ -1401,9 +1241,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         self: World[gpu.Tensor], *, model: Model | None = None
     ) -> dict[str, npt.NDArray[np.float32]]:
         """Export current inverse rest matrices and signed hinge angles in model order."""
-        with allow_host_comm(
-            reason="Serialize rest coordinates for the requested host snapshot"
-        ):
+        with allow_host_comm(reason="Serialize rest coordinates for the requested host snapshot"):
             return {
                 name: view.numpy(expected=np.float32)
                 for name, view in self._reference_views(model).items()
@@ -1431,9 +1269,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         self: World[gpu.Tensor], name: str | None = None
     ) -> npt.NDArray[np.float32 | np.float64]:
         """Export vertex velocities in model units per second, optionally for one shell."""
-        with allow_host_comm(
-            reason="Return the requested host array of vertex velocities"
-        ):
+        with allow_host_comm(reason="Return the requested host array of vertex velocities"):
             values = self.sample_tensor(name, True)
             if values.dtype == "float64":
                 return values.numpy(expected=np.float64)
@@ -1480,9 +1316,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
                 span = self.model.material_slice(kind)
                 if span.stop > span.start:
                     fields[kind] = MotionSamples(
-                        self.position_data[span],
-                        self.velocity[span],
-                        self.initial[0][span],
+                        self.position_data[span], self.velocity[span], self.initial[0][span]
                     )
         entities: list[Entity] = []
         for name in self.model.assets or self.model.shell_names:
@@ -1490,9 +1324,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
             if kind == "fem":
                 start = self.model.material_slice("fem").start
                 span = slice(
-                    *local_range(
-                        span.start, span.stop, start, len(fields[kind].positions)
-                    )
+                    *local_range(span.start, span.stop, start, len(fields[kind].positions))
                 )
             entities.append(Entity(name, kind, span))
         start = 0
@@ -1518,9 +1350,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
                 return domain.samples(kind)
         raise KeyError(kind)
 
-    def sample_tensor(
-        self: World[gpu.Tensor], name: str | None, velocity: bool
-    ) -> gpu.Tensor:
+    def sample_tensor(self: World[gpu.Tensor], name: str | None, velocity: bool) -> gpu.Tensor:
         kind, span = self.model.sample_layout(name)
         if kind in ("vertices", "fem"):
             values = self.velocity if velocity else self.position_data
@@ -1540,9 +1370,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         if material is None:
             return slice(0, self.n)
         if material != "fem":
-            raise ValueError(
-                "Only independent FEM vertices accept material-local commands"
-            )
+            raise ValueError("Only independent FEM vertices accept material-local commands")
         span = self.model.material_slice(material)
         if span.start == span.stop:
             raise ValueError("No independent FEM vertices")
@@ -1572,10 +1400,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
 
     @ordered
     def set_forces(
-        self: World[gpu.Tensor],
-        forces: gpu.Tensor | npt.ArrayLike,
-        *,
-        material: str | None = None,
+        self: World[gpu.Tensor], forces: gpu.Tensor | npt.ArrayLike, *, material: str | None = None
     ):
         """Replace external forces on vertices or rod sections.
 
@@ -1585,18 +1410,14 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         self.apply_forces(*self.prepare_forces(forces, material))
 
     def prepare_forces(
-        self: World[gpu.Tensor],
-        forces: gpu.Tensor | npt.ArrayLike,
-        material: str | None,
+        self: World[gpu.Tensor], forces: gpu.Tensor | npt.ArrayLike, material: str | None
     ):
         if material == "rod":
             if self.rod is None:
                 raise ValueError("No rod sections")
             return None, self.rod.prepare_command(forces)
         span = self._command_span(material)
-        return span, self._vertex_array(
-            forces, "Invalid external force", span.stop - span.start
-        )
+        return span, self._vertex_array(forces, "Invalid external force", span.stop - span.start)
 
     def apply_forces(self: World[gpu.Tensor], span: slice | None, values: gpu.Tensor):
         if span is None:
@@ -1655,10 +1476,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
             raise ValueError(
                 "Global CCD binds the radius at build time. Create a new simulation to change it."
             )
-        if (
-            contact.rest_exclusion > current.rest_exclusion
-            and self.contact_history is not None
-        ):
+        if contact.rest_exclusion > current.rest_exclusion and self.contact_history is not None:
             # Search pages already compare saved_settings. Previously admitted
             # mesh rows also need to pass the stricter filter on the next search.
             from enjade.execution.episode import clear_mesh_history
@@ -1700,20 +1518,8 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
             ),
             (data.tri_poses, tri_poses, Field.tri_poses, True, True),
             (data.tet_poses, tet_poses, Field.tet_poses, True, True),
-            (
-                data.edge_rest_angle,
-                edge_rest_angle,
-                Field.edge_rest_angle,
-                True,
-                False,
-            ),
-            (
-                data.edge_rest_length,
-                edge_rest_length,
-                Field.edge_rest_length,
-                False,
-                False,
-            ),
+            (data.edge_rest_angle, edge_rest_angle, Field.edge_rest_angle, True, False),
+            (data.edge_rest_length, edge_rest_length, Field.edge_rest_length, False, False),
             (data.tri_areas, tri_areas, Field.tri_areas, False, False),
         )
         if not any(values is not None for _, values, _, _, _ in updates):
@@ -1730,17 +1536,11 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
             if stiffness_scale != 1.0 and len(x):
                 if field in (Field.tri_materials, Field.tet_materials):
                     core_kernels().layout.mesh_init.kernel.scale_columns(
-                        x.as_cute(1),
-                        2,
-                        stiffness_scale,
-                        gpu.current_stream().native_handle,
+                        x.as_cute(1), 2, stiffness_scale, gpu.current_stream().native_handle
                     )
                 elif field == Field.edge_bending_properties:
                     core_kernels().layout.mesh_init.kernel.scale_columns(
-                        x.as_cute(1),
-                        1,
-                        stiffness_scale,
-                        gpu.current_stream().native_handle,
+                        x.as_cute(1), 1, stiffness_scale, gpu.current_stream().native_handle
                     )
             if field in (Field.tri_materials, Field.tet_materials) and len(x):
                 error = gpu.zeros(1, dtype=gpu.int32)
@@ -1756,18 +1556,14 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
             if matrix and len(x):
                 error = gpu.zeros(1, dtype=gpu.int32)
                 core_kernels().layout.mesh_init.kernel.validate_matrices(
-                    x.as_cute(2),
-                    error.as_cute(0),
-                    gpu.current_stream().native_handle,
+                    x.as_cute(2), error.as_cute(0), gpu.current_stream().native_handle
                 )
                 with allow_host_comm(
                     reason="Reject invalid uploaded material parameters before use"
                 ):
                     invalid = int(error.numpy()[0])
                 if invalid:
-                    raise ValueError(
-                        "Reference matrices must have positive determinant"
-                    )
+                    raise ValueError("Reference matrices must have positive determinant")
             result.append(x)
         for (_, values, field, _, _), material in zip(updates, result, strict=True):
             # Repack from rest inputs, never from the last episode's plastic strain.
@@ -1786,9 +1582,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
             data.tri_areas,
         ) = result
         self.material_revision += 1
-        self.input_key = self.preparation.identify(
-            self.model, self.position_data, self.initial_dt
-        )
+        self.input_key = self.preparation.identify(self.model, self.position_data, self.initial_dt)
 
     def search_capacity(self, requested: int) -> int:
         from enjade.api.model import contact_capacity
@@ -1796,10 +1590,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         if requested or self.contact_cache is None:
             return requested or self.default_candidates
         shapes = sum(len(body.primitives) for body in self.model.bodies)
-        return min(
-            self.default_candidates,
-            contact_capacity(shapes * (shapes - 1) // 2, 128, 1),
-        )
+        return min(self.default_candidates, contact_capacity(shapes * (shapes - 1) // 2, 128, 1))
 
     def has_mesh_contact_pairs(self: World[gpu.Tensor]) -> bool:
         return any(contact.dat == "candidate" for contact in self.contact_models)
@@ -1821,9 +1612,7 @@ class World[WorldTensor: (gpu.Tensor, cute.Tensor)](
         pairs = model.data.excluded_body_pairs
         if pairs is not None and len(pairs):
             # Input topology metadata, never read during graph execution.
-            excluded.update(
-                tuple(sorted(map(int, pair))) for pair in gpu.host_array(pairs)
-            )
+            excluded.update(tuple(sorted(map(int, pair))) for pair in gpu.host_array(pairs))
         return any(
             (a, b) not in excluded
             for a in range(len(model.bodies))

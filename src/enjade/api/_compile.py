@@ -10,13 +10,7 @@ import numpy as np
 from kCuteDSL.core import allow_host_comm
 from numpy.typing import ArrayLike, NDArray
 
-from enjade.api.model import (
-    ContactSettings,
-    Model,
-    ModelData,
-    array,
-    validate_shell_thickness,
-)
+from enjade.api.model import ContactSettings, Model, ModelData, array, validate_shell_thickness
 from enjade.backend import runtime as gpu
 from enjade.backend.aot.dispatch import core_kernels, mpm_kernels
 from enjade.backend.runtime import Tensor
@@ -113,9 +107,7 @@ def plate_bending(model: Model, modulus: float, damping: float = 0.0) -> None:
     model.data.edge_indices = tensor(model.data.edge_indices, gpu.int32)
     model.data.tri_areas = tensor(model.data.tri_areas, gpu.float32)
     model.data.edge_rest_length = tensor(model.data.edge_rest_length, gpu.float32)
-    model.data.edge_bending_properties = tensor(
-        model.data.edge_bending_properties, gpu.float32
-    )
+    model.data.edge_bending_properties = tensor(model.data.edge_bending_properties, gpu.float32)
     offsets, entries = incidence(model.data.tri_indices, len(model.rest))
     core_kernels().layout.mesh_init.kernel.plate_bending_kernel(
         model.data.tri_indices.as_cute(1),
@@ -131,9 +123,7 @@ def plate_bending(model: Model, modulus: float, damping: float = 0.0) -> None:
     )
 
 
-def shared_mpm(
-    entities: Mapping[str, MPMCfg], cfg: SimulationCfg, settings: MPMSettings | None
-):
+def shared_mpm(entities: Mapping[str, MPMCfg], cfg: SimulationCfg, settings: MPMSettings | None):
     from enjade.domains.mpm.particles import MPMAlgo, MPMMaterial, MPMSettings
 
     settings = settings or MPMSettings(
@@ -160,11 +150,7 @@ def shared_mpm(
         x = gpu.host_array(obj.positions)
         if x.ndim != 2 or x.shape[1] != 3 or not len(x):
             raise ValueError("Expected nonempty MPM positions")
-        v = (
-            np.zeros_like(x)
-            if obj.velocities is None
-            else gpu.host_array(obj.velocities)
-        )
+        v = np.zeros_like(x) if obj.velocities is None else gpu.host_array(obj.velocities)
         if v.shape != x.shape:
             raise ValueError("Expected one velocity per particle")
         positions.append(x)
@@ -185,13 +171,7 @@ def shared_mpm(
 def attach_mpm(model: Model, mpm: MPMAlgo) -> Model:
     """Add MPM grid and contact surface to this model's own geometry."""
     from enjade.backend import runtime as gpu
-    from enjade.core.layout.mesh import (
-        arange,
-        broadcast,
-        concatenate,
-        offset_indices,
-        tensor,
-    )
+    from enjade.core.layout.mesh import arange, broadcast, concatenate, offset_indices, tensor
 
     if model.mpm is not None or mpm.attached:
         raise ValueError("MPM must be added once before simulation starts")
@@ -214,12 +194,8 @@ def attach_mpm(model: Model, mpm: MPMAlgo) -> Model:
     # until device validation and allocation of the embedding both succeed.
     candidate = copy.copy(model)
     data = candidate.data = copy.copy(model.data)
-    candidate.rest = concatenate(
-        [gpu.zeros((nodes, 3)), mpm.x, tensor(model.rest, gpu.float32)]
-    )
-    data.collision_thickness = concatenate(
-        [gpu.zeros(offset), data.collision_thickness]
-    )
+    candidate.rest = concatenate([gpu.zeros((nodes, 3)), mpm.x, tensor(model.rest, gpu.float32)])
+    data.collision_thickness = concatenate([gpu.zeros(offset), data.collision_thickness])
     if mpm.settings.particle_radius_ratio:
         volume = mpm.volume
         # DAT and force response see the same physical particle extent.
@@ -237,47 +213,26 @@ def attach_mpm(model: Model, mpm: MPMAlgo) -> Model:
         for region in mpm.sections:
             a, b = region.span.start, region.span.stop
             radius = (
-                region.law.radius
-                if isinstance(region.law, MPMRod)
-                else 0.5 * region.law.thickness
+                region.law.radius if isinstance(region.law, MPMRod) else 0.5 * region.law.thickness
             )
             data.collision_thickness[nodes + a : nodes + b].fill_(radius)
     data.particle_mass = concatenate(
-        [
-            broadcast(mpm.parameters[3:4], offset).view(offset),
-            data.particle_mass,
-        ]
+        [broadcast(mpm.parameters[3:4], offset).view(offset), data.particle_mass]
     )
-    data.particle_flags = concatenate(
-        [
-            gpu.zeros(offset, dtype=gpu.int32),
-            data.particle_flags,
-        ]
-    )
+    data.particle_flags = concatenate([gpu.zeros(offset, dtype=gpu.int32), data.particle_flags])
     data.tri_indices = offset_indices(data.tri_indices, offset)
     data.tet_indices = offset_indices(data.tet_indices, offset)
     data.edge_indices = offset_indices(data.edge_indices, offset)
     data.surface_tri_indices = offset_indices(model.surface_triangles, offset)
     data.surface_edge_indices = offset_indices(model.surface_edges, offset)
-    data.vertex_body = concatenate(
-        [
-            gpu.full(offset, -1, dtype=gpu.int32),
-            original_owners,
-        ]
-    )
+    data.vertex_body = concatenate([gpu.full(offset, -1, dtype=gpu.int32), original_owners])
     data.collision_vertex_mask = concatenate(
-        [
-            gpu.zeros(nodes, dtype=gpu.int32),
-            gpu.ones(surface, dtype=gpu.int32),
-            original_mask,
-        ]
+        [gpu.zeros(nodes, dtype=gpu.int32), gpu.ones(surface, dtype=gpu.int32), original_mask]
     )
     data.dat_group = concatenate(
         [
             gpu.zeros(offset, dtype=gpu.int32),
-            offset_indices(tensor(original_group, gpu.int32).view(-1, 1), offset).view(
-                -1
-            ),
+            offset_indices(tensor(original_group, gpu.int32).view(-1, 1), offset).view(-1),
         ]
     )
     candidate.collision_geometry = None
@@ -314,10 +269,7 @@ def bind_mpm(model: Model, mpm: MPMAlgo, surface: int) -> None:
 
 
 def attach_bodies(
-    model: Model,
-    bodies: Sequence[BodyModel],
-    *,
-    joints: Sequence[JointModel] | None = None,
+    model: Model, bodies: Sequence[BodyModel], *, joints: Sequence[JointModel] | None = None
 ) -> Model:
     """Append independent rigid surfaces and optionally their joints."""
     if model.bodies:
@@ -351,12 +303,7 @@ def attach_bodies(
 def _pack_body_geometry(model: Model, soft: int) -> None:
     offset = soft
     from enjade.backend import runtime as gpu
-    from enjade.core.layout.mesh import (
-        concatenate,
-        offset_indices,
-        rigid_edges,
-        tensor,
-    )
+    from enjade.core.layout.mesh import concatenate, offset_indices, rigid_edges, tensor
 
     points = [tensor(model.rest[:soft], gpu.float32)]
     triangles = [model.data.tri_indices]
@@ -446,15 +393,9 @@ def mesh(
     for rows in (tri, tet):
         if len(rows):
             core_kernels().layout.mesh_init.kernel.validate_indices(
-                rows.as_cute(1),
-                error.as_cute(0),
-                n,
-                0,
-                gpu.current_stream().native_handle,
+                rows.as_cute(1), error.as_cute(0), n, 0, gpu.current_stream().native_handle
             )
-    with allow_host_comm(
-        reason="Validate compiled mesh metadata before allocating a World"
-    ):
+    with allow_host_comm(reason="Validate compiled mesh metadata before allocating a World"):
         invalid = int(error.numpy()[0])
     if invalid:
         raise ValueError("Mesh index out of range or repeated vertex")
@@ -471,8 +412,7 @@ def mesh(
         else tensor(mass, gpu.float32),
         collision_thickness=(
             gpu.full(n, float(np.asarray(collision_thickness)))
-            if not isinstance(collision_thickness, Tensor)
-            and np.ndim(collision_thickness) == 0
+            if not isinstance(collision_thickness, Tensor) and np.ndim(collision_thickness) == 0
             else tensor(collision_thickness, gpu.float32)
         ),
         particle_flags=flags,
@@ -581,10 +521,7 @@ def shell(
 
 
 def _reinforce(
-    law: FibericFEM,
-    model: Model,
-    direction: ArrayLike,
-    scores: Sequence[tuple[int, int, float]],
+    law: FibericFEM, model: Model, direction: ArrayLike, scores: Sequence[tuple[int, int, float]]
 ) -> None:
     data = model.data
     assert (
@@ -593,9 +530,7 @@ def _reinforce(
         and isinstance(data.tri_poses, Tensor)
         and isinstance(data.tri_materials, Tensor)
     )
-    with allow_host_comm(
-        reason="Compute reference fiber frames from the compiled rest mesh"
-    ):
+    with allow_host_comm(reason="Compute reference fiber frames from the compiled rest mesh"):
         q = model.rest.numpy(expected=np.float32).astype(np.float64)
         tri = q[data.tri_indices.numpy(expected=np.int32)]
     direction = gpu.host_array(direction, np.float64)
@@ -603,19 +538,13 @@ def _reinforce(
         raise ValueError("Expected one fiber direction or one per triangle")
     # Rotate the material frame without changing the reference metric.
     # Columns of Ds @ Dm^-1 are the native orthonormal rest basis.
-    with allow_host_comm(
-        reason="Compute reference fiber frames from the compiled rest mesh"
-    ):
+    with allow_host_comm(reason="Compute reference fiber frames from the compiled rest mesh"):
         pose = data.tri_poses.numpy(expected=np.float32).astype(np.float64)
     basis = (tri[:, 1:] - tri[:, :1]).transpose(0, 2, 1) @ pose
-    axis = _unit(
-        np.einsum("nji,nj->ni", basis, np.broadcast_to(direction, tri[:, 0].shape))
-    )
+    axis = _unit(np.einsum("nji,nj->ni", basis, np.broadcast_to(direction, tri[:, 0].shape)))
     rotation = np.stack((axis, np.column_stack((-axis[:, 1], axis[:, 0]))), axis=2)
     data.tri_poses = tensor(pose @ rotation, gpu.float32)
-    with allow_host_comm(
-        reason="Compute reference fiber frames from the compiled rest mesh"
-    ):
+    with allow_host_comm(reason="Compute reference fiber frames from the compiled rest mesh"):
         materials = data.tri_materials.numpy(expected=np.float32)
     materials[:, 3:] = np.array([law.longitudinal, law.transverse]) * law.thickness
     data.tri_materials = tensor(materials, gpu.float32)
@@ -626,16 +555,10 @@ def _reinforce(
         # User-specified score segments are keyed by their endpoint IDs.
         # Apply before preparing the solver so damping, reset and cuts
         # all see the same manufactured crease.
-        with allow_host_comm(
-            reason="Compute reference fiber frames from the compiled rest mesh"
-        ):
+        with allow_host_comm(reason="Compute reference fiber frames from the compiled rest mesh"):
             edges = data.edge_indices.numpy(expected=np.int32)
-        interior = {
-            tuple(sorted(row[2:])): i for i, row in enumerate(edges) if row[1] >= 0
-        }
-        with allow_host_comm(
-            reason="Compute reference fiber frames from the compiled rest mesh"
-        ):
+        interior = {tuple(sorted(row[2:])): i for i, row in enumerate(edges) if row[1] >= 0}
+        with allow_host_comm(reason="Compute reference fiber frames from the compiled rest mesh"):
             bend = data.edge_bending_properties.numpy(expected=np.float32)
         seen: set[tuple[int, int]] = set()
         for a, b, factor in scores:
@@ -690,11 +613,7 @@ def fiber_rod(
     indices = np.asarray(pinned)
     if indices.ndim != 1 or (
         indices.size
-        and (
-            indices.dtype.kind not in "iu"
-            or indices.min() < 0
-            or indices.max() >= len(centers)
-        )
+        and (indices.dtype.kind not in "iu" or indices.min() < 0 or indices.max() >= len(centers))
     ):
         raise ValueError("Pinned sections must be valid integer indices")
     pins = (3 * indices.astype(np.int32)[:, None] + np.arange(3)).ravel()
@@ -745,9 +664,7 @@ def robot(asset: RobotModel, soft: Model | None = None) -> Model:
         model = mesh([], bodies=asset.bodies, joints=asset.joints, name=asset.name)
     else:
         if soft.length_unit != "m":
-            raise ValueError(
-                "URDF inputs are metres; convert the complete model afterward"
-            )
+            raise ValueError("URDF inputs are metres; convert the complete model afterward")
         model = attach_bodies(soft, asset.bodies, joints=asset.joints)
     model.body_aliases = {name: i for name, i in asset.body_ids.items() if i >= 0}
     model.link_frames = asset.link_frames.copy()

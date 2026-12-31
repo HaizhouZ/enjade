@@ -11,10 +11,4 @@ class StrainSpec(KernelSpec):
     rod: bool
 
     def validate(self) -> None:
-        assert (self.commit, self.rod) in (
-            (0, False),
-            (1, False),
-            (2, False),
-            (0, True),
-            (1, True),
-        )
+        assert (self.commit, self.rod) in ((0, False), (1, False), (2, False), (0, True), (1, True))

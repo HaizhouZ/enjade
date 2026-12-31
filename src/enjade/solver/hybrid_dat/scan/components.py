@@ -68,12 +68,8 @@ class ScanRows(KernelComponent[ScanSpec]):
 
     @cute.jit
     def publish(self, w: int | Integer, count: Integer) -> None:
-        cute.arch.atomic_max(
-            element_ptr(self._records, w, Field.candidate_count), count
-        )
+        cute.arch.atomic_max(element_ptr(self._records, w, Field.candidate_count), count)
 
     @cute.jit
-    def record(
-        self, w: int | Integer, index: int | Integer, value: int | Integer
-    ) -> None:
+    def record(self, w: int | Integer, index: int | Integer, value: int | Integer) -> None:
         self._records[w, index] = value

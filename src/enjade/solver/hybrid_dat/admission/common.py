@@ -88,12 +88,8 @@ def support_row(
             if translation != 0:
                 tied = cutlass.Int32(tied | (1 << axis))
         if row < 4:
-            left = (
-                axis if row == 0 else first if row == 1 else second if row == 2 else 6
-            )
-            right = (
-                first if row == 0 else second if row == 1 else 6 if row == 2 else axis
-            )
+            left = axis if row == 0 else first if row == 1 else second if row == 2 else 6
+            right = first if row == 0 else second if row == 1 else 6 if row == 2 else axis
             if translation == 0:
                 left = first if row == 0 else left
                 right = first if row == 3 else right
@@ -126,16 +122,7 @@ def pack_rigid_row(
             else:
                 right, b = (j, cutlass.Float64(v))
     write_scalar_row(
-        count,
-        owners,
-        values,
-        rhs,
-        row,
-        cutlass.Float64(budget.load(src)),
-        left,
-        right,
-        a,
-        b,
+        count, owners, values, rhs, row, cutlass.Float64(budget.load(src)), left, right, a, b
     )
 
 
@@ -195,9 +182,7 @@ def float_up(value: Float) -> Float:
 
 @common_kernel
 @cute.jit
-def contract_term(
-    out: GMemWrite[U32] | BoundMinimum, j: Integer, a: Float, budget: Float
-) -> None:
+def contract_term(out: GMemWrite[U32] | BoundMinimum, j: Integer, a: Float, budget: Float) -> None:
     if a > 0.0:
         cap64 = cute.math.div(max(0.0, budget), a, rounding=cute.math.RoundingMode.UP)
         cap = cutlass.Float32(cap64)
@@ -236,14 +221,10 @@ def propagate_bounds(
                 j = column(bases, i, k)
                 upper = cutlass.Float64(previous.load(j))
                 if cutlass.const_expr(leaders is None):
-                    budget = cute.math.fma(
-                        -z, upper, budget, rounding=cute.math.RoundingMode.UP
-                    )
+                    budget = cute.math.fma(-z, upper, budget, rounding=cute.math.RoundingMode.UP)
                 else:
                     term = cute.math.mul(-z, upper, rounding=cute.math.RoundingMode.UP)
-                    budget = cute.math.add(
-                        budget, term, rounding=cute.math.RoundingMode.UP
-                    )
+                    budget = cute.math.add(budget, term, rounding=cute.math.RoundingMode.UP)
         if cutlass.const_expr(select_leaders):
             assert leaders is not None
             positives_active = (
@@ -256,9 +237,7 @@ def propagate_bounds(
                 j = column(bases, i, slot)
                 implied = float_up(
                     cute.math.div(
-                        budget,
-                        matrix.load(slot * m + i),
-                        rounding=cute.math.RoundingMode.UP,
+                        budget, matrix.load(slot * m + i), rounding=cute.math.RoundingMode.UP
                     )
                 )
                 key = cutlass.Uint64(
@@ -273,18 +252,12 @@ def propagate_bounds(
                     contract_term(next_bound, j, z, budget)
                 elif budget >= 0.0:
                     product = cute.math.mul(
-                        z,
-                        cutlass.Float64(previous.load(j)),
-                        rounding=cute.math.RoundingMode.DOWN,
+                        z, cutlass.Float64(previous.load(j)), rounding=cute.math.RoundingMode.DOWN
                     )
                     if product > budget:
-                        cap = float_up(
-                            cute.math.div(budget, z, rounding=cute.math.RoundingMode.UP)
-                        )
+                        cap = float_up(cute.math.div(budget, z, rounding=cute.math.RoundingMode.UP))
                         if cap >= 0.0 and cap < previous.load(j):
-                            bits = max(cutlass.Float32(0.0), cap).bitcast(
-                                cutlass.Uint32
-                            )
+                            bits = max(cutlass.Float32(0.0), cap).bitcast(cutlass.Uint32)
                             next_bound.store(bits, j)
 
 
@@ -315,9 +288,7 @@ def _joint_value(
     else:
         # Accumulate the linear terms before translation in the grouped solve.
         for j in cutlass.range_constexpr(3):
-            value += cutlass.Float64(q.load(12 * body + 3 + 3 * j + dim)) * frames.load(
-                offset + j
-            )
+            value += cutlass.Float64(q.load(12 * body + 3 + 3 * j + dim)) * frames.load(offset + j)
         if point:
             value += cutlass.Float64(q.load(12 * body + dim))
     return value

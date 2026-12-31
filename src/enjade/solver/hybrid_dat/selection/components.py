@@ -8,13 +8,7 @@ from enjade.solver.hybrid_dat.selection.spec import SelectionSpec
 
 
 class SelectionCounters(KernelComponent[SelectionSpec]):
-    def __init__(
-        self,
-        spec: SelectionSpec,
-        missing: Pointer,
-        best: Pointer,
-        seed: Pointer,
-    ) -> None:
+    def __init__(self, spec: SelectionSpec, missing: Pointer, best: Pointer, seed: Pointer) -> None:
         super().__init__(spec, missing, best, seed)
 
         self.missing = missing

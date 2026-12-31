@@ -20,15 +20,11 @@ from enjade.api.viewer_controls import (
 
 
 class _SurfaceTree(Protocol):
-    def query_ball_point(
-        self, centers: np.ndarray, radii: np.ndarray, /
-    ) -> np.ndarray: ...
+    def query_ball_point(self, centers: np.ndarray, radii: np.ndarray, /) -> np.ndarray: ...
 
 
 class _Triangles(Protocol):
-    def closest_point(
-        self, triangles: np.ndarray, points: np.ndarray, /
-    ) -> np.ndarray: ...
+    def closest_point(self, triangles: np.ndarray, points: np.ndarray, /) -> np.ndarray: ...
 
 
 def _near_surface(vertices: np.ndarray, triangles: np.ndarray, radius: float):
@@ -68,24 +64,18 @@ def _contact_frames(
     if path.exists():
         with np.load(path) as data:
             rows = {
-                key: data[key]
-                for key in data.files
-                if key.endswith(("_ids", "_weights", "_lam"))
+                key: data[key] for key in data.files if key.endswith(("_ids", "_weights", "_lam"))
             }
 
         def recorded(i: int):
             prefix = f"frame_{i}_"
             if prefix + "ids" not in rows:
                 return np.empty((0, 3), np.float32), np.empty((0, 3), np.float32)
-            ids, weights, forces = (
-                rows[prefix + name] for name in ("ids", "weights", "lam")
-            )
+            ids, weights, forces = (rows[prefix + name] for name in ("ids", "weights", "lam"))
             weights = np.where(ids >= 0, np.maximum(weights, 0), 0)
             total = weights.sum(1)
             valid = (total > 0) & np.any(forces != 0, axis=1)
-            points = np.einsum(
-                "ij,ijk->ik", weights[valid], q[i, ids[valid].clip(min=0)]
-            )
+            points = np.einsum("ij,ijk->ik", weights[valid], q[i, ids[valid].clip(min=0)])
             return points / total[valid, None], forces[valid]
 
         return recorded, True
@@ -106,9 +96,7 @@ def _contact_frames(
             rigid[_near_surface(x[rigid], x[faces], gap)],
         ]
         for plane in planes:
-            near.append(
-                soft[x[soft] @ plane[:3] - plane[3] <= thickness[soft] + radius]
-            )
+            near.append(soft[x[soft] @ plane[:3] - plane[3] <= thickness[soft] + radius])
         return x[np.unique(np.concatenate(near))], None
 
     return proximity, False
@@ -134,29 +122,18 @@ def serve_recording(
     initial_speed: str = "1×",
 ):
     last = len(q) - 1
-    server = viser.ViserServer(
-        host="127.0.0.1", port=port, label=f"EnJade · {title} replay"
-    )
+    server = viser.ViserServer(host="127.0.0.1", port=port, label=f"EnJade · {title} replay")
     scene, gui = server.scene, server.gui
     scene.set_up_direction("+z")
     scene.add_grid("/ground", width=2, height=2, cell_size=cell, section_size=5 * cell)
     server.initial_camera.position = eye
     server.initial_camera.look_at = center
-    cloth = scene.add_mesh_simple(
-        "/cloth", q[0, :n], faces, color=(46, 137, 180), side="double"
-    )
+    cloth = scene.add_mesh_simple("/cloth", q[0, :n], faces, color=(46, 137, 180), side="double")
     collision = scene.add_mesh_simple(
-        "/collision",
-        q[0, n:],
-        rigid_faces,
-        side="double",
-        color=(235, 169, 61),
-        visible=False,
+        "/collision", q[0, n:], rigid_faces, side="double", color=(235, 169, 61), visible=False
     )
     visuals_handles: list[viser.MeshHandle] = []
-    links = [
-        scene.add_frame(f"/robot/{j}", show_axes=False) for j in range(pose.shape[1])
-    ]
+    links = [scene.add_frame(f"/robot/{j}", show_axes=False) for j in range(pose.shape[1])]
     for k, (j, vertices, triangles, color) in enumerate(visuals):
         visuals_handles.append(
             scene.add_mesh_simple(
@@ -211,9 +188,7 @@ def serve_recording(
                 cursor = 0
             else:
                 playing = False
-                cursor = (
-                    min(last, round(cursor) + 1) if action == "step" else int(action)
-                )
+                cursor = min(last, round(cursor) + 1) if action == "step" else int(action)
         i = round(cursor)
         display = (mode.value, wire.value, contacts.value, forces.value)
         state = (i, playing, display)

@@ -1,0 +1,825 @@
+"""Particle embedding and grid state kernels."""
+
+from __future__ import annotations
+
+from cutlass.cute import Boolean, Float32, Float64, Int32, Uint64
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, SymDim, aot_kernel, variants
+from kCuteDSL.core import CuteKernel, GMemRead, GMemReadWrite, GMemWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, I32, CuteStreamLike, CuteTensorLike
+
+from enjade.backend.aot.backend.common import set_conditional
+from enjade.backend.device.components import AtomicFlags
+from enjade.backend.device.spec import (
+    DYNAMIC_1D,
+    DYNAMIC_2D,
+    DYNAMIC_3D,
+    DYNAMIC_4D,
+    ROW_MAJOR,
+    Addressable,
+)
+from enjade.backend.math.common import determinant as determinant3
+from enjade.backend.math.common import nextafter
+from enjade.backend.views.common import local_arrays
+from enjade.core.fields.spec import Field
+from enjade.core.operators.blocks.common import (
+    add_inertia,
+    find_column,
+    plane_axis_response,
+    vertex_force,
+)
+from enjade.core.operators.blocks.components import MaterialFactors
+from enjade.core.operators.blocks.spec import FactorSpec
+from enjade.domains.mpm.mpm_state.common import geometry_row, moduli
+from enjade.domains.mpm.mpm_state.components import (
+    MatrixAdd,
+    ParticleStatus,
+    VectorAdd,
+    WorldStatus,
+)
+from enjade.domains.mpm.mpm_state.spec import BulkSpec, StateSpec
+
+
+@aot_kernel("model_mpm_solver_embedding")
+class EmbeddingKernel(CuteKernel[StateSpec]):
+    default_spec = StateSpec
+
+    aot_name = "embedding"
+
+    def launch_config(self, workers: int) -> LaunchConfig:
+        assert workers > 0
+        return LaunchConfig(grid=(workers, 1, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        samples: Read("float32", DYNAMIC_2D),
+        ids: Write("int32", DYNAMIC_2D),
+        weights: Write("float32", DYNAMIC_2D),
+        mpm_nodes: Int32,
+        mpm_spacing: Float32,
+        workers: Int32,
+        status: Write("int32", DYNAMIC_1D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        if cute.size(samples, mode=[0]) > 0:
+            status_view: GMemWrite[I32] = GMemWrite(
+                AtomicFlags(self.spec, status.iterator), alignment_bytes=4
+            )
+            self.kernel(
+                views.samples,
+                views.ids,
+                views.weights,
+                mpm_nodes,
+                mpm_spacing,
+                status_view,
+                cute.size(samples, mode=[0]),
+            ).launch(grid=(workers, 1, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        samples: GMemRead[F32],
+        ids: GMemWrite[I32],
+        weights: GMemWrite[F32],
+        mpm_nodes: Int32,
+        mpm_spacing: Float32,
+        status: GMemWrite[I32],
+        samples_extent0: Int32,
+    ) -> None:
+        first = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        for sample in cutlass.range(first, samples_extent0, cute.arch.grid_dim()[0] * 128):
+            base = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Int32)
+            frac = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+            valid = cutlass.Boolean(True)
+            for k in cutlass.range_constexpr(3):
+                base[k] = cutlass.Int32(cute.math.floor(samples.load((sample, k)) / mpm_spacing))
+                frac[k] = samples.load((sample, k)) / mpm_spacing - base[k]
+                valid = valid & (base[k] >= 0) & (base[k] + 1 < mpm_nodes)
+            if not valid:
+                status.store(cutlass.Int32(32), 0)
+            strides = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Int32)
+            strides[0], strides[1], strides[2] = (mpm_nodes * mpm_nodes, mpm_nodes, 1)
+            for i in cutlass.range_constexpr(3):
+                a = i % 2
+                b = a + 1
+                if frac[a] < frac[b]:
+                    frac[a], frac[b] = (frac[b], frac[a])
+                    strides[a], strides[b] = (strides[b], strides[a])
+            node = (base[0] * mpm_nodes + base[1]) * mpm_nodes + base[2]
+            previous = cutlass.Float32(1)
+            for corner in cutlass.range_constexpr(4):
+                current = cutlass.Float32(0)
+                if cutlass.const_expr(corner < 3):
+                    current = frac[corner]
+                ids.store(node if valid else 0, (sample, corner))
+                weights.store(previous - current if valid else 0.0, (sample, corner))
+                previous = current
+                if cutlass.const_expr(corner < 3):
+                    node += strides[corner]
+
+
+@aot_kernel("model_mpm_solver_particle_radii")
+class ParticleRadiiKernel(CuteKernel[StateSpec]):
+    default_spec = StateSpec
+
+    aot_name = "particle_radii"
+
+    def launch_config(self, workers: int) -> LaunchConfig:
+        assert workers > 0
+        return LaunchConfig(grid=(workers, 1, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        volume: Read("float32", DYNAMIC_1D),
+        radius: Write("float32", DYNAMIC_1D),
+        ratio: Float32,
+        workers: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        if True:
+            self.kernel(views.volume, views.radius, ratio, cute.size(volume, mode=[0])).launch(
+                grid=(workers, 1, 1), block=(128, 1, 1), stream=stream
+            )
+
+    @cute.kernel
+    def kernel(
+        self, volume: GMemRead[F32], radius: GMemWrite[F32], ratio: Float32, volume_extent0: Int32
+    ) -> None:
+        start_index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        for p in cutlass.range(start_index, volume_extent0, cute.arch.grid_dim()[0] * 128):
+            radius.store(ratio * cute.math.pow(cutlass.Float32(volume.load(p)), 1.0 / 3.0), p)
+
+
+@aot_kernel("model_mpm_solver_grid_lift")
+class GridLiftKernel(CuteKernel[StateSpec]):
+    default_spec = StateSpec
+
+    aot_name = "grid_lift"
+
+    def launch_config(self, workers: int) -> LaunchConfig:
+        assert workers > 0
+        return LaunchConfig(grid=(workers, 1, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        displacement: Write("float32", DYNAMIC_3D),
+        layout: Read("int32", DYNAMIC_1D),
+        solution: Read("float32", DYNAMIC_3D),
+        grid_ids: Read("int32", DYNAMIC_1D),
+        mapped: Read("int32", DYNAMIC_2D),
+        weights: Read("float32", DYNAMIC_2D),
+        world_displacement: Write("float32", DYNAMIC_2D),
+        workers: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        if cute.size(displacement, mode=[0]) > 0:
+            self.kernel(
+                views.displacement,
+                views.layout,
+                views.solution,
+                views.grid_ids,
+                views.mapped,
+                views.weights,
+                views.world_displacement,
+                cute.size(displacement, mode=[0]),
+                cute.size(grid_ids, mode=[0]),
+                cute.size(mapped, mode=[0]),
+            ).launch(grid=(workers, 1, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        displacement: GMemWrite[F32],
+        layout: GMemRead[I32],
+        solution: GMemRead[F32],
+        grid_ids: GMemRead[I32],
+        mapped: GMemRead[I32],
+        weights: GMemRead[F32],
+        world_displacement: GMemWrite[F32],
+        displacement_extent0: Int32,
+        grid_ids_extent0: Int32,
+        mapped_extent0: Int32,
+    ) -> None:
+        count = displacement_extent0
+        block = cute.arch.block_idx()[0]
+        for index in cutlass.range(
+            block * 128 + cute.arch.thread_idx()[0], count, cute.arch.grid_dim()[0] * 128
+        ):
+            for k in cutlass.range_constexpr(3):
+                value = cutlass.Float32(0)
+                if index < cutlass.Int32(layout.load(0)):
+                    value = cutlass.Float32(solution.load((index, k, 0)))
+                elif index >= grid_ids_extent0 + mapped_extent0:
+                    node = cutlass.Int32(layout.load(0)) + index - grid_ids_extent0 - mapped_extent0
+                    value = cutlass.Float32(solution.load((node, k, 0)))
+                elif index >= grid_ids_extent0:
+                    point = index - grid_ids_extent0
+                    for part in cutlass.range(4):
+                        node = cutlass.Int32(mapped.load((point, part)))
+                        if node >= 0:
+                            value += cutlass.Float32(weights.load((point, part))) * cutlass.Float32(
+                                solution.load((node, k, 0))
+                            )
+                displacement.store(value, (index, k, 0))
+                if index < count - (cutlass.Int32(layout.load(2)) - cutlass.Int32(layout.load(1))):
+                    world_displacement.store(value, (index, k))
+
+
+@aot_kernel("model_mpm_solver_initialize_particles")
+class InitializeParticlesKernel(CuteKernel[StateSpec]):
+    default_spec = StateSpec
+
+    aot_name = "initialize_particles"
+
+    def launch_config(self, workers: int = 1) -> LaunchConfig:
+        assert workers > 0
+        return LaunchConfig(grid=(workers, 1, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        x: Read("float32", DYNAMIC_2D),
+        v: Read("float32", DYNAMIC_2D),
+        F: Write("float32", DYNAMIC_2D),
+        G: Write("float32", DYNAMIC_2D),
+        volume: Read("float32", DYNAMIC_1D),
+        mass: Write("float32", DYNAMIC_1D),
+        coefficients: Write("float32", DYNAMIC_1D),
+        parameters: Write("float32", DYNAMIC_1D),
+        density: Float64,
+        young: Float64,
+        poisson: Float64,
+        angle: Float64,
+        base_young: Float64,
+        base_poisson: Float64,
+        reduced: Boolean,
+        hardening: Float32,
+        n: Int32,
+        h: Float64,
+        workers: Int32,
+        status: ReadWrite("int32", DYNAMIC_1D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        status_view: GMemReadWrite[I32] = GMemReadWrite(
+            ParticleStatus(self.spec, status.iterator), alignment_bytes=4
+        )
+        self.kernel(
+            views.x,
+            views.v,
+            views.F,
+            views.G,
+            views.volume,
+            views.mass,
+            views.coefficients,
+            views.parameters,
+            density,
+            young,
+            poisson,
+            angle,
+            base_young,
+            base_poisson,
+            reduced,
+            hardening,
+            n,
+            h,
+            workers,
+            status_view,
+            cute.size(volume, mode=[0]),
+            cute.size(coefficients, mode=[0]),
+        ).launch(grid=(workers, 1, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        x: GMemRead[F32],
+        v: GMemRead[F32],
+        F: GMemWrite[F32],
+        G: GMemWrite[F32],
+        volume: GMemRead[F32],
+        mass: GMemWrite[F32],
+        coefficients: GMemWrite[F32],
+        parameters: GMemWrite[F32],
+        density: Float64,
+        young: Float64,
+        poisson: Float64,
+        angle: Float64,
+        base_young: Float64,
+        base_poisson: Float64,
+        reduced: Boolean,
+        hardening: Float32,
+        n: Int32,
+        h: Float64,
+        workers: Int32,
+        status: GMemReadWrite[I32],
+        volume_extent0: Int32,
+        coefficients_extent0: Int32,
+    ) -> None:
+        start = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        mu, bulk = moduli(young, poisson)
+        if start == 0:
+            sine = cute.math.sin(angle * cutlass.Float64(3.141592653589793 / 180))
+            parameters.store(cutlass.Float32(mu), 0)
+            parameters.store(
+                cutlass.Float32(young * poisson / ((1 + poisson) * (1 - 2 * poisson))), 1
+            )
+            parameters.store(
+                cutlass.Float32(cute.math.sqrt(cutlass.Float64(2 / 3)) * 2 * sine / (3 - sine)), 2
+            )
+            parameters.store(cutlass.Float32(density * h * h * h / 8), 3)
+        base_mu, base_bulk = moduli(base_young, base_poisson)
+        upper = nextafter(
+            cutlass.Float32((n - cutlass.Float64(1.5)) * h), -cutlass.Float32(float("inf"))
+        )
+        for i in cutlass.range(start, volume_extent0, workers * 128):
+            valid = cute.math.isfinite(volume.load(i)) and volume.load(i) > 0
+            cell = cutlass.Int32(0)
+            for k in cutlass.range_constexpr(3):
+                q = x.load((i, k))
+                valid = (
+                    valid
+                    and cute.math.isfinite(v.load((i, k)))
+                    and (q >= cutlass.Float32(0.5 * h))
+                    and (q <= upper)
+                )
+                if valid:
+                    digit = cutlass.Int32(q / cutlass.Float32(h) - 0.5)
+                    cell = cell * (n - 1) + digit
+                    status.store(digit, (0, 2 + k))
+                    status.store(n - 2 - digit, (0, 5 + k))
+                for j in cutlass.range_constexpr(3):
+                    F.store(cutlass.Float32(k == j), (i, 3 * k + j))
+                    G.store(0.0, (i, 3 * k + j))
+            mass.store(volume.load(i) * cutlass.Float32(density), i)
+            if coefficients_extent0 > 0:
+                factors = (mu / base_mu, (bulk + mu) / (base_bulk + base_mu), bulk / base_bulk)
+                for j in cutlass.range_constexpr(3):
+                    coefficients.store(0.0 if reduced else cutlass.Float32(factors[j]), 4 * i + j)
+                coefficients.store(hardening, 4 * i + 3)
+            if valid:
+                bit = cutlass.Int32(1) << cell % 32
+                old = status.load((8 + cell // 32, bit))
+                if old & bit == 0:
+                    status.store(cutlass.Int32(1), (2, 1))
+            else:
+                status.store(cutlass.Int32(1024), (1, 0))
+
+
+@aot_kernel("model_mpm_solver_particle_report")
+class ParticleReportKernel(CuteKernel[StateSpec]):
+    default_spec = StateSpec
+
+    aot_name = "particle_report"
+
+    def launch_config(self, workers: int = 1) -> LaunchConfig:
+        assert workers > 0
+        return LaunchConfig(grid=(workers, 1, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        x: Read("float32", DYNAMIC_2D),
+        v: Read("float32", DYNAMIC_2D),
+        F: Read("float32", DYNAMIC_2D),
+        plastic_volume: Read("float32", DYNAMIC_1D),
+        determinant: Write("float32", DYNAMIC_1D),
+        workers: Int32,
+        status: Write("int32", DYNAMIC_1D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        status_view: GMemWrite[I32] = GMemWrite(
+            AtomicFlags(self.spec, status.iterator), alignment_bytes=4
+        )
+        self.kernel(
+            views.x,
+            views.v,
+            views.F,
+            views.plastic_volume,
+            views.determinant,
+            workers,
+            status_view,
+            cute.size(x, mode=[0]),
+            cute.size(plastic_volume, mode=[0]),
+        ).launch(grid=(workers, 1, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        x: GMemRead[F32],
+        v: GMemRead[F32],
+        F: GMemRead[F32],
+        plastic_volume: GMemRead[F32],
+        determinant: GMemWrite[F32],
+        workers: Int32,
+        status: GMemWrite[I32],
+        x_extent0: Int32,
+        plastic_volume_extent0: Int32,
+    ) -> None:
+        start = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        for i in cutlass.range(start, x_extent0, workers * 128):
+            (f,) = local_arrays(1, (3, 3))
+            valid = cutlass.Boolean(True)
+            for k in cutlass.range_constexpr(3):
+                valid = (
+                    valid
+                    and cute.math.isfinite(x.load((i, k)))
+                    and cute.math.isfinite(v.load((i, k)))
+                )
+                for j in cutlass.range_constexpr(3):
+                    f[k, j] = F.load((i, 3 * k + j))
+                    valid = valid and cute.math.isfinite(f[k, j])
+            if not valid:
+                status.store(cutlass.Int32(1024), 0)
+            if plastic_volume_extent0 > 0:
+                determinant.store(cutlass.Float32(determinant3(f)) * plastic_volume.load(i), i)
+
+
+@aot_kernel("model_mpm_solver_grid_status")
+class GridStatusKernel(CuteKernel[StateSpec]):
+    @classmethod
+    def default_spec(cls) -> StateSpec:
+        return StateSpec(1)
+
+    aot_name = "grid_status"
+
+    def launch_config(self, workers: int = 1) -> LaunchConfig:
+        assert workers > 0
+        return LaunchConfig(grid=(1, 1, 1), block=(1, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        mpm_status: Read("int32", DYNAMIC_1D),
+        world_status: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        world_status_view: GMemReadWrite[I32] = GMemReadWrite(
+            WorldStatus(self.spec, world_status), alignment_bytes=4
+        )
+        self.kernel(views.mpm_status, world_status_view).launch(
+            grid=(1, 1, 1), block=(1, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def kernel(self, mpm_status: GMemRead[I32], world_status: GMemReadWrite[I32]) -> None:
+        if cute.arch.thread_idx()[0] == 0 and cutlass.Int32(mpm_status.load(0)) != 0:
+            world_status_active = world_status.load((0, 2)) == 0
+            if world_status_active:
+                world_status.store(cutlass.Int32(64), (0, 2))
+
+
+@aot_kernel("model_mpm_solver_compact_body_bulk")
+class CompactBodyBulkKernel(CuteKernel[StateSpec]):
+    @classmethod
+    def default_spec(cls) -> StateSpec:
+        return StateSpec(1)
+
+    aot_name = "compact_body_bulk"
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        assert n > 0
+        return LaunchConfig(grid=(1, 1, 1), block=(1, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        diagonal: ReadWrite("float32", DYNAMIC_2D),
+        layout: Read("int32", (SymDim("layout0"),)),
+        geometry_soft: Int32,
+        dofs: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        if dofs > 0:
+            self.kernel(*operands).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self, diagonal: GMemReadWrite[F32], layout: GMemRead[I32], geometry_soft: Int32, dofs: Int32
+    ) -> None:
+        if cute.arch.thread_idx()[0] == 0:
+            for i in cutlass.range(dofs):
+                diagonal.store(
+                    diagonal.load((0, 3 * geometry_soft + i)),
+                    (0, 3 * cutlass.Int32(layout.load(1)) + i),
+                )
+
+
+@aot_kernel("model_mpm_solver_plane_blocks")
+class PlaneBlocksKernel(CuteKernel[StateSpec]):
+    default_spec = StateSpec
+
+    aot_name = "plane_blocks"
+
+    def launch_config(self, workers: int) -> LaunchConfig:
+        assert workers > 0
+        return LaunchConfig(grid=(workers, 1, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        integers: Read("int32", DYNAMIC_2D),
+        scalars: Read("float32", DYNAMIC_2D),
+        positions: Read("float32", DYNAMIC_3D),
+        plane_table: Read("float32", DYNAMIC_3D),
+        plane_active: Read("int32", DYNAMIC_3D),
+        plane_state: Read("float32", DYNAMIC_4D),
+        plane_tangent: Read("float32", DYNAMIC_4D),
+        plane_compliance: Read("float32", DYNAMIC_3D),
+        grid_ids: Read("int32", DYNAMIC_1D),
+        layout: Read("int32", DYNAMIC_1D),
+        mapped: Read("int32", DYNAMIC_2D),
+        weights: Read("float32", DYNAMIC_2D),
+        rows: Read("int32", DYNAMIC_1D),
+        metadata: Read("int32", DYNAMIC_2D),
+        soft: Int32,
+        workers: Int32,
+        coefficients: Write("float32", DYNAMIC_1D, addressable=True),
+        inverse: Write("float32", DYNAMIC_2D, addressable=True),
+        rhs: Write("float32", DYNAMIC_1D, addressable=True),
+        diagnostic: Write("int32", DYNAMIC_2D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        coefficients_view: GMemWrite[F32] = GMemWrite(
+            VectorAdd(self.spec, coefficients.iterator), alignment_bytes=4
+        )
+        inverse_view: GMemWrite[F32] = GMemWrite(
+            MatrixAdd(
+                self.spec, inverse.iterator, cutlass.Int64(cute.get(inverse.stride, mode=[0]))
+            ),
+            alignment_bytes=4,
+        )
+        rhs_view: GMemWrite[F32] = GMemWrite(VectorAdd(self.spec, rhs.iterator), alignment_bytes=4)
+        diagnostic_view: GMemWrite[I32] = GMemWrite(
+            AtomicFlags(self.spec, diagnostic.iterator), alignment_bytes=4
+        )
+        self.kernel(
+            views.integers,
+            views.scalars,
+            views.positions,
+            views.plane_table,
+            views.plane_active,
+            views.plane_state,
+            views.plane_tangent,
+            views.plane_compliance,
+            views.grid_ids,
+            views.layout,
+            views.mapped,
+            views.weights,
+            views.rows,
+            views.metadata,
+            soft,
+            coefficients_view,
+            inverse_view,
+            rhs_view,
+            diagnostic_view,
+            cute.size(grid_ids, mode=[0]),
+            cute.size(plane_table, mode=[1]),
+            cute.size(plane_state, mode=[2]),
+            cute.size(mapped, mode=[0]),
+        ).launch(grid=(workers, 1, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        integers: GMemRead[I32],
+        scalars: GMemRead[F32],
+        positions: GMemRead[F32],
+        plane_table: GMemRead[F32],
+        plane_active: GMemRead[I32],
+        plane_state: GMemRead[F32],
+        plane_tangent: GMemRead[F32],
+        plane_compliance: GMemRead[F32],
+        grid_ids: GMemRead[I32],
+        layout: GMemRead[I32],
+        mapped: GMemRead[I32],
+        weights: GMemRead[F32],
+        rows: GMemRead[I32],
+        metadata: GMemRead[I32],
+        soft: Int32,
+        coefficients: GMemWrite[F32],
+        inverse: GMemWrite[F32],
+        rhs: GMemWrite[F32],
+        diagnostic: GMemWrite[I32],
+        grid_ids_extent0: Int32,
+        plane_table_extent1: Int32,
+        plane_state_extent2: Int32,
+        mapped_extent0: Int32,
+    ) -> None:
+        first = grid_ids_extent0
+        start_index = (
+            cute.arch.block_idx()[0] * cute.arch.block_dim()[0] + cute.arch.thread_idx()[0]
+        )
+        for index in cutlass.range(start_index, 3 * (soft - first), cute.arch.grid_dim()[0] * 128):
+            vertex, axis = (first + index // 3, index % 3)
+            live = cutlass.Boolean(False)
+            for plane in cutlass.range(plane_table_extent1):
+                live = live or plane_active.load((plane, vertex, 0)) != 0
+            if live:
+                h = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+                force = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
+                for j in cutlass.range_constexpr(3):
+                    h[j] = 0.0
+                plane_axis_response(
+                    integers,
+                    scalars,
+                    positions,
+                    plane_table,
+                    plane_active,
+                    plane_state,
+                    (plane_tangent,),
+                    (plane_compliance,),
+                    vertex,
+                    axis,
+                    h,
+                    force,
+                    plane_table_extent1,
+                    plane_state_extent2,
+                )
+                ids = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Int32)
+                ws = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
+                embedded = mapped_extent0
+                for i in cutlass.range_constexpr(4):
+                    ids[i], ws[i] = (-1, 0.0)
+                    if vertex < first + embedded:
+                        ids[i] = mapped.load((vertex - first, i))
+                        ws[i] = weights.load((vertex - first, i))
+                    elif i == 0:
+                        ids[i] = layout.load(0) + vertex - first - embedded
+                        ws[i] = 1.0
+                    if ids[i] >= 0:
+                        geometry = ids[i] if vertex < first + embedded else vertex
+                        flags = cutlass.Int32(integers.load((0, Field.particle_flags)))
+                        if cutlass.Int32(integers.load((0, flags + geometry))) & 1 == 0:
+                            ws[i] = 0.0
+                for i in cutlass.range_constexpr(4):
+                    row = ids[i]
+                    if row >= 0 and ws[i] != 0:
+                        rhs.store(ws[i] * force[0], 3 * row + axis)
+                        for j in cutlass.range_constexpr(4):
+                            col = ids[j]
+                            if col >= row and ws[j] != 0:
+                                at = find_column(
+                                    metadata, rows.load(4 * row), rows.load(4 * row + 1), col
+                                )
+                                if at < rows.load(4 * row + 1) and metadata.load((at, 0)) == col:
+                                    for k in cutlass.range_constexpr(3):
+                                        entry = ws[i] * ws[j] * h[k]
+                                        coefficients.store(entry, 9 * at + 3 * axis + k)
+                                        if row == col:
+                                            inverse.store(entry, (3 * row + axis, 3 + k))
+                                else:
+                                    diagnostic.store(cutlass.Int32(1), 0)
+
+
+@aot_kernel("model_mpm_solver_bulk_diagonal")
+@variants(BulkSpec(False), BulkSpec(True))
+class BulkDiagonalKernel(CuteKernel[BulkSpec]):
+    @classmethod
+    def default_spec(cls) -> BulkSpec:
+        return BulkSpec(False)
+
+    aot_name = "bulk_diagonal"
+
+    def launch_config(self, workers: int) -> LaunchConfig:
+        assert workers > 0
+        return LaunchConfig(grid=(workers, 1, 1), block=(64, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        forces: Read("float32", DYNAMIC_2D),
+        inverse: Write("float32", DYNAMIC_2D),
+        rhs: Write("float32", DYNAMIC_1D),
+        grid_ids: Read("int32", DYNAMIC_1D),
+        layout: Read("int32", DYNAMIC_1D),
+        integers: Read("int32", DYNAMIC_2D),
+        positions: Read("float32", DYNAMIC_3D),
+        scalars: Read("float32", DYNAMIC_2D),
+        incidence: Read("int32", DYNAMIC_1D),
+        material_offsets: Read("int32", DYNAMIC_2D),
+        ids: Read("int32", DYNAMIC_2D),
+        diagonal: Write("float32", DYNAMIC_2D),
+        mpm_dt: Float32,
+        tri_count: Int32,
+        workers: Int32,
+        factors: Read("float32", DYNAMIC_2D, addressable=True),
+        diagnostic: Write("int32", DYNAMIC_2D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        factors_view: GMemRead[F32] = GMemRead(
+            MaterialFactors(FactorSpec(), factors), alignment_bytes=4
+        )
+        diagnostic_view: GMemWrite[I32] = GMemWrite(
+            AtomicFlags(self.spec, diagnostic.iterator), alignment_bytes=4
+        )
+        self.kernel(
+            views.forces,
+            views.inverse,
+            views.rhs,
+            views.grid_ids,
+            views.layout,
+            views.integers,
+            views.positions,
+            views.scalars,
+            views.incidence,
+            views.material_offsets,
+            views.ids,
+            views.diagonal,
+            mpm_dt,
+            tri_count,
+            factors_view,
+            diagnostic_view,
+            cute.size(grid_ids, mode=[0]),
+            cute.size(ids, mode=[0]),
+        ).launch(grid=(workers, 1, 1), block=(64, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        forces: GMemRead[F32],
+        inverse: GMemWrite[F32],
+        rhs: GMemWrite[F32],
+        grid_ids: GMemRead[I32],
+        layout: GMemRead[I32],
+        integers: GMemRead[I32],
+        positions: GMemRead[F32],
+        scalars: GMemRead[F32],
+        incidence: GMemRead[I32],
+        material_offsets: GMemRead[I32],
+        ids: GMemRead[I32],
+        diagonal: GMemWrite[F32],
+        mpm_dt: Float32,
+        tri_count: Int32,
+        factors: GMemRead[F32],
+        diagnostic: GMemWrite[I32],
+        grid_ids_extent0: Int32,
+        ids_extent0: Int32,
+    ) -> None:
+        lane = cute.arch.block_idx()[0] * cute.arch.block_dim()[0] + cute.arch.thread_idx()[0]
+        for row in cutlass.range(
+            cutlass.Int32(layout.load(0)) + lane,
+            cutlass.Int32(layout.load(1)),
+            cute.arch.grid_dim()[0] * 64,
+        ):
+            vertex = geometry_row(layout, grid_ids_extent0, ids_extent0, row)
+            h = cute.make_rmem_tensor(
+                cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32
+            )
+            force = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+            for a in cutlass.range_constexpr(3):
+                for b in cutlass.range_constexpr(3):
+                    h[a, b] = 0.0
+            vertex_force(
+                material_offsets,
+                incidence,
+                forces,
+                vertex,
+                force,
+                (factors,),
+                h,
+                tri_count,
+                self.spec.reinforced,
+            )
+            free = (
+                cutlass.Int32(
+                    integers.load(
+                        (0, cutlass.Int32(integers.load((0, Field.particle_flags))) + vertex)
+                    )
+                )
+                & 1
+                != 0
+            )
+            for a in cutlass.range_constexpr(3):
+                force[a] += add_inertia(integers, scalars, positions, vertex, a, h, mpm_dt)
+                rhs.store(force[a] if free else 0.0, 3 * row + a)
+                for b in cutlass.range_constexpr(3):
+                    inverse.store(h[a, b], (3 * row + a, 3 + b))
+                value = h[a, a] if free else cutlass.Float32(0.0)
+                diagonal.store(value, (0, 3 * row + a))
+                if free and (value <= 0 or not cute.math.isfinite(value)):
+                    diagnostic.store(cutlass.Int32(1), 0)
+
+
+@aot_kernel("solver_mpm_local_has_rows")
+class HasRowsKernel(CuteKernel[StateSpec]):
+    @classmethod
+    def default_spec(cls) -> StateSpec:
+        return StateSpec(1)
+
+    aot_name = "has_rows"
+
+    def launch_config(self, n: int = 1) -> LaunchConfig:
+        assert n == 1
+        return LaunchConfig(grid=(1, 1, 1), block=(1, 1, 1))
+
+    @cute.jit
+    def launch(
+        self, count: Read("int32", (SymDim("count0"),)), handle: Uint64, stream: CuteStreamLike
+    ) -> None:
+        self.kernel(*operands).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(self, count: GMemRead[I32], handle: Uint64) -> None:
+        set_conditional(handle, cutlass.Uint32(count.load(0) != 0))

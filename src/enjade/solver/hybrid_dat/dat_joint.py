@@ -55,13 +55,9 @@ class RowLaunch:
     ) -> None:
         self.program = program
         self.buffers = args
-        self.inputs = tuple(
-            x.cute_flat if isinstance(x, gpu.Tensor) else x for x in args
-        )
+        self.inputs = tuple(x.cute_flat if isinstance(x, gpu.Tensor) else x for x in args)
         self.grid = () if blocks is None else (cutlass.Int32(blocks),)
 
     def __call__(self, *handles: int) -> None:
         stream = gpu.current_stream().native_handle
-        self.program(
-            *self.inputs, *(cutlass.Uint64(h) for h in handles), *self.grid, stream
-        )
+        self.program(*self.inputs, *(cutlass.Uint64(h) for h in handles), *self.grid, stream)

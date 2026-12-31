@@ -24,9 +24,7 @@ class RetirementCounter(KernelComponent[RetirementSpec]):
         self._address = address
 
     def __getitem__(self, index: IndexLike) -> Int32:
-        return cute.arch.atomic_add(
-            self._address + cutlass.Int32(index), cutlass.Int32(1)
-        )
+        return cute.arch.atomic_add(self._address + cutlass.Int32(index), cutlass.Int32(1))
 
 
 class RetirementControl(KernelComponent[RetirementSpec]):

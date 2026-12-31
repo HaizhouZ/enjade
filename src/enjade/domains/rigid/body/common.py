@@ -86,10 +86,7 @@ def assemble_inertia(
                     (R[j, a] - cutlass.Float32(inertia.load((w, body, 3 + 3 * j + a))))
                     * S[a, b]
                     * R[k, b]
-                    - (
-                        R[k, a]
-                        - cutlass.Float32(inertia.load((w, body, 3 + 3 * k + a)))
-                    )
+                    - (R[k, a] - cutlass.Float32(inertia.load((w, body, 3 + 3 * k + a))))
                     * S[a, b]
                     * R[j, b]
                 ) * invdt2
@@ -111,9 +108,7 @@ def publish(
     body_count: int | Integer,
 ) -> None:
     soft_n = displacement_count - 2 * body_count
-    inv = cute.make_rmem_tensor(
-        cute.make_ordered_layout((6, 6), order=(1, 0)), cutlass.Float32
-    )
+    inv = cute.make_rmem_tensor(cute.make_ordered_layout((6, 6), order=(1, 0)), cutlass.Float32)
     valid = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Int32)
     inverse6(h, inv, valid)
     if cutlass.Int32(mode.load(body)) == 0 and valid[0] == 0:
@@ -121,15 +116,9 @@ def publish(
     for a in cutlass.range_constexpr(6):
         row, col = (soft_n + 2 * body + a // 3, a % 3)
         for b in cutlass.range_constexpr(6):
-            value = (
-                inv[a, b]
-                if cutlass.Int32(mode.load(body)) == 0 and valid[0] != 0
-                else 0.0
-            )
+            value = inv[a, b] if cutlass.Int32(mode.load(body)) == 0 and valid[0] != 0 else 0.0
             inverse.store(value, (body, a, b, w))
-        residual.store(
-            f[a] if cutlass.Int32(mode.load(body)) == 0 else 0.0, (row, col, w)
-        )
+        residual.store(f[a] if cutlass.Int32(mode.load(body)) == 0 else 0.0, (row, col, w))
         displacement.store(0.0, (row, col, w))
 
 
@@ -192,8 +181,7 @@ def chunk_contact(
         v = cutlass.Int32(ids.load((w, h, slot)))
         if v >= 0:
             body_active = (
-                cutlass.Int32(I.load(cutlass.Int32(layout.load(Field.vertex_body)) + v))
-                == body
+                cutlass.Int32(I.load(cutlass.Int32(layout.load(Field.vertex_body)) + v)) == body
             )
             if body_active:
                 first = min(first, h)
@@ -204,20 +192,15 @@ def chunk_contact(
                         material = cutlass.Float32(points.load((v - soft, i, w)))
                         if cutlass.const_expr(analytic):
                             contact_data_active = (
-                                cutlass.Float32(contact_data.load((w, 16 + h, slot)))
-                                > 0
+                                cutlass.Float32(contact_data.load((w, 16 + h, slot))) > 0
                             )
                             if contact_data_active:
                                 material = cutlass.Float32(
                                     contact_data.load((w, 20 + 3 * h + i, slot))
                                 )
-                        lever[i] += (
-                            cutlass.Float32(weights.load((w, h, slot))) * material
-                        )
+                        lever[i] += cutlass.Float32(weights.load((w, h, slot))) * material
                 elif cutlass.const_expr(analytic):
-                    point = cute.make_rmem_tensor(
-                        cute.make_layout((3,)), cutlass.Float32
-                    )
+                    point = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
                     corner_position(
                         contact_data,
                         BodyPose,
@@ -240,9 +223,7 @@ def chunk_contact(
                             Q.load((v, i)) - BodyPose.load((w, body, i))
                         )
     if corner == first:
-        K = cute.make_rmem_tensor(
-            cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32
-        )
+        K = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
         for i in cutlass.range_constexpr(3):
             for j in cutlass.range_constexpr(3):
                 K[i, j] = inputs.load((w, slot, 11 + sym_index(i, j, 3)))
@@ -352,18 +333,14 @@ def chunk_plane(
                             slip[k] = x[k] - F.load(
                                 cutlass.Int32(layout.load(Field.old_q)) + 3 * vertex + k
                             )
-                        lam[k] = cutlass.Float32(
-                            plane_state.load((plane, vertex, k, w))
-                        )
+                        lam[k] = cutlass.Float32(plane_state.load((plane, vertex, k, w)))
                     depth = (
                         cutlass.Float32(plane_table.load((w, plane, 3)))
                         + cutlass.Float32(
                             scalars.load(
                                 (
                                     w,
-                                    cutlass.Int32(
-                                        integers.load((w, Field.collision_thickness))
-                                    )
+                                    cutlass.Int32(integers.load((w, Field.collision_thickness)))
                                     + vertex,
                                 )
                             )
@@ -378,9 +355,7 @@ def chunk_plane(
                         cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32
                     )
                     for j in cutlass.range_constexpr(2):
-                        st[j] = area * plane_tangent_compliance.load(
-                            (plane, vertex, j, w)
-                        )
+                        st[j] = area * plane_tangent_compliance.load((plane, vertex, j, w))
                     _, ns = projected_force(
                         normal,
                         slip,
@@ -419,11 +394,6 @@ def chunk_plane(
             else:
                 for i in cutlass.range_constexpr(3):
                     lever[i] = points.load((vertex - soft_n, i, w))
-                    if (
-                        analytic
-                        and cutlass.Float32(plane_state.load((index, vertex, 7, w))) > 0
-                    ):
-                        lever[i] = cutlass.Float32(
-                            plane_state.load((index, vertex, 4 + i, w))
-                        )
+                    if analytic and cutlass.Float32(plane_state.load((index, vertex, 7, w))) > 0:
+                        lever[i] = cutlass.Float32(plane_state.load((index, vertex, 4 + i, w)))
                 contact_diagonal(accum, 1.0, lever, cf, ch)

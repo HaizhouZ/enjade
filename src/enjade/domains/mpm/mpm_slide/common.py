@@ -24,9 +24,7 @@ def particle_position(x: GMemRead[F32], p: int | Integer) -> LocalTensor:
 
 @common_kernel
 @cute.jit
-def particle_row(
-    g: GMemRead[F32], particle: int | Integer, axis: int | Integer
-) -> LocalTensor:
+def particle_row(g: GMemRead[F32], particle: int | Integer, axis: int | Integer) -> LocalTensor:
     (row,) = local_arrays(1)
     for k in cutlass.range_constexpr(3):
         row[k] = g.load(9 * particle + 3 * axis + k)
@@ -95,10 +93,7 @@ def sweep(
     if cutlass.const_expr(clip):
         for k in cutlass.range_constexpr(3):
             normal[k] = max(
-                0.0,
-                abs(rel[k])
-                - motion_field.load(3 * i + k)
-                - motion_field.load(3 * j + k),
+                0.0, abs(rel[k]) - motion_field.load(3 * i + k) - motion_field.load(3 * j + k)
             )
             if rel[k] < 0.0:
                 normal[k] = -normal[k]
@@ -110,23 +105,9 @@ def sweep(
                 for k in cutlass.range_constexpr(3):
                     normal[k] /= length
                 closing = support(
-                    i,
-                    normal,
-                    cutlass.Float32(1.0),
-                    cutlass.Float32(1.0),
-                    mapped,
-                    w,
-                    delta,
-                    alpha,
+                    i, normal, cutlass.Float32(1.0), cutlass.Float32(1.0), mapped, w, delta, alpha
                 ) + support(
-                    j,
-                    normal,
-                    cutlass.Float32(-1.0),
-                    cutlass.Float32(1.0),
-                    mapped,
-                    w,
-                    delta,
-                    alpha,
+                    j, normal, cutlass.Float32(-1.0), cutlass.Float32(1.0), mapped, w, delta, alpha
                 )
                 bound = limit(
                     cutlass.Float32(dot(rel, normal) - radius),
@@ -137,23 +118,9 @@ def sweep(
                 for k in cutlass.range_constexpr(3):
                     rel[k] /= anchor
                 closing = support(
-                    i,
-                    rel,
-                    cutlass.Float32(1.0),
-                    cutlass.Float32(1.0),
-                    mapped,
-                    w,
-                    delta,
-                    alpha,
+                    i, rel, cutlass.Float32(1.0), cutlass.Float32(1.0), mapped, w, delta, alpha
                 ) + support(
-                    j,
-                    rel,
-                    cutlass.Float32(-1.0),
-                    cutlass.Float32(1.0),
-                    mapped,
-                    w,
-                    delta,
-                    alpha,
+                    j, rel, cutlass.Float32(-1.0), cutlass.Float32(1.0), mapped, w, delta, alpha
                 )
                 radial = limit(
                     cutlass.Float32(anchor - radius),
@@ -215,9 +182,7 @@ def sweep(
                     for k in cutlass.range_constexpr(3):
                         normal[k] /= dist
                         motion[k] = (-motion[k] - gap * normal[k]) / dt
-                    reduced = (
-                        mass.load(i) * mass.load(j) / (mass.load(i) + mass.load(j))
-                    )
+                    reduced = mass.load(i) * mass.load(j) / (mass.load(i) + mass.load(j))
                     if project_recovered_force(normal, settings.load(2), motion) <= 0.0:
                         motion.fill(0.0)
                     else:
@@ -228,10 +193,7 @@ def sweep(
                         if dot(motion, motion) > 0.0:
                             distance = 0.0
                         score = (
-                            cutlass.Uint64(
-                                ~cutlass.Float32(distance).bitcast(cutlass.Uint32)
-                            )
-                            << 32
+                            cutlass.Uint64(~cutlass.Float32(distance).bitcast(cutlass.Uint32)) << 32
                         )
                         cells = n * n * n
                         size = mass_extent0

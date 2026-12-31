@@ -11,9 +11,7 @@ from enjade.execution.scheduler.queues.workspace import PeakWorkspace
 
 @common_kernel
 @cute.jit
-def max_abs(
-    values: GMemRead[F32], n: Int32, start: Int32, stride: int | Int32
-) -> Float32:
+def max_abs(values: GMemRead[F32], n: Int32, start: Int32, stride: int | Int32) -> Float32:
     peak = cutlass.Float32(0)
     for i in cutlass.range(start, n, stride):
         x = abs(values.load(i))

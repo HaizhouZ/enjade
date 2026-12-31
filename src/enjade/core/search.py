@@ -57,9 +57,7 @@ class SearchReport(TypedDict, total=False):
     incremental_local: list[dict[str, int]]
 
 
-type SearchCalls = tuple[
-    Callable[[], object], Callable[[], object], Callable[[], object]
-]
+type SearchCalls = tuple[Callable[[], object], Callable[[], object], Callable[[], object]]
 type SearchPass = tuple[SearchTree, SearchCalls]
 type SearchTopology = tuple[NDArray[np.int32], NDArray[np.int32], NDArray[np.int32]]
 
@@ -106,9 +104,7 @@ def _metadata(
         if layout[Field.collision_vertex_mask]
         else np.ones(nv, bool)
     )
-    with allow_host_comm(
-        reason="Inspect collision layout before binding search kernels"
-    ):
+    with allow_host_comm(reason="Inspect collision layout before binding search kernels"):
         wide = t.Wide[0].numpy(expected=np.int32)
         tree = t.Tree[0].numpy(expected=np.int32)
     L = t.Dop.shape[1]
@@ -137,9 +133,7 @@ def _metadata(
         else part(Field.surface_tri_indices, L * 3).reshape(-1, 3)
     )
 
-    def items(
-        v: NDArray[np.int32] | NDArray[np.int64],
-    ) -> NDArray[np.int32] | NDArray[np.int64]:
+    def items(v: NDArray[np.int32] | NDArray[np.int64]) -> NDArray[np.int32] | NDArray[np.int64]:
         f = masked[v].all(1).astype("i") + 2 * prescribed[v].all(1)
         group = groups[v[:, 0]]
         f |= np.where((groups[v] == group[:, None]).all(1), group << 2, 0)
@@ -148,9 +142,7 @@ def _metadata(
     m = items(ids)
     if not k:
         m = np.vstack([m, items(np.arange(nv)[:, None])])
-    with allow_host_comm(
-        reason="Inspect collision layout before binding search kernels"
-    ):
+    with allow_host_comm(reason="Inspect collision layout before binding search kernels"):
         Q = t.QueryPlan[0, : L if k else layout[Field.collision_vertex_count]].numpy(
             expected=np.int32
         )
@@ -196,19 +188,9 @@ class PageTable:
             or d.Mask.data_ptr() % 16
         ):
             raise ValueError("Invalid mesh page layout")
-        (
-            ctrl,
-            dirty,
-            free,
-            pages,
-            state,
-            heads,
-            lengths,
-            changed,
-            mask,
-            counts,
-            status,
-        ) = (tensor.cute_flat for tensor in fields)
+        (ctrl, dirty, free, pages, state, heads, lengths, changed, mask, counts, status) = (
+            tensor.cute_flat for tensor in fields
+        )
         kernels = scheduler_kernels().queues.kernel
         budget = d.world.mesh_budget
         assert budget is not None
@@ -282,10 +264,7 @@ class LocalRows:
         self.groups, self.width = groups, width
 
     def launch(
-        self,
-        spatial: bool,
-        vertices: cute.Tensor | None = None,
-        nodes: cute.Tensor | None = None,
+        self, spatial: bool, vertices: cute.Tensor | None = None, nodes: cute.Tensor | None = None
     ) -> None:
         tree, d = self.tree, self.tree.data
         ee = tree.kind == 1
@@ -347,10 +326,7 @@ class GridRows:
         self.bins, self.cell, self.warps = bins, cell, warps
 
     def launch(
-        self,
-        spatial: bool,
-        vertices: cute.Tensor | None = None,
-        nodes: cute.Tensor | None = None,
+        self, spatial: bool, vertices: cute.Tensor | None = None, nodes: cute.Tensor | None = None
     ) -> None:
         if not len(self.plan):
             return
@@ -396,13 +372,7 @@ def grid_words(leaves: int, bins: int) -> int:
     # grid.py stores a count in the padded header and 32 (group, mask)
     # pairs after the leaves for incremental vertex-triangle searches.
     changed_words = 2 * 32
-    return (
-        (1 + slot_words) * bins
-        + 4
-        + 16 * ((leaves + 31) // 32)
-        + 8 * leaves
-        + changed_words
-    )
+    return (1 + slot_words) * bins + 4 + 16 * ((leaves + 31) // 32) + 8 * leaves + changed_words
 
 
 def grid_plan(
@@ -424,9 +394,7 @@ def grid_plan(
         # Prefix maxima also handle trees stored out of node-index order.
         items = items.copy()
         own = order[:, 1]
-        items[order[:, 0], 2] = (
-            np.searchsorted(np.maximum.accumulate(own), own, side="right") // 32
-        )
+        items[order[:, 0], 2] = np.searchsorted(np.maximum.accumulate(own), own, side="right") // 32
     bins, warps = budget.frontier(nl, len(q), pairs)
     cell = 1.0  # Group-only traversal never hashes.
     if bins:
@@ -435,13 +403,9 @@ def grid_plan(
         points = positions[items[order[:, 0], : 2 if kind else 3]]
         low, high = points.min(axis=1), points.max(axis=1)
         spans = (high - low).max(axis=1)
-        boxes = np.ascontiguousarray(
-            np.column_stack((low + high, spans)), dtype=np.float32
-        )
+        boxes = np.ascontiguousarray(np.column_stack((low + high, spans)), dtype=np.float32)
         choices = np.unique(
-            np.asarray(
-                np.quantile(spans, (0.5, 0.75, 0.95, 1.0)) + 4 * slack, dtype=np.float32
-            )
+            np.asarray(np.quantile(spans, (0.5, 0.75, 0.95, 1.0)) + 4 * slack, dtype=np.float32)
         )
         choices = choices[np.isfinite(choices) & (choices > 0)]
         if choices.size:
@@ -479,9 +443,8 @@ class ForcedSearch:
             tuple(
                 t.terminal_filter(
                     min(
-                        schedule.budget.filter_grid(d.world.contact_grid),
-                        (d.capacity + 127) // 128,
-                    ),
+                        schedule.budget.filter_grid(d.world.contact_grid), (d.capacity + 127) // 128
+                    )
                 )
                 for t in trees
             )
@@ -489,9 +452,7 @@ class ForcedSearch:
             else filters
         )
         if d.search_delta.strides[-2:] != (4, 1) or d.search_delta.shape[-1] != 4:
-            raise ValueError(
-                "Mesh search requires four packed motion components per vertex"
-            )
+            raise ValueError("Mesh search requires four packed motion components per vertex")
         common = (
             g.positions,
             d.search_delta,
@@ -519,11 +480,7 @@ class ForcedSearch:
         ]
 
     def bind_table(
-        self,
-        tables: list[gpu.Tensor],
-        limits: gpu.Tensor,
-        pad: float,
-        count: gpu.Tensor,
+        self, tables: list[gpu.Tensor], limits: gpu.Tensor, pad: float, count: gpu.Tensor
     ) -> None:
         # Uncached traversal never needs a guard stream or rejection counters.
         self.branch = gpu.conditional_stream()
@@ -551,9 +508,7 @@ class ForcedSearch:
                     ee = tree.kind == 1
                     budget = self.d.world.mesh_budget
                     assert budget is not None
-                    scheduler_kernels().broadphase.kernel.pairs(
-                        ee, self.spatial and not ee
-                    )(
+                    scheduler_kernels().broadphase.kernel.pairs(ee, self.spatial and not ee)(
                         *env,
                         pairs.cute_flat,
                         budget.workers(len(pairs)),
@@ -591,19 +546,13 @@ class ForcedSearch:
         if self.table is None or not gpu.is_current_stream_capturing():
             self.traverse()
         else:
-            gpu.graph_switch(
-                self.branch, self.decide, (self.inspect_table, self.traverse)
-            )
+            gpu.graph_switch(self.branch, self.decide, (self.inspect_table, self.traverse))
         if not self.spatial:
             self.pages.allocate()
 
 
 def _pair_audit(
-    budget: MeshBudget,
-    queue: gpu.Tensor,
-    sizes: gpu.Tensor,
-    capacity: int,
-    counts: gpu.Tensor,
+    budget: MeshBudget, queue: gpu.Tensor, sizes: gpu.Tensor, capacity: int, counts: gpu.Tensor
 ) -> Callable[[int], None]:
     """Bind one independent comparison buffer per queue, retained through graph capture."""
     slots = gpu.empty(2 << (2 * capacity - 1).bit_length(), dtype=gpu.int64)
@@ -647,10 +596,7 @@ class PageCache:
     """Schedule incremental BVH and page work after the anchor generation."""
 
     def __init__(
-        self,
-        budget: MeshBudget,
-        counters: Mapping[str, gpu.Tensor],
-        contact_grid: int | None,
+        self, budget: MeshBudget, counters: Mapping[str, gpu.Tensor], contact_grid: int | None
     ) -> None:
         self.budget = budget
         assert contact_grid is not None
@@ -692,13 +638,9 @@ class PageCache:
                 eager_publish()
                 rebuild()
             elif queues is not None:
-                gpu.graph_switch(
-                    stream, publish.with_handle, (queues[0], rebuild, queues[1])
-                )
+                gpu.graph_switch(stream, publish.with_handle, (queues[0], rebuild, queues[1]))
             else:
-                with gpu.conditional(
-                    gpu.ConditionalMode.IF, stream, publish.with_handle
-                ):
+                with gpu.conditional(gpu.ConditionalMode.IF, stream, publish.with_handle):
                     rebuild()
 
         return dispatch
@@ -734,9 +676,7 @@ class MeshSearch(PageCache):
                 raise RuntimeError("Global CCD needs a single mesh anchor binding")
             return
         if self.stages.keys() != {"anchor", "terminal"}:
-            raise RuntimeError(
-                "Mesh Hybrid DAT needs both anchor and terminal bindings"
-            )
+            raise RuntimeError("Mesh Hybrid DAT needs both anchor and terminal bindings")
 
     def forced(
         self,
@@ -760,9 +700,7 @@ class MeshSearch(PageCache):
         if not self.audit:
             return fast
         assert broad is not None
-        return self._compare(
-            job, (*reference, broad), fast, self.counters[name + "_keys"]
-        )
+        return self._compare(job, (*reference, broad), fast, self.counters[name + "_keys"])
 
     @staticmethod
     def _compare(
@@ -830,9 +768,7 @@ class MeshSearch(PageCache):
         return launch
 
     def report(self, counters: np.void) -> SearchReport:
-        with allow_host_comm(
-            reason="Decode search and cache statistics for the host report"
-        ):
+        with allow_host_comm(reason="Decode search and cache statistics for the host report"):
             clean, dirty, dense = counters["cache"][0].tolist()
         info: SearchReport = {"route": self.reason, "cache": [clean, dirty]}
         if self.page_grids is not None:
@@ -845,9 +781,7 @@ class MeshSearch(PageCache):
         if self.incremental_rows is not None:
             info["incremental_local"] = _local_counts(counters["incremental_local"])
         if self.incremental_audit:
-            with allow_host_comm(
-                reason="Decode search and cache statistics for the host report"
-            ):
+            with allow_host_comm(reason="Decode search and cache statistics for the host report"):
                 rows = [
                     counters["incremental_keys"][k, 0].tolist()
                     for k in sorted(self.incremental_audit)
@@ -935,9 +869,7 @@ def _capture_envelope(
     with allow_host_comm(
         reason="Compute the capture envelope from initial geometry before recording"
     ):
-        values = (gpu.stack(margins) if len(margins) > 1 else margins[0]).numpy(
-            expected=np.float32
-        )
+        values = (gpu.stack(margins) if len(margins) > 1 else margins[0]).numpy(expected=np.float32)
     pad = float(values.max()) + 2 * float(anchor.d.slack)
     for job in jobs[1:]:
         with allow_host_comm(
@@ -951,17 +883,12 @@ def _capture_envelope(
         raise ValueError("Nonfinite mesh coordinates at capture")
     radius = float(anchor.d.slack)
     pad = float(np.nextafter(np.float32(pad), np.float32(np.inf)))
-    limits = np.ascontiguousarray(
-        np.column_stack((low - radius, high + radius)), dtype="f"
-    )
+    limits = np.ascontiguousarray(np.column_stack((low - radius, high + radius)), dtype="f")
     return positions, limits, pad
 
 
 def filter_rigid_pairs(
-    pairs: NDArray[np.int32],
-    items: NDArray[np.int32],
-    kind: int,
-    layout: NDArray[np.int32],
+    pairs: NDArray[np.int32], items: NDArray[np.int32], kind: int, layout: NDArray[np.int32]
 ) -> NDArray[np.int32]:
     """Remove self pairs and excluded links before uploading the shared table."""
     bodies = int(layout[Field.body_count])
@@ -993,19 +920,14 @@ def _candidate_tables(
     buffers = [stage.d.query_rows]
     for job in schedule.stages.values():
         for tree in job.trees:
-            buffers.extend(
-                (tree.Bounds, tree.Wide, tree.Dop, tree.Tree, tree.QueryPlan)
-            )
+            buffers.extend((tree.Bounds, tree.Wide, tree.Dop, tree.Tree, tree.QueryPlan))
     remaining = sum(
-        b.numel() * b.element_size()
-        for b in {b.data_ptr(): b for b in buffers}.values()
+        b.numel() * b.element_size() for b in {b.data_ptr(): b for b in buffers}.values()
     )
     pair_bytes = 4 * np.dtype(np.int32).itemsize
     tables: list[NDArray[np.int32]] = []
     for tree, (nodes, items, q) in zip(stage.trees, topology, strict=True):
-        capacity = min(
-            remaining // pair_bytes, len(q) * tree.Dop.shape[1], np.iinfo(np.int32).max
-        )
+        capacity = min(remaining // pair_bytes, len(q) * tree.Dop.shape[1], np.iinfo(np.int32).max)
         storage = np.empty((capacity, 4), np.int32)
         n = runtime().vertex_schedule_prepare(
             nodes.ctypes.data,
@@ -1034,15 +956,12 @@ def _bind_group(group: Sequence[MeshSearch]) -> str:
     first = group[0]
     stage = first.stages["anchor"]
     positions, limits, pad = _capture_envelope(group)
-    with allow_host_comm(
-        reason="Inspect collision layout before binding search kernels"
-    ):
+    with allow_host_comm(reason="Inspect collision layout before binding search kernels"):
         layout = stage.g.integers[0].numpy(expected=np.int32)
     topology = [_metadata(tree, layout) for tree in stage.trees]
     tables = _candidate_tables(first, topology, layout, limits, pad)
     use_grid = all(
-        first.budget.supports_grid(len(q), int(stage.d.capacity))
-        for _, _, q in topology
+        first.budget.supports_grid(len(q), int(stage.d.capacity)) for _, _, q in topology
     )
     if tables is None:
         if not use_grid:
@@ -1055,9 +974,7 @@ def _bind_group(group: Sequence[MeshSearch]) -> str:
         device_limits = gpu.tensor(limits)
         for schedule in group:
             for name, job in schedule.stages.items():
-                job.bind_table(
-                    device_tables, device_limits, pad, schedule.counters[name]
-                )
+                job.bind_table(device_tables, device_limits, pad, schedule.counters[name])
 
     if use_grid:
         plans = [
@@ -1078,10 +995,7 @@ def _bind_group(group: Sequence[MeshSearch]) -> str:
         for schedule in group:
             work = gpu.empty(words, dtype=gpu.int32)
             for job in schedule.stages.values():
-                job.grid = [
-                    GridRows(t, job.scene[t.kind], *plans[t.kind], work)
-                    for t in job.trees
-                ]
+                job.grid = [GridRows(t, job.scene[t.kind], *plans[t.kind], work) for t in job.trees]
         return "live-grid" if tables is None else "guarded-grid"
 
     if not all(0 < len(q) <= stage.d.capacity for _, _, q in topology):

@@ -30,20 +30,13 @@ def validate_material(
                 value = (
                     cutlass.Float32(
                         scalars.load(
-                            (
-                                w,
-                                cutlass.Int32(integers.load((0, Field.tri_poses)))
-                                + 4 * e
-                                + c,
-                            )
+                            (w, cutlass.Int32(integers.load((0, Field.tri_poses))) + 4 * e + c)
                         )
                     )
                     / cutlass.Float32(scales_data.load(0))
                     if c < 4
                     else cutlass.Float32(
-                        scalars.load(
-                            (w, cutlass.Int32(integers.load((0, Field.tri_areas))) + e)
-                        )
+                        scalars.load((w, cutlass.Int32(integers.load((0, Field.tri_areas))) + e))
                     )
                     / cutlass.Float32(scales_data.load(1))
                 )
@@ -51,24 +44,14 @@ def validate_material(
                 value = (
                     cutlass.Float32(
                         scalars.load(
-                            (
-                                w,
-                                cutlass.Int32(
-                                    integers.load((0, Field.edge_rest_length))
-                                )
-                                + e,
-                            )
+                            (w, cutlass.Int32(integers.load((0, Field.edge_rest_length))) + e)
                         )
                     )
                     / cutlass.Float32(scales_data.load(2))
                     if c == 0
                     else cutlass.Float32(
                         scalars.load(
-                            (
-                                w,
-                                cutlass.Int32(integers.load((0, Field.edge_rest_angle)))
-                                + e,
-                            )
+                            (w, cutlass.Int32(integers.load((0, Field.edge_rest_angle))) + e)
                         )
                     )
                     / cutlass.Float32(scales_data.load(3))
@@ -88,9 +71,9 @@ def validate_material(
             m0 = cutlass.Float32(scalars.load((w, base)))
             ln = m0 + cutlass.Float32(scalars.load((w, base + 1)))
             normalized_ln = ln / cutlass.Float32(scales_data.load(7))
-            normalized_ratio = (
-                1.0 + m0 / signed_floor(ln, 1e-06) - 1.0
-            ) / cutlass.Float32(scales_data.load(8))
+            normalized_ratio = (1.0 + m0 / signed_floor(ln, 1e-06) - 1.0) / cutlass.Float32(
+                scales_data.load(8)
+            )
             invalid = invalid or not cute.math.isfinite(normalized_ln)
             invalid = invalid or not cute.math.isfinite(normalized_ratio)
         if invalid:
@@ -127,9 +110,7 @@ def write_element(
             elements.store(
                 cutlass.Uint32(
                     cutlass.Int32(
-                        integers.load(
-                            (0, integers.load((0, vertex_field)) + original * width + k)
-                        )
+                        integers.load((0, integers.load((0, vertex_field)) + original * width + k))
                     )
                 ),
                 (row, k),
@@ -152,40 +133,25 @@ def write_element(
         if kind == 0:
             geometry_raw = cutlass.Float32(
                 scalars.load(
-                    (
-                        0,
-                        cutlass.Int32(integers.load((0, Field.tri_poses)))
-                        + 4 * original
-                        + k,
-                    )
+                    (0, cutlass.Int32(integers.load((0, Field.tri_poses))) + 4 * original + k)
                 )
             )
         elif k == 0:
             geometry_raw = cutlass.Float32(
                 scalars.load(
-                    (
-                        0,
-                        cutlass.Int32(integers.load((0, Field.edge_rest_length)))
-                        + original,
-                    )
+                    (0, cutlass.Int32(integers.load((0, Field.edge_rest_length))) + original)
                 )
             )
         else:
             geometry_raw = cutlass.Float32(
                 scalars.load(
-                    (
-                        0,
-                        cutlass.Int32(integers.load((0, Field.edge_rest_angle)))
-                        + original,
-                    )
+                    (0, cutlass.Int32(integers.load((0, Field.edge_rest_angle))) + original)
                 )
             )
         geometry_scale = cutlass.Float32(scales_data.load(0 if kind == 0 else 2 + k))
         geometry_normalized = cutlass.Float32(geometry_raw / geometry_scale)
         geometry_value = cute.math.mul(
-            geometry_normalized,
-            geometry_scale,
-            rounding=cute.math.RoundingMode.NEAREST_EVEN,
+            geometry_normalized, geometry_scale, rounding=cute.math.RoundingMode.NEAREST_EVEN
         )
         elements.store(geometry_value.bitcast(cutlass.Uint32), (row, 7 + k))
         raw = cutlass.Float32(0)
@@ -193,9 +159,7 @@ def write_element(
             raw = m0 + m1
         else:
             raw = cutlass.Float32(scalars.load((0, base + k)))
-        normalized = cutlass.Float32(
-            raw / cutlass.Float32(scales_data.load(4 + kind * 6 + k))
-        )
+        normalized = cutlass.Float32(raw / cutlass.Float32(scales_data.load(4 + kind * 6 + k)))
         material_value = cute.math.mul(
             normalized,
             cutlass.Float32(scales_data.load(4 + kind * 6 + k)),
@@ -206,8 +170,7 @@ def write_element(
     if kind == 0:
         ln = cutlass.Float32(m0 + m1)
         normalized_ratio = cutlass.Float32(
-            (1.0 + m0 / signed_floor(ln, 1e-06) - 1.0)
-            / cutlass.Float32(scales_data.load(8))
+            (1.0 + m0 / signed_floor(ln, 1e-06) - 1.0) / cutlass.Float32(scales_data.load(8))
         )
         ratio = cute.math.mul(
             normalized_ratio,
@@ -217,9 +180,7 @@ def write_element(
         elements.store((cutlass.Float32(1) + ratio).bitcast(cutlass.Uint32), (row, 15))
         normalized_area = cutlass.Float32(
             cutlass.Float32(
-                scalars.load(
-                    (0, cutlass.Int32(integers.load((0, Field.tri_areas))) + original)
-                )
+                scalars.load((0, cutlass.Int32(integers.load((0, Field.tri_areas))) + original))
             )
             / cutlass.Float32(scales_data.load(1))
         )
@@ -245,9 +206,7 @@ def material_pair(tri_count: Int32, job: Int32) -> Int32:
 
 @common_kernel
 @cute.jit
-def material_key(
-    elements: GMemRead[U32], tri_count: Int32, job: Int32
-) -> tuple[Uint32, Uint32]:
+def material_key(elements: GMemRead[U32], tri_count: Int32, job: Int32) -> tuple[Uint32, Uint32]:
     code = material_pair(tri_count, job)
     e, a, b = code // 16, (code // 4) % 4, code % 4
     v, u = elements.load((e, a)), elements.load((e, b))

@@ -9,9 +9,7 @@ from kCuteDSL.types import CuteTensorLike
 from enjade.backend.math.common import cross, dot
 from enjade.backend.math.spec import LocalTensor
 from enjade.backend.views.common import leading_slice, local_arrays
-from enjade.core.geometry.features.components import (
-    ShapeStateData,
-)
+from enjade.core.geometry.features.components import ShapeStateData
 from enjade.core.geometry.simplex.common import (
     CanonicalFeature,
     canonical_edge_weights,
@@ -66,10 +64,7 @@ def _point(
 @common_kernel
 @cute.jit
 def _slope(
-    axial: float | Float,
-    radial: float | Float,
-    rho2: float | Float,
-    radius: float | Float,
+    axial: float | Float, radial: float | Float, rho2: float | Float, radius: float | Float
 ) -> float | Float:
     # Only the sign matters. Compare (axial + radial)*rho to radial*r
     # through the increasing map x -> x*abs(x), without a sqrt or divide.
@@ -123,19 +118,12 @@ def _segment(
         t = 0.5 * (min(D(1), max(D(0), mid - span)) + min(D(1), max(D(0), mid + span)))
     elif _slope(dz * (za - min(half, max(-half, za))), pv, pp, radius) < 0:
         t = D(1)
-        if (
-            _slope(
-                dz * (zb - min(half, max(-half, zb))), pv + vv, pp + 2 * pv + vv, radius
-            )
-            > 0
-        ):
+        if _slope(dz * (zb - min(half, max(-half, zb))), pv + vv, pp + 2 * pv + vv, radius) > 0:
             for _ in c.range(32, unroll=4):
                 t = (lo + hi) * 0.5
                 z = za + t * dz
                 rho2 = pp + t * (2 * pv + t * vv)
-                slope = _slope(
-                    dz * (z - min(half, max(-half, z))), pv + t * vv, rho2, radius
-                )
+                slope = _slope(dz * (z - min(half, max(-half, z))), pv + t * vv, rho2, radius)
                 lo = t if slope < 0 else lo
                 hi = t if slope > 0 else hi
     for k in c.range_constexpr(3):
@@ -146,11 +134,7 @@ def _segment(
 @common_kernel
 @cute.jit
 def _keep(
-    x: LocalTensor,
-    y: LocalTensor,
-    left: LocalTensor,
-    right: LocalTensor,
-    best: float | Float,
+    x: LocalTensor, y: LocalTensor, left: LocalTensor, right: LocalTensor, best: float | Float
 ) -> float | Float:
     (d,) = local_arrays(1, (3,), D)
     d.store(x.load() - y.load())
@@ -214,9 +198,7 @@ def _triangle(
             y[k] = x[k] + distance * normal[k]
         edges = 0
         for j in c.range_constexpr(3):
-            u.store(
-                leading_slice(tri, (j + 1) % 3).load() - leading_slice(tri, j).load()
-            )
+            u.store(leading_slice(tri, (j + 1) % 3).load() - leading_slice(tri, j).load())
             v.store(y.load() - leading_slice(tri, j).load())
             (side,) = local_arrays(1, (3,), D)
             cross(u, v, side)
@@ -228,13 +210,7 @@ def _triangle(
         edge = 0 if (edges & 1) != 0 else (1 if (edges & 2) != 0 else 2)
         edges &= edges - 1
         _segment(
-            leading_slice(tri, edge),
-            leading_slice(tri, (edge + 1) % 3),
-            axis,
-            radius,
-            half,
-            x,
-            y,
+            leading_slice(tri, edge), leading_slice(tri, (edge + 1) % 3), axis, radius, half, x, y
         )
         best = _keep(x, y, left, right, best)
     return best, outside
@@ -305,9 +281,7 @@ def _cylinders(
             for k in c.range_constexpr(3):
                 p[k] = a[k] if first else b[k]
                 q[k] = b[k] if first else a[k]
-                offset[k] = (h if height > 0 else -h) * p[k] + (
-                    -delta[k] if first else delta[k]
-                )
+                offset[k] = (h if height > 0 else -h) * p[k] + (-delta[k] if first else delta[k])
             cross(n, p, e)
             if not first:
                 for k in c.range_constexpr(3):
@@ -331,9 +305,7 @@ def _cylinders(
                     (D(0) if first else z0 * den + sine * xx),
                 )
                 axial = sine * (z - min(half * den, max(-half * den, z))) * chord
-                slope = _slope(
-                    axial, cosine * u * chord + abs(v) * xx, u * u + v * v, radius * den
-                )
+                slope = _slope(axial, cosine * u * chord + abs(v) * xx, u * u + v * v, radius * den)
                 lo = t if slope < 0 else lo
                 hi = t if slope > 0 else hi
             xx, yy = xx / den, yy / den
@@ -441,18 +413,12 @@ def pair_distance(
     result[w, row, 0] = c.Float32(gap) if separate else 0.0
     for k in c.range_constexpr(3):
         witness[k] = center[k] + c.Float32(right[k])
-        result[w, row, 1 + k] = (
-            origin[k] + center[k] + c.Float32(right[k] if swap else left[k])
-        )
-        result[w, row, 4 + k] = (
-            origin[k] + center[k] + c.Float32(left[k] if swap else right[k])
-        )
+        result[w, row, 1 + k] = origin[k] + center[k] + c.Float32(right[k] if swap else left[k])
+        result[w, row, 4 + k] = origin[k] + center[k] + c.Float32(left[k] if swap else right[k])
         if c.const_expr(normals is not None):
             assert normals is not None
             normals[w, row, k] = (
-                c.Float32((-delta[k] if swap else delta[k]) * inv_gap)
-                if separate
-                else 0.0
+                c.Float32((-delta[k] if swap else delta[k]) * inv_gap) if separate else 0.0
             )
     if c.const_expr(canonical is not None):
         assert canonical is not None

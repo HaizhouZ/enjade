@@ -103,9 +103,7 @@ class Certificate(KernelComponent[AdmissionSpec]):
 
     @cute.jit
     def fail(self, code: int) -> None:
-        cute.arch.atomic_cas(
-            self._header + 3, cmp=cutlass.Int32(0), val=cutlass.Int32(code)
-        )
+        cute.arch.atomic_cas(self._header + 3, cmp=cutlass.Int32(0), val=cutlass.Int32(code))
 
 
 class Publication(KernelComponent[AdmissionSpec]):

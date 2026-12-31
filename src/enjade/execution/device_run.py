@@ -58,9 +58,7 @@ class FrameLoop(StateRecord, lifetime=Lifetime.CAPTURE):
             for i, world in enumerate(worlds):
                 batch = batches[i] if batches else None
                 if batch is not None and batch.size != 1:
-                    raise ValueError(
-                        "Device recording requires independent PCGAlgo worlds"
-                    )
+                    raise ValueError("Device recording requires independent PCGAlgo worlds")
                 self.records.append(RunRecordingAlgo(world, batch, self))
         self.stream = gpu.conditional_stream()
 
@@ -76,9 +74,7 @@ class FrameLoop(StateRecord, lifetime=Lifetime.CAPTURE):
         )
 
     def capture_loop(self):
-        with gpu.conditional(
-            gpu.ConditionalMode.WHILE, self.stream, self._begin
-        ) as handle:
+        with gpu.conditional(gpu.ConditionalMode.WHILE, self.stream, self._begin) as handle:
             self._frame()
             self.call_finish(
                 self.state.cute_pointer,
@@ -115,8 +111,7 @@ class JointBuffers:
         self.column = 0 if mode == "position" else 2
         names = worlds[0].model.joint_names
         if not names or any(
-            w.model.joint_names != names or len(w.model.joints) != len(names)
-            for w in worlds
+            w.model.joint_names != names or len(w.model.joints) != len(names) for w in worlds
         ):
             raise ValueError("joint_io requires matching named joints in all worlds")
         self.planes = gpu.empty((3, len(worlds), len(names)))
@@ -160,11 +155,7 @@ class RunRecordingAlgo(StateRecord, lifetime=Lifetime.CAPTURE):
         self.history = batch.contact_history if batch else None
         self.plane = batch.plane_data if batch else None
         self.run_state = run.state
-        self.pose = (
-            batch.rigid_data.committed
-            if batch and batch.rigid_data is not None
-            else None
-        )
+        self.pose = batch.rigid_data.committed if batch and batch.rigid_data is not None else None
         self.joint = batch.joint_data if batch else None
         bodies = len(world.model.bodies)
         joints = len(world.model.joints)
@@ -173,11 +164,7 @@ class RunRecordingAlgo(StateRecord, lifetime=Lifetime.CAPTURE):
 
         self.samples, self.sources, self.origins = {}, [], {}
         self.positions = gpu.empty(
-            (
-                frames,
-                world.n if batch else len(world.motion_field("fluid").positions),
-                3,
-            )
+            (frames, world.n if batch else len(world.motion_field("fluid").positions), 3)
         )
         records = execution_kernels().recording.kernel
         for domain in world.domains:
@@ -188,33 +175,21 @@ class RunRecordingAlgo(StateRecord, lifetime=Lifetime.CAPTURE):
                     target = self.positions[:, world.model.material_slice("fem")]
                 else:
                     src = view.positions
-                    target = (
-                        gpu.empty((frames, len(src), 3)) if batch else self.positions
-                    )
-                    self.origins[kind] = (
-                        target[0],
-                        tensor(view.origin.contiguous(), gpu.float32),
-                    )
+                    target = gpu.empty((frames, len(src), 3)) if batch else self.positions
+                    self.origins[kind] = (target[0], tensor(view.origin.contiguous(), gpu.float32))
                     target[0].copy_(tensor(src.contiguous(), gpu.float32))
                     launch = (
-                        records.record_float64
-                        if src.dtype == "float64"
-                        else records.record_float32
+                        records.record_float64 if src.dtype == "float64" else records.record_float32
                     )
                     self.sources.append(
                         gpu.BoundLaunch(
-                            launch,
-                            src.as_cute(),
-                            self.run_state.as_cute(),
-                            target.as_cute(),
+                            launch, src.as_cute(), self.run_state.as_cute(), target.as_cute()
                         )
                     )
                 for entity in domain.entities:
                     if entity.field == kind:
                         self.samples[entity.name] = target[:, entity.span]
-        self.poses = gpu.empty(
-            (frames, bodies, world.body_pose.shape[-1] if bodies else 7)
-        )
+        self.poses = gpu.empty((frames, bodies, world.body_pose.shape[-1] if bodies else 7))
         self.controls = gpu.empty((frames, joints, 5))
         self.joint_states = gpu.empty((frames, joints, 3))
         self.joint_errors = gpu.empty((frames, joints, 12))

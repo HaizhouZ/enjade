@@ -74,17 +74,12 @@ class SectionReturn:
             if len(x) < 2 or np.any(np.linalg.norm(np.diff(x, axis=0), axis=1) == 0):
                 raise ValueError("Expected distinct consecutive rod samples")
             frame = reference_frames(x)
-            self.arclength = np.r_[
-                0.0, np.cumsum(np.linalg.norm(np.diff(x, axis=0), axis=1))
-            ]
+            self.arclength = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(x, axis=0), axis=1))]
         else:
             if len(x) < 3:
                 raise ValueError("Expected a planar paper patch")
             _, scale, axes = np.linalg.svd(x - x.mean(axis=0), full_matrices=False)
-            if (
-                scale[1] <= np.finfo(np.float32).eps * scale[0]
-                or scale[2] > 1.0e-4 * scale[0]
-            ):
+            if scale[1] <= np.finfo(np.float32).eps * scale[0] or scale[2] > 1.0e-4 * scale[0]:
                 raise ValueError("Expected a flat sheet")
             normal = axes[2]
             u: npt.NDArray[np.float64] = np.eye(3)[np.argmin(abs(normal))]
@@ -101,14 +96,7 @@ class SectionReturn:
         self.torque = gpu.zeros_like(self.load)
         self._initial = tuple(
             (a, a.clone())
-            for a in (
-                self.strain,
-                self.plastic,
-                self.drift,
-                self.omega,
-                self.torque,
-                self.load,
-            )
+            for a in (self.strain, self.plastic, self.drift, self.omega, self.torque, self.load)
             if len(a)
         )
 
@@ -154,11 +142,7 @@ class SectionReturn:
             cfg.dt,
             cfg.spacing,
         )
-        normals = (
-            m.mass[:0]
-            if self.rod
-            else scratch(f"sheet_normals_{span.start}", (m.nodes, 3))
-        )
+        normals = m.mass[:0] if self.rod else scratch(f"sheet_normals_{span.start}", (m.nodes, 3))
         fields = (
             m.x[span],
             m.v[span],
@@ -191,10 +175,7 @@ class SectionReturn:
             thickness, yield_ratio = law.radius, 0.0
         else:
             assert isinstance(law, MPMPaper)
-            thickness, yield_ratio = (
-                law.thickness,
-                (law.yield_stress or 0.0) / law.young,
-            )
+            thickness, yield_ratio = (law.thickness, (law.yield_stress or 0.0) / law.young)
 
         def call(stage: int) -> gpu.BoundLaunch:
             return gpu.BoundLaunch(
@@ -221,9 +202,7 @@ class SectionReturn:
 class StableReturn:
     """Commit signed elastic history before any frictional return mapping."""
 
-    def __init__(
-        self, m: MPMAlgo, blocks: list[tuple[slice, MPMMaterial, gpu.Tensor]]
-    ) -> None:
+    def __init__(self, m: MPMAlgo, blocks: list[tuple[slice, MPMMaterial, gpu.Tensor]]) -> None:
         from enjade.domains.mpm.particles import PLASTIC_LAWS, MPMClay
 
         self.skip = gpu.zeros(len(m.F), dtype=gpu.int32, device="cuda")
@@ -283,7 +262,4 @@ class StableReturn:
 
     def bind(self, budget: MeshBudget, *, prepare: bool) -> tuple[gpu.BoundLaunch, ...]:
         kernel = mpm_kernels().mpm_constitutive.kernel.stable_return(prepare)
-        return tuple(
-            gpu.BoundLaunch(kernel, budget.workers(n), *args)
-            for n, *args in self.regions
-        )
+        return tuple(gpu.BoundLaunch(kernel, budget.workers(n), *args) for n, *args in self.regions)

@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from kCuteDSL.core import KernelSpec
+from kCuteDSL.core import KernelSpec, LaunchConfig
 
 
 @dataclass(frozen=True)
@@ -29,3 +29,7 @@ class ThreadSpec(KernelSpec):
 
     def validate(self) -> None:
         assert self.threads in (1, 64, 128)
+
+    def launch_workers(self, workers: int) -> LaunchConfig:
+        assert workers > 0
+        return LaunchConfig(grid=(workers, 1, 1), block=(64, 1, 1))

@@ -12,10 +12,13 @@ class MeshSpec(KernelSpec):
 
     def validate(self) -> None:
         assert type(self.dofs) is int and type(self.analytic) is bool
-        assert (
-            self.dofs,
-            self.analytic,
-        ) in ((0, False), (6, False), (6, True), (12, False), (12, True))
+        assert (self.dofs, self.analytic) in (
+            (0, False),
+            (6, False),
+            (6, True),
+            (12, False),
+            (12, True),
+        )
 
 
 @dataclass(frozen=True)
@@ -26,15 +29,9 @@ class PlanesSpec(KernelSpec):
 
     def validate(self) -> None:
         assert (
-            type(self.dofs) is int
-            and type(self.analytic) is bool
-            and type(self.cloth_fb) is bool
+            type(self.dofs) is int and type(self.analytic) is bool and type(self.cloth_fb) is bool
         )
-        assert (
-            self.dofs,
-            self.analytic,
-            self.cloth_fb,
-        ) in (
+        assert (self.dofs, self.analytic, self.cloth_fb) in (
             (0, False, False),
             (6, False, False),
             (6, True, False),

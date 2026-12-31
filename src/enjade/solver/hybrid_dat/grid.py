@@ -20,11 +20,7 @@ if TYPE_CHECKING:
     from enjade.core.contracts import DATReport
     from enjade.core.data import IntegrationData
     from enjade.core.layout.body_model import BodyModel
-    from enjade.core.layout.contact_data import (
-        ContactCandidatesData,
-        DATIterationData,
-        SearchData,
-    )
+    from enjade.core.layout.contact_data import ContactCandidatesData, DATIterationData, SearchData
     from enjade.core.layout.data import TransitionPhase
     from enjade.core.layout.joints import JointModel
     from enjade.core.layout.rigid_data import RigidBodyStateData
@@ -70,9 +66,7 @@ if TYPE_CHECKING:
         @property
         def search(self) -> dict[bool, tuple[Callable[[], object], ...]]: ...
         def terminal_search(self) -> GridDATState: ...
-        def bind(
-            self, kernel: gpu.NativeKernel, *scalars: object
-        ) -> gpu.BoundLaunch: ...
+        def bind(self, kernel: gpu.NativeKernel, *scalars: object) -> gpu.BoundLaunch: ...
         def refine(self) -> None: ...
         def search_chord(self, reset: bool, *, prescribed: bool = False) -> None: ...
         def advance(self, reset: bool, *, prescribed: bool = False) -> None: ...
@@ -96,9 +90,7 @@ if TYPE_CHECKING:
         @property
         def before_outer(self) -> tuple[Callable[[], object], ...]: ...
         @property
-        def transitions(
-            self,
-        ) -> dict[TransitionPhase, tuple[Callable[[], object], ...]]: ...
+        def transitions(self) -> dict[TransitionPhase, tuple[Callable[[], object], ...]]: ...
 
     class MixedGridModel(GridModel, Protocol):
         @property
@@ -122,9 +114,7 @@ class SolidGrid(BindingOwner):
     commit: tuple[Callable[[], None | gpu.Tensor], ...]
     load: gpu.BoundLaunch
 
-    def __init__(
-        self, assembly: MPMAssemblyAlgo, grid_only: bool, w: GridWorld
-    ) -> None:
+    def __init__(self, assembly: MPMAssemblyAlgo, grid_only: bool, w: GridWorld) -> None:
         assert w.mesh_budget is not None
         m, g, d = assembly.mpm, assembly.grid, assembly.data
         cfg = m.settings
@@ -138,9 +128,7 @@ class SolidGrid(BindingOwner):
         bulk_size = m.nodes * 18 if m.bulk is not None else 0
         size = 32 * (3 * SHELL_ROWS + 5)
         self.cells = w.scratch(
-            "grid_cells",
-            (m.nodes * 9 + 32 * count,) if count else (m.nodes, 9),
-            gpu.int32,
+            "grid_cells", (m.nodes * 9 + 32 * count,) if count else (m.nodes, 9), gpu.int32
         )
         self.tangent = w.scratch(
             "grid_tangent", (bulk_size + count * size,) if count else (m.nodes, 18)
@@ -239,9 +227,7 @@ class SolidGrid(BindingOwner):
             self.begin = self._split_fields(assembly, section, w)
         if implicit:
             pairs = (
-                w.mesh_budget.grid_pairs(len(m.x), w.model.contact.capacity)
-                if pairs_enabled
-                else 0
+                w.mesh_budget.grid_pairs(len(m.x), w.model.contact.capacity) if pairs_enabled else 0
             )
             capacity = 3 * pairs + (inputs.shape[1] if external else 0)
             self.pressure = w.scratch("grid_pressure", (capacity, 12, 4))
@@ -297,11 +283,7 @@ class SolidGrid(BindingOwner):
         self._tangents = tuple(calls)
 
     def _bind_fields(
-        self,
-        assembly: MPMAssemblyAlgo,
-        capacity: int,
-        section: gpu.Tensor,
-        w: GridWorld,
+        self, assembly: MPMAssemblyAlgo, capacity: int, section: gpu.Tensor, w: GridWorld
     ) -> None:
         assert w.mesh_budget is not None
         m, d = assembly.mpm, assembly.data
@@ -526,9 +508,7 @@ class SolidGrid(BindingOwner):
             ),
         )
 
-    def _bind_pressure(
-        self, assembly: MPMAssemblyAlgo, section: gpu.Tensor, w: GridWorld
-    ) -> None:
+    def _bind_pressure(self, assembly: MPMAssemblyAlgo, section: gpu.Tensor, w: GridWorld) -> None:
         assert w.mesh_budget is not None
         a = assembly
         m, d, b = a.mpm, a.data, a.body
@@ -556,11 +536,7 @@ class SolidGrid(BindingOwner):
         start_pos = w.scratch("grid_tool_start", (len(external) + len(extra), 3))
         # Native vertices are already available in the trial position buffer.
         # Only analytic quadrature points require a pose transform.
-        committed = (
-            (partial(start_pos[: len(external)].copy_, external),)
-            if len(external)
-            else ()
-        )
+        committed = (partial(start_pos[: len(external)].copy_, external),) if len(external) else ()
         if len(extra):
 
             def transform(pose: gpu.Tensor, output: gpu.Tensor) -> gpu.BoundLaunch:
@@ -683,11 +659,7 @@ def motion_groups(model: MotionModel) -> tuple[list[int], list[int], list[int]]:
     for joint in model.joints:
         i, j = joint.parent, joint.child
         # A shared stationary support does not tie independent branches.
-        if (
-            i >= 0
-            and model.bodies[i].mode != "static"
-            and model.bodies[j].mode != "static"
-        ):
+        if i >= 0 and model.bodies[i].mode != "static" and model.bodies[j].mode != "static":
             parent[root(i)] = root(j)
     groups: dict[int, int] = {}
     group_of: list[int] = []
@@ -833,8 +805,7 @@ class LocalGridDAT:
         self._groups = ()
         if group_count:
             self._groups = tuple(
-                bind(1, budget.warp_grid(group_count), terminal)
-                for terminal in (False, True)
+                bind(1, budget.warp_grid(group_count), terminal) for terminal in (False, True)
             )
         blocks = budget.workers(n)
         if mixed:
@@ -842,13 +813,10 @@ class LocalGridDAT:
             self._final_accept = bind(9, blocks)
         self._small = self.workers == 1
         self._select = tuple(
-            bind(3 if self._small else 4, self.workers, terminal)
-            for terminal in (False, True)
+            bind(3 if self._small else 4, self.workers, terminal) for terminal in (False, True)
         )
         if not self._small:
-            self._pack = tuple(
-                bind(5, self.workers, terminal) for terminal in (False, True)
-            )
+            self._pack = tuple(bind(5, self.workers, terminal) for terminal in (False, True))
         self.branch = None
         if self.patch:
             self._relax_patch = bind(6 if self._small else 7, 1)
@@ -856,9 +824,7 @@ class LocalGridDAT:
             if mixed:
                 self.branch = gpu.conditional_stream()
                 self._has_rows = gpu.BoundLaunch(
-                    mpm_kernels().mpm_state.kernel.has_rows,
-                    count.cute_flat,
-                    cutlass.Uint64(0),
+                    mpm_kernels().mpm_state.kernel.has_rows, count.cute_flat, cutlass.Uint64(0)
                 )
             self._zero = bind(11, blocks)
             self._passes = tuple(
@@ -938,9 +904,7 @@ class SparseTransfer:
         self.bins = None
         self.indices = ()
         if a.solid_grid.sorted_transfer:
-            self.bins = ScanAlgo(
-                w.scratch("grid_bins", ((cfg.nodes - 1) ** 3 + 1,), gpu.int32)
-            )
+            self.bins = ScanAlgo(w.scratch("grid_bins", ((cfg.nodes - 1) ** 3 + 1,), gpu.int32))
             self.indices = (
                 self.bins.values,
                 self.bins.result,
@@ -1001,18 +965,13 @@ class SparseTransfer:
         budget = w.mesh_budget
         kernels = mpm_kernels().mpm_apic.kernel.transfer
 
-        def bind(
-            stage: int, jobs: int | None = None, lanes: int = 1
-        ) -> gpu.BoundLaunch:
+        def bind(stage: int, jobs: int | None = None, lanes: int = 1) -> gpu.BoundLaunch:
             if jobs is None:
                 jobs = len(m.x)
             use_pressure = len(a.solid_grid.loaded_fields) > 0 and (
-                stage == 10
-                or (m.implicit_boundary and m.bulk is not None and stage in (2, 6))
+                stage == 10 or (m.implicit_boundary and m.bulk is not None and stage in (2, 6))
             )
-            kernel = kernels(
-                stage, use_pressure, m.field_count > 1 and stage not in (3, 4, 5)
-            )
+            kernel = kernels(stage, use_pressure, m.field_count > 1 and stage not in (3, 4, 5))
             return gpu.BoundLaunch(kernel, budget.workers(jobs, lanes), *fields)
 
         self._clear = (bind(0, m.nodes), *a.solid_grid.sweep)
@@ -1052,9 +1011,7 @@ class GridLimits:
     row_schedule: dict[str, int | bool]
     """Project analytic and mixed contact rows before DAT verifies the modified chord."""
 
-    def __init__(
-        self, solver: GridSolver, model: GridModel, *, spatial: bool = False
-    ) -> None:
+    def __init__(self, solver: GridSolver, model: GridModel, *, spatial: bool = False) -> None:
         from enjade.solver.assembly.mpm_step import MPMAssemblyAlgo
 
         m = model.mpm
@@ -1159,9 +1116,7 @@ class GridLimits:
             dat.refine()
 
         if gpu.is_current_stream_capturing():
-            with gpu.conditional(
-                gpu.ConditionalMode.IF, self.branch, self.prepass.with_handle
-            ):
+            with gpu.conditional(gpu.ConditionalMode.IF, self.branch, self.prepass.with_handle):
                 limit_and_verify()
         else:
             self.prepass()
@@ -1183,10 +1138,7 @@ def bind_mixed_dat(
     from enjade.solver.assembly.mpm_step import MPMAssemblyAlgo
     from enjade.solver.hybrid_dat.bounded_admission import Admission, direct_passes
     from enjade.solver.hybrid_dat.dat_rows import bind_admission
-    from enjade.solver.hybrid_dat.spatial import (
-        allocate_rows,
-        bind_point_schedule,
-    )
+    from enjade.solver.hybrid_dat.spatial import allocate_rows, bind_point_schedule
 
     m = model.mpm
     assert m is not None and isinstance(solver.assembly, MPMAssemblyAlgo)
@@ -1205,12 +1157,7 @@ def bind_mixed_dat(
         "shared_relaxation": bool(grid.patch),
     }
     admission, solve_lp = bind_admission(
-        *lp,
-        packed,
-        unit,
-        g.status,
-        8e-7 * model.units_per_meter,
-        budget=solver.assembly.budget,
+        *lp, packed, unit, g.status, 8e-7 * model.units_per_meter, budget=solver.assembly.budget
     )
     grid.final_dat = dat.terminal_search()
     publish = solver.transitions[TransitionPhase.ANCHOR_ACCEPT]
@@ -1246,21 +1193,11 @@ def bind_mixed_dat(
             unit,
             grid_samples=m.surface,
         )
-        project, caps, merge, scatter = (
-            (rod.project,),
-            (rod.caps,),
-            (rod.merge,),
-            (rod.scatter,),
-        )
+        project, caps, merge, scatter = ((rod.project,), (rod.caps,), (rod.merge,), (rod.scatter,))
     prepare = (*project, solver.grid_limits.preclip, *init, *caps, grid.cover)
     solve = (grid.rows, *merge, solve_lp, *scatter, grid.lift)
     bind_point_schedule(
-        solver,
-        grid.final_dat,
-        prepare,
-        solve,
-        publish,
-        solve if project else (grid.intermediate,),
+        solver, grid.final_dat, prepare, solve, publish, solve if project else (grid.intermediate,)
     )
     if record_stats:
         solver.dat_counters = (*admission.counters, lp[-1])
@@ -1276,15 +1213,11 @@ def bind_mixed_dat(
             "intermediate_block_jacobi_sweeps": 0 if project else grid.passes,
         }
         if record_stats:
-            with allow_host_comm(
-                reason="Collect final grid projection statistics on request"
-            ):
+            with allow_host_comm(reason="Collect final grid projection statistics on request"):
                 result.update(
                     final_rows=int(lp[-1].item()),
                     final_direct_passes=direct_passes(admission),
-                    final_route=Admission(
-                        int(admission.admission_state.numpy()[0])
-                    ).name,
+                    final_route=Admission(int(admission.admission_state.numpy()[0])).name,
                 )
         return result
 

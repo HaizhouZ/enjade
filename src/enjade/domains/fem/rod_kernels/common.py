@@ -178,9 +178,7 @@ def hat(w: CuteTensorLike) -> LocalTensor:
 
 @common_kernel
 @cute.jit
-def rodrigues(
-    w: CuteTensorLike, first: float | Float, second: float | Float
-) -> LocalTensor:
+def rodrigues(w: CuteTensorLike, first: float | Float, second: float | Float) -> LocalTensor:
     skew = hat(w)
     sq = mm(skew, skew)
     r = mat()
@@ -267,9 +265,7 @@ def edge(
     sh, alt = (mm(s, h), mm(s, other))
     shear = add(mv(mid, v), scale_vec(read(rest, 6 * e), length), -1)
     bend = add(u, scale_vec(read(rest, 6 * e + 3), length), -1)
-    active = lane < 6 or (
-        lane // 6 == side + 1 and props.load(15 * (2 * e + 1 - i) + 5) == 0
-    )
+    active = lane < 6 or (lane // 6 == side + 1 and props.load(15 * (2 * e + 1 - i) + 5) == 0)
     right_end = side == 0 if lane < 6 else side == 1
     sign = F(1) if right_end else F(-1)
     mode = lane % 6

@@ -21,11 +21,7 @@ class FactorMinimum(KernelComponent[OfferSpec]):
         vertex_stride: Int64,
     ) -> None:
         super().__init__(spec, view, pointer, world_stride, vertex_stride)
-        self.pointer, self.world_stride, self.vertex_stride = (
-            pointer,
-            world_stride,
-            vertex_stride,
-        )
+        self.pointer, self.world_stride, self.vertex_stride = (pointer, world_stride, vertex_stride)
 
     @cute.jit
     def offer(self, world: Int32, vertex: Int32, value: float | Float) -> None:
@@ -188,9 +184,7 @@ class PackedHeaders(KernelComponent[OfferSpec]):
         worlds: Int32,
         width: Int32,
     ) -> None:
-        packed = cute.make_tensor(
-            pointer, cute.make_layout((worlds, width), stride=(width, 1))
-        )
+        packed = cute.make_tensor(pointer, cute.make_layout((worlds, width), stride=(width, 1)))
         view: GMemRead[I32] = GMemRead(packed, alignment_bytes=4)
         super().__init__(spec, declared, view)
         self.view = view

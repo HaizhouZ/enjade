@@ -11,8 +11,4 @@ class EmitSpec(KernelSpec):
     body_parts: int
 
     def validate(self) -> None:
-        assert (self.indices_only, self.body_parts) in (
-            (False, 2),
-            (False, 4),
-            (True, 2),
-        )
+        assert (self.indices_only, self.body_parts) in ((False, 2), (False, 4), (True, 2))

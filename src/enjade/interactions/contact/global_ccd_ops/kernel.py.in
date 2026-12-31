@@ -1,0 +1,165 @@
+"""Reduce plane time-of-impact and broadcast the accepted step."""
+
+from cutlass.cute import Int32
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, aot_kernel
+from kCuteDSL.core import CuteKernel, GMemRead, GMemReadWrite, GMemWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, I32, I64, CuteStreamLike, CuteTensorLike
+
+from enjade.backend.device.spec import DYNAMIC_2D, DYNAMIC_3D, ROW_MAJOR, Addressable
+from enjade.core.fields.spec import Field
+from enjade.interactions.contact.global_ccd_ops.components import AlphaMinimum
+from enjade.interactions.contact.global_ccd_ops.spec import CcdSpec
+
+
+@aot_kernel("global_ccd_begin")
+class BeginKernel(CuteKernel[CcdSpec]):
+    default_spec = CcdSpec
+
+    aot_name = "begin"
+
+    def launch_config(self, worlds: int) -> LaunchConfig:
+        assert worlds > 0
+        return LaunchConfig(grid=(worlds, 1, 1), block=(1, 1, 1))
+
+    @cute.jit
+    def launch(self, counters: ReadWrite("int64", DYNAMIC_2D), stream: CuteStreamLike) -> None:
+        self.kernel(*operands).launch(
+            grid=(cute.size(counters, mode=[0]), 1, 1), block=(1, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def kernel(self, counters: GMemReadWrite[I64]) -> None:
+        world = cute.arch.block_idx()[0]
+        counters.store(cute.arch.globaltimer(), (world, 6))
+
+
+@aot_kernel("global_ccd_sweep")
+class SweepKernel(CuteKernel[CcdSpec]):
+    default_spec = CcdSpec
+
+    aot_name = "sweep"
+
+    def launch_config(self, n: int, worlds: int = 1) -> LaunchConfig:
+        assert n > 0 and worlds > 0
+        return LaunchConfig(grid=((n + 127) // 128, worlds, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        ints: Read("int32", DYNAMIC_2D),
+        scalars: Read("float32", DYNAMIC_2D),
+        pos: Read("float32", DYNAMIC_3D),
+        delta: Read("float32", DYNAMIC_3D),
+        planes: Read("float32", DYNAMIC_3D),
+        alpha: ReadWrite("float32", DYNAMIC_2D, addressable=True),
+        factors: Write("float32", DYNAMIC_2D),
+        bodies: Write("float32", DYNAMIC_2D),
+        counters: ReadWrite("int64", DYNAMIC_2D),
+        stream: CuteStreamLike,
+    ) -> None:
+        alpha_minimum = AlphaMinimum(self.spec, alpha.iterator)
+        counters_view: GMemReadWrite[I64] = views.counters
+        if cute.size(planes, mode=[1]) > 0:
+            blocks = max(1, min(128, cute.ceil_div(cute.size(pos, mode=[1]), 128)))
+            self._sweep(
+                alpha_minimum,
+                views.ints,
+                views.scalars,
+                views.pos,
+                views.delta,
+                views.planes,
+                cute.size(pos, mode=[1]),
+                cute.size(planes, mode=[1]),
+            ).launch(grid=(blocks, cute.size(pos, mode=[0]), 1), block=(128, 1, 1), stream=stream)
+        self._broadcast(
+            views.alpha,
+            views.factors,
+            views.bodies,
+            counters_view,
+            cute.size(counters, mode=[1]),
+            cute.size(factors, mode=[1]),
+            cute.size(bodies, mode=[1]),
+        ).launch(
+            grid=(
+                cute.ceil_div(max(cute.size(factors, mode=[1]), cute.size(bodies, mode=[1])), 128),
+                cute.size(pos, mode=[0]),
+                1,
+            ),
+            block=(128, 1, 1),
+            stream=stream,
+        )
+        if cute.size(counters, mode=[1]) > 0:
+            self.kernel(counters_view).launch(
+                grid=(cute.size(pos, mode=[0]), 1, 1), block=(1, 1, 1), stream=stream
+            )
+
+    @cute.kernel
+    def kernel(self, counters: GMemReadWrite[I64]) -> None:
+        world = cute.arch.block_idx()[0]
+        counters.store(
+            counters.load((world, 7)) + (cute.arch.globaltimer() - counters.load((world, 6))),
+            (world, 7),
+        )
+
+    @cute.kernel
+    def _sweep(
+        self,
+        alpha_minimum: AlphaMinimum,
+        ints: GMemRead[I32],
+        scalars: GMemRead[F32],
+        pos: GMemRead[F32],
+        delta: GMemRead[F32],
+        planes: GMemRead[F32],
+        pos_extent1: Int32,
+        planes_extent1: Int32,
+    ) -> None:
+        block, w, _ = cute.arch.block_idx()
+        lane = block * 128 + cute.arch.thread_idx()[0]
+        best = cutlass.Float32(1)
+        n = pos_extent1
+        for v in cutlass.range(lane, n, 128 * cute.arch.grid_dim()[0]):
+            if (
+                ints.load((w, Field.collision_vertex_mask)) == 0
+                or ints.load((w, ints.load((w, Field.collision_vertex_mask)) + v)) != 0
+            ):
+                for p in cutlass.range(planes_extent1):
+                    gap = -cutlass.Float64(planes.load((w, p, 7))) - cutlass.Float64(
+                        scalars.load((w, ints.load((w, Field.collision_thickness)) + v))
+                    )
+                    speed = cutlass.Float64(0)
+                    for k in cutlass.range_constexpr(3):
+                        gap += cutlass.Float64(planes.load((w, p, k))) * pos.load((w, v, k))
+                        speed += cutlass.Float64(planes.load((w, p, k))) * delta.load((w, v, k))
+                    if speed < 0:
+                        best = min(best, cutlass.Float32(0.999 * max(0.0, gap / -speed)))
+        if best < 1:
+            alpha_minimum.apply(3 * w + 2, best)
+
+    @cute.kernel
+    def _broadcast(
+        self,
+        alpha: GMemReadWrite[F32],
+        factors: GMemWrite[F32],
+        bodies: GMemWrite[F32],
+        counters: GMemReadWrite[I64],
+        counters_extent1: Int32,
+        factors_extent1: Int32,
+        bodies_extent1: Int32,
+    ) -> None:
+        block, w, _ = cute.arch.block_idx()
+        j = block * 128 + cute.arch.thread_idx()[0]
+        step = min(alpha.load((w, 0)), min(alpha.load((w, 1)), alpha.load((w, 2))))
+        if j == 0 and counters_extent1 > 0:
+            counters.store(counters.load((w, 0)) + 1, (w, 0))
+            if step == 0:
+                counters.store(counters.load((w, 1)) + 1, (w, 1))
+            if step < 1:
+                counters.store(counters.load((w, 2)) + 1, (w, 2))
+                for k in cutlass.range_constexpr(3):
+                    if alpha.load((w, k)) == step:
+                        counters.store(counters.load((w, 3 + k)) + 1, (w, 3 + k))
+        if j < factors_extent1:
+            factors.store(step, (w, j))
+        if j < bodies_extent1:
+            bodies.store(step, (w, j))

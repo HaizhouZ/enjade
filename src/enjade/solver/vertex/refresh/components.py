@@ -32,15 +32,7 @@ class ResetInputs(KernelComponent[RefreshSpec]):
         diagnostic_view: GMemRead[I32] = GMemRead(diagnostic, alignment_bytes=4)
         flags = StatusFlags(OwnerSpec(), status_pointer, status_stride)
         super().__init__(
-            spec,
-            ends,
-            history,
-            counts,
-            integers,
-            integer_read,
-            status_view,
-            diagnostic_view,
-            flags,
+            spec, ends, history, counts, integers, integer_read, status_view, diagnostic_view, flags
         )
         self.ends = ends
         self.history = history

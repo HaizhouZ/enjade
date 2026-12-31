@@ -10,12 +10,7 @@ from enjade.backend.math.common import dot
 from enjade.backend.views.common import local_arrays
 from enjade.core.fields.spec import SHELL_ROWS, Field
 from enjade.core.operators.mpm_stencil.common import fluctuation
-from enjade.core.operators.pcg_vectors.common import (
-    bsr_block,
-    bsr_row,
-    free_soft,
-    reduce_state,
-)
+from enjade.core.operators.pcg_vectors.common import bsr_block, bsr_row, free_soft, reduce_state
 from enjade.core.operators.pcg_vectors.components import ResidentState
 
 
@@ -35,9 +30,7 @@ def _apply_cell(a: ResidentState, i: int | Integer) -> float | Float:
             for j in cutlass.range_constexpr(3):
                 diff = a.p.load(left + j) - a.p.load(right + j)
                 for k in cutlass.range_constexpr(3):
-                    d[j, k] += diff * (
-                        1.0 if cutlass.const_expr(corner & 4 >> k) else -1.0
-                    )
+                    d[j, k] += diff * (1.0 if cutlass.const_expr(corner & 4 >> k) else -1.0)
         base = 18 * i
         dv = cutlass.Float32(0)
         for j in cutlass.range_constexpr(3):
@@ -60,9 +53,7 @@ def _apply_cell(a: ResidentState, i: int | Integer) -> float | Float:
             for j in cutlass.range_constexpr(3):
                 force = cutlass.Float32(0)
                 for k in cutlass.range_constexpr(3):
-                    force += out[j, k] * (
-                        1.0 if cutlass.const_expr(corner & 4 >> k) else -1.0
-                    )
+                    force += out[j, k] * (1.0 if cutlass.const_expr(corner & 4 >> k) else -1.0)
                 a.add_ap(cutlass.Int32(0 + left + j), cutlass.Float32(force))
                 a.add_ap(cutlass.Int32(0 + right + j), cutlass.Float32(-force))
     return energy
@@ -76,11 +67,7 @@ def _plane_row(
     extra = cutlass.Float32(0)
     start = a.rows.load(4 * i)
     diag = 9 * start
-    if (
-        a.coeff.load(diag) != 0.0
-        or a.coeff.load(diag + 4) != 0.0
-        or a.coeff.load(diag + 8) != 0.0
-    ):
+    if a.coeff.load(diag) != 0.0 or a.coeff.load(diag + 4) != 0.0 or a.coeff.load(diag + 8) != 0.0:
         (q,) = local_arrays(1)
         for at in range(start, a.rows.load(4 * i + 1)):
             col, ref = (a.meta.load(2 * at), a.meta.load(2 * at + 1))
@@ -100,10 +87,7 @@ def _plane_row(
 @common_kernel
 @cute.jit
 def _material_row(
-    a: ResidentState,
-    i: int | Integer,
-    energy: float | Float,
-    grid_only: Constexpr[bool],
+    a: ResidentState, i: int | Integer, energy: float | Float, grid_only: Constexpr[bool]
 ) -> float | Float:
     assert a.ints is not None
     assert a.scalars is not None
@@ -149,9 +133,7 @@ def _mixed_product(
 
 @common_kernel
 @cute.jit
-def _pressure_product(
-    a: ResidentState, tid: int | Integer, stride: int | Integer
-) -> float | Float:
+def _pressure_product(a: ResidentState, tid: int | Integer, stride: int | Integer) -> float | Float:
     assert a.pressure is not None
     assert a.pressure_count is not None
     energy = cutlass.Float32(0)
@@ -182,9 +164,7 @@ def _pressure_product(
 
 @common_kernel
 @cute.jit
-def _shell_product(
-    a: ResidentState, tid: int | Integer, stride: int | Integer
-) -> float | Float:
+def _shell_product(a: ResidentState, tid: int | Integer, stride: int | Integer) -> float | Float:
     assert a.cells is not None
     assert a.tangent is not None
     energy = cutlass.Float32(0)
@@ -205,8 +185,7 @@ def _shell_product(
         if node >= 0:
             for k in cutlass.range_constexpr(3):
                 a.add_ap(
-                    cutlass.Int32(0 + 3 * node + k),
-                    cutlass.Float32(value * a.tangent.load(at + k)),
+                    cutlass.Int32(0 + 3 * node + k), cutlass.Float32(value * a.tangent.load(at + k))
                 )
     for p in range(tid // 32, a.shell_rows // SHELL_ROWS, stride // 32):
         node = a.cells.load(9 * a.cap + 32 * p + lane)
@@ -220,25 +199,19 @@ def _shell_product(
             r = fluctuation(v, lane, weight, coord)
             energy += weight * scale * r * r
             if node >= 0:
-                a.add_ap(
-                    cutlass.Int32(0 + 3 * node + k), cutlass.Float32(weight * scale * r)
-                )
+                a.add_ap(cutlass.Int32(0 + 3 * node + k), cutlass.Float32(weight * scale * r))
     return energy
 
 
 @common_kernel
 @cute.jit
 def _free(a: ResidentState, i: int | Integer) -> bool | Boolean:
-    return (
-        i < a.layout.load(0) or i >= a.layout.load(0) + a.sections * a.k
-    ) and free_soft(a, i)
+    return (i < a.layout.load(0) or i >= a.layout.load(0) + a.sections * a.k) and free_soft(a, i)
 
 
 @common_kernel
 @cute.jit
-def translation_diagonal(
-    a: ResidentState, tid: int | Integer, stride: int | Integer
-) -> None:
+def translation_diagonal(a: ResidentState, tid: int | Integer, stride: int | Integer) -> None:
     assert a.cells is not None
     assert a.ints is not None
     assert a.pressure is not None
@@ -252,9 +225,7 @@ def translation_diagonal(
     for i in range(tid, a.layout.load(1), stride):
         if _free(a, i):
             if i < a.layout.load(0):
-                mass = a.scalars.load(a.ints.load(Field.particle_mass) + i) / (
-                    a.dt * a.dt
-                )
+                mass = a.scalars.load(a.ints.load(Field.particle_mass) + i) / (a.dt * a.dt)
                 for k in cutlass.range_constexpr(3):
                     diag[k] += mass
             if a.sparse != 0 and a.diagnostic.load(0) == 0 and (a.status.load(0) == 0):
@@ -336,8 +307,7 @@ def translate(
     if tid == 0:
         for k in cutlass.range_constexpr(3):
             a.sum.store(
-                a.sum.load(2 * step) + delta[k] * a.stats.load(base + 3 + 3 * step + k),
-                2 * step,
+                a.sum.load(2 * step) + delta[k] * a.stats.load(base + 3 + 3 * step + k), 2 * step
             )
     if a.forward != 0:
         reduce_state(projected, a, 5 + budget + step, True)

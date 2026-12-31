@@ -52,9 +52,7 @@ def _restore_settings[T](factory: Callable[..., T], fields: dict[str, object]) -
     return factory(**fields)
 
 
-def array(
-    x: Tensor | ArrayLike, width: int, dtype: DTypeLike = np.float32
-) -> Tensor | np.ndarray:
+def array(x: Tensor | ArrayLike, width: int, dtype: DTypeLike = np.float32) -> Tensor | np.ndarray:
     from enjade.backend import runtime as gpu
     from enjade.core.layout.mesh import tensor
 
@@ -84,9 +82,7 @@ def validate_shell_thickness(
         if source.dtype.name not in {"float32", "float64", "int32", "int64"}:
             source = source.astype(np.float64)
         thickness = tensor(source)
-    membership = gpu.zeros(
-        vertices if len(tets) and len(triangles) else 0, dtype=gpu.int32
-    )
+    membership = gpu.zeros(vertices if len(tets) and len(triangles) else 0, dtype=gpu.int32)
     kernels = core_kernels().layout.mesh_init.kernel
     stream = gpu.current_stream().native_handle
     if len(tets) and len(triangles):
@@ -162,9 +158,7 @@ class ContactSettings:
 
     #: Stages that use the incoming normal load for the Coulomb radius.
     #: Assembly includes line search. Recovery controls the final projection.
-    freeze_friction_limit: Literal["assembly", "recovery", "both", "neither"] = (
-        "assembly"
-    )
+    freeze_friction_limit: Literal["assembly", "recovery", "both", "neither"] = "assembly"
     #: Allow contact within each connected deformable mesh. Distinct meshes
     #: still collide when the global self_contact switch is on.
     soft_self_contact: bool = True
@@ -176,9 +170,7 @@ class ContactSettings:
 
     def widths(self) -> tuple[float, float]:
         plane = self.effective_plane_radius
-        return min(self.soft_contact_width, self.radius), min(
-            self.soft_contact_width, plane
-        )
+        return min(self.soft_contact_width, self.radius), min(self.soft_contact_width, plane)
 
     def packed(self, padding: float = 0.0, units_per_meter: float = 1.0) -> list[float]:
         """Device settings. Preserve explicit surface margins when adding thickness."""
@@ -208,26 +200,13 @@ class ContactSettings:
 
     def validate(self) -> None:
         setting_value(
-            self.soft_self_contact,
-            (bool, np.bool_),
-            "Contact soft_self_contact must be boolean",
+            self.soft_self_contact, (bool, np.bool_), "Contact soft_self_contact must be boolean"
         )
-        if self.freeze_friction_limit not in (
-            "assembly",
-            "recovery",
-            "both",
-            "neither",
-        ):
-            raise ValueError(
-                "freeze_friction_limit must be assembly, recovery, both or neither"
-            )
+        if self.freeze_friction_limit not in ("assembly", "recovery", "both", "neither"):
+            raise ValueError("freeze_friction_limit must be assembly, recovery, both or neither")
         if self.normal_form not in CONTACT_FORMS:
-            raise ValueError(
-                f"Contact normal_form must be one of {tuple(CONTACT_FORMS)}"
-            )
-        setting_value(
-            self.force_decay, (bool, np.bool_), "Contact force_decay must be boolean"
-        )
+            raise ValueError(f"Contact normal_form must be one of {tuple(CONTACT_FORMS)}")
+        setting_value(self.force_decay, (bool, np.bool_), "Contact force_decay must be boolean")
         setting_value(
             self.capacity,
             (int, np.integer),
@@ -240,9 +219,7 @@ class ContactSettings:
             self.plane_damping,
         ):
             if coefficient < 0 and coefficient != -1:
-                raise ValueError(
-                    "Plane coefficients must be nonnegative or -1 to inherit"
-                )
+                raise ValueError("Plane coefficients must be nonnegative or -1 to inherit")
         if not all(
             np.isfinite(value)
             for value in (
@@ -263,11 +240,7 @@ class ContactSettings:
             )
         ):
             raise ValueError("ContactAlgo settings must be finite")
-        if (
-            self.dat_epsilon <= 0
-            or not 0 < self.dat_gamma <= 1
-            or self.dat_bound_push < 0
-        ):
+        if self.dat_epsilon <= 0 or not 0 < self.dat_gamma <= 1 or self.dat_bound_push < 0:
             raise ValueError("Invalid DAT parameters")
         if not (
             0 <= self.radius
@@ -367,9 +340,7 @@ class Model:
     object_ranges: dict[str, tuple[int, int]]
 
     def __init__(self, *args: object, **kwargs: object) -> None:
-        raise TypeError(
-            "Build scenes through SceneCfg or load a compiled archive with Model.load"
-        )
+        raise TypeError("Build scenes through SceneCfg or load a compiled archive with Model.load")
 
     def contact_areas(self) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         from enjade.backend import runtime as gpu
@@ -377,9 +348,7 @@ class Model:
         from enjade.core.layout.mesh import arange, incidence, tensor
 
         if len(self.data.tet_indices):
-            raise ValueError(
-                "Area-weighted contact currently supports shells and rigid bodies"
-            )
+            raise ValueError("Area-weighted contact currently supports shells and rigid bodies")
         if self.contact.reference_area <= 0:
             raise ValueError("A positive fixed contact reference area is required")
         n, soft = len(self.rest), self.soft_vertex_count
@@ -396,9 +365,7 @@ class Model:
             )
             keys = gpu.empty((soft, 1), dtype=gpu.uint32)
             core_kernels().layout.mesh_init.kernel.component_keys(
-                parent.as_cute(0),
-                keys.as_cute(1),
-                gpu.current_stream().native_handle,
+                parent.as_cute(0), keys.as_cute(1), gpu.current_stream().native_handle
             )
             _, inverse = device.unique(keys, metadata, 0)
             labels[:soft].copy_(inverse)
@@ -424,14 +391,10 @@ class Model:
             self.contact.reference_area,
             gpu.current_stream().native_handle,
         )
-        with allow_host_comm(
-            reason="Check contact area validation status during compilation"
-        ):
+        with allow_host_comm(reason="Check contact area validation status during compilation"):
             invalid = int(error.numpy()[0])
         if invalid:
-            raise ValueError(
-                "Area-weighted soft vertices must belong to a shell surface"
-            )
+            raise ValueError("Area-weighted soft vertices must belong to a shell surface")
         return area, labels, offsets, entries
 
     @property
@@ -462,9 +425,7 @@ class Model:
             "fem": fem.stop - fem.start,
             "rod": self.strand_count,
             "mpm": int(self.mpm is not None),
-            "fluid": len(np.asarray(self.fluid.positions))
-            if self.fluid is not None
-            else 0,
+            "fluid": len(np.asarray(self.fluid.positions)) if self.fluid is not None else 0,
             "body": len(self.bodies),
             "joint": len(self.joints),
             "plane": len(self.planes),
@@ -473,11 +434,7 @@ class Model:
 
     @property
     def mpm_point_pairs(self) -> bool:
-        return (
-            self.contact.self_contact
-            and self.mpm is not None
-            and self.mpm.internal_contact
-        )
+        return self.contact.self_contact and self.mpm is not None and self.mpm.internal_contact
 
     def material_slice(self, material: str) -> slice:
         """Packed vertex spans. Rod rings and MPM samples are dependent vertices."""
@@ -513,8 +470,7 @@ class Model:
 
         bodies = [b for b in self.bodies if b.collision_shapes]
         mesh = bool(bodies) and (
-            self.soft_vertex_count > 0
-            or any(len(b.collision_surface) for b in self.bodies)
+            self.soft_vertex_count > 0 or any(len(b.collision_surface) for b in self.bodies)
         )
         # One body cannot generate an internal shape pair. Its boxes use
         # the dedicated box/simplex formula for every possible counterpart.
@@ -549,15 +505,11 @@ class Model:
             return mask
         kernels = core_kernels().layout.mesh_init.kernel
         core_kernels().layout.mesh_init.kernel.membership_initialize_geometry(
-            mask.as_cute(0),
-            self.soft_vertex_count,
-            gpu.current_stream().native_handle,
+            mask.as_cute(0), self.soft_vertex_count, gpu.current_stream().native_handle
         )
         if len(tetrahedra):
             core_kernels().layout.mesh_init.kernel.membership_tetrahedra(
-                tetrahedra.as_cute(1),
-                mask.as_cute(0),
-                gpu.current_stream().native_handle,
+                tetrahedra.as_cute(1), mask.as_cute(0), gpu.current_stream().native_handle
             )
         if len(triangles) or len(edges):
             kernels.membership_geometry_surface(
@@ -569,9 +521,7 @@ class Model:
         if self.data.collision_vertex_mask is not None:
             explicit = tensor(self.data.collision_vertex_mask, gpu.int32)
             core_kernels().layout.mesh_init.kernel.membership_explicit(
-                explicit.as_cute(0),
-                mask.as_cute(0),
-                gpu.current_stream().native_handle,
+                explicit.as_cute(0), mask.as_cute(0), gpu.current_stream().native_handle
             )
         return mask
 
@@ -591,9 +541,7 @@ class Model:
             self.soft_vertex_count,
             gpu.current_stream().native_handle,
         )
-        with allow_host_comm(
-            reason="Size contact degrees of freedom from device counts at setup"
-        ):
+        with allow_host_comm(reason="Size contact degrees of freedom from device counts at setup"):
             return self.contact_dofs_from_counts(counts.numpy())
 
     def contact_dofs_from_counts(self, counts: np.ndarray) -> int:
@@ -631,9 +579,7 @@ class Model:
             for part in body.convex_parts:
                 part.validate()
                 integers.append([4, body_id, offset, len(part.vertices)])
-                values.append(
-                    np.concatenate([np.zeros(3), np.eye(3).ravel(), np.zeros(3)])
-                )
+                values.append(np.concatenate([np.zeros(3), np.eye(3).ravel(), np.zeros(3)]))
                 vertices.extend(part.vertices)
                 offset += len(part.vertices)
         return (
@@ -642,9 +588,7 @@ class Model:
             np.asarray(vertices or [np.zeros(3)], np.float32).reshape(-1, 3),
         )
 
-    def pack_polygon_faces(
-        self, data: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    def pack_polygon_faces(self, data: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         """Shared box and convex faces for plane, pair and opening queries."""
         from enjade.backend import runtime as gpu
         from enjade.core.layout.mesh import tensor
@@ -671,9 +615,7 @@ class Model:
                         ranges.append([len(faces), 0])
                         shape_id += 1
                         continue
-                    vertices = [
-                        (x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)
-                    ]
+                    vertices = [(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
                     polygons = box_faces
                     owner = shape_id
                 else:
@@ -729,17 +671,13 @@ class Model:
                 first: list[int] = []
                 for shape in shapes:
                     first.append(len(samples))
-                    samples.extend(
-                        (shape_id, sample) for sample in range(shape.plane_samples())
-                    )
+                    samples.extend((shape_id, sample) for sample in range(shape.plane_samples()))
                     shape_id += 1
                 n = body.slot_count
                 if body.analytic_only:
                     # Dense analytic slots already have primitive/sample order.
                     plane[start : start + n].copy_(tensor(samples, gpu.int32))
-                    proxies.append(
-                        tensor(np.asarray(first, np.int32) + start, gpu.int32)
-                    )
+                    proxies.append(tensor(np.asarray(first, np.int32) + start, gpu.int32))
                     start += n
                     continue
                 mask = gpu.ones(n, dtype=gpu.int32)
@@ -747,9 +685,7 @@ class Model:
                 routes = gpu.empty(len(samples), dtype=gpu.int32)
                 if len(tri):
                     core_kernels().layout.mesh_init.kernel.shape_routes_mark(
-                        tri.as_cute(1),
-                        mask.as_cute(0),
-                        gpu.current_stream().native_handle,
+                        tri.as_cute(1), mask.as_cute(0), gpu.current_stream().native_handle
                     )
                 prefix = device.scan(mask)
                 sample_tensor = tensor(samples, gpu.int32)
@@ -765,9 +701,7 @@ class Model:
                 )
                 proxies.append(gather(routes, tensor(first, gpu.int32)))
             start += body.slot_count
-        return (
-            concatenate(proxies) if proxies else gpu.empty(0, dtype=gpu.int32)
-        ), plane
+        return (concatenate(proxies) if proxies else gpu.empty(0, dtype=gpu.int32)), plane
 
     @property
     def _filtered_surface(self) -> bool:
@@ -779,12 +713,7 @@ class Model:
     def collision_triangles(self) -> np.ndarray | Tensor:
         """Actual mesh faces only, without analytic BVH placeholders."""
         from enjade.backend import runtime as gpu
-        from enjade.core.layout.mesh import (
-            concatenate,
-            offset_indices,
-            select_rows,
-            tensor,
-        )
+        from enjade.core.layout.mesh import concatenate, offset_indices, select_rows, tensor
 
         if not self._filtered_surface:
             return self.surface_triangles
@@ -793,10 +722,7 @@ class Model:
         flags = gpu.empty(len(triangles), dtype=gpu.int32)
         if len(triangles):
             core_kernels().layout.mesh_init.kernel.soft_faces(
-                triangles.as_cute(1),
-                flags.as_cute(0),
-                soft,
-                gpu.current_stream().native_handle,
+                triangles.as_cute(1), flags.as_cute(0), soft, gpu.current_stream().native_handle
             )
         pieces = [select_rows(triangles, flags)]
         start = soft
@@ -810,12 +736,7 @@ class Model:
             return self.collision_geometry
         from enjade.backend import runtime as gpu
         from enjade.core import prepare as device
-        from enjade.core.layout.mesh import (
-            concatenate,
-            mesh_edge_keys,
-            select_rows,
-            tensor,
-        )
+        from enjade.core.layout.mesh import concatenate, mesh_edge_keys, select_rows, tensor
 
         m = self.mpm
         if m is not None and not m.fem_count and not self.bodies:
@@ -830,9 +751,7 @@ class Model:
             proxies, _ = self.geometry_routes()
             proxy_faces = gpu.empty((len(proxies), 3), dtype=gpu.int32)
             core_kernels().layout.mesh_init.kernel.proxy_faces(
-                proxies.as_cute(0),
-                proxy_faces.as_cute(1),
-                gpu.current_stream().native_handle,
+                proxies.as_cute(0), proxy_faces.as_cute(1), gpu.current_stream().native_handle
             )
             native = concatenate([native, proxy_faces])
         edges = tensor(self.surface_edges, gpu.int32)
@@ -924,18 +843,14 @@ class Model:
         from enjade.core.layout.mesh import scale_planes
 
         result.rest = scale_array(result.rest[: self.soft_vertex_count], scale)
-        result.data.collision_thickness = scale_array(
-            result.data.collision_thickness, scale
-        )
+        result.data.collision_thickness = scale_array(result.data.collision_thickness, scale)
         result.planes = scale_planes(result.planes, scale)
         for body in result.bodies:
             body.rescale(scale)
         if result.bodies:
             from enjade.core.layout.mesh import concatenate
 
-            result.rest = concatenate(
-                [result.rest, *(b.device_points() for b in result.bodies)]
-            )
+            result.rest = concatenate([result.rest, *(b.device_points() for b in result.bodies)])
         for joint in result.joints:
             joint.rescale(scale)
         result.data.tri_poses = scale_array(result.data.tri_poses, 1 / scale)
@@ -987,13 +902,9 @@ class Model:
         )
 
         if self.length_unit != "m" and (
-            self.mpm is not None
-            or self.fluid is not None
-            or self.rod_sections is not None
+            self.mpm is not None or self.fluid is not None or self.rod_sections is not None
         ):
-            raise ValueError(
-                "MPM, ST-FLIP and Rod require metre-unit model coordinates"
-            )
+            raise ValueError("MPM, ST-FLIP and Rod require metre-unit model coordinates")
         n = len(self.rest)
         if not n and not self.bodies:
             if self.fluid is not None:
@@ -1029,9 +940,7 @@ class Model:
         if len(self.planes):
             plane_tensor = tensor(self.planes, gpu.float32)
             core_kernels().layout.mesh_init.kernel.validate_planes(
-                plane_tensor.as_cute(1),
-                validation.as_cute(0),
-                gpu.current_stream().native_handle,
+                plane_tensor.as_cute(1), validation.as_cute(0), gpu.current_stream().native_handle
             )
         data = self.data
         excluded = data.excluded_body_pairs
@@ -1120,9 +1029,7 @@ class Model:
                 groups = arange(n)
             vertex_owners = tensor(vertex_body, gpu.int32)
             body_ranges = (
-                tensor(ranges, gpu.int32)
-                if self.bodies
-                else gpu.full(1, n, dtype=gpu.int32)
+                tensor(ranges, gpu.int32) if self.bodies else gpu.full(1, n, dtype=gpu.int32)
             )
             particle_mass = tensor(self.data.particle_mass, gpu.float32)
             particle_flags = tensor(self.data.particle_flags, gpu.int32)
@@ -1156,9 +1063,7 @@ class Model:
             True,
             compute_max=True,
         )
-        with allow_host_comm(
-            reason="Validate compiled mesh metadata before allocating a World"
-        ):
+        with allow_host_comm(reason="Validate compiled mesh metadata before allocating a World"):
             metadata = validation.numpy()
         status, missing_edges, invalid_shell = map(int, metadata[:3])
         maximum_thickness = float(metadata[4:6].view(np.float64)[0])
@@ -1184,9 +1089,7 @@ class Model:
                 arrays["flow_v"] = host_array(self.fluid.velocities)
         if self.strands:
             info["rod"] = [asdict(r.material) for r in self.strands]
-            info["fem_vertices"] = (
-                self.soft_vertex_count - self.material_slice("fem").start
-            )
+            info["fem_vertices"] = self.soft_vertex_count - self.material_slice("fem").start
             assert self.rod_sections is not None
             info["sides"] = self.rod_sections[1]
             for i, rod in enumerate(self.strands):
@@ -1205,18 +1108,14 @@ class Model:
         m = self.mpm
         if m is not None:
             info["mpm"] = {
-                "regions": [
-                    (n, type(law).__name__, asdict(law)) for n, law in m.regions
-                ],
+                "regions": [(n, type(law).__name__, asdict(law)) for n, law in m.regions],
                 "settings": asdict(m.settings),
                 "surface": m.surface,
                 "grid_nodes": m.nodes,
                 "field_sizes": m.field_sizes,
             }
             arrays["mpm_volume"] = host_array(m.volume)
-            for key, (_, initial) in zip(
-                m.reset_fields(), m.initial_pairs(), strict=True
-            ):
+            for key, (_, initial) in zip(m.reset_fields(), m.initial_pairs(), strict=True):
                 arrays["mpm_" + key] = host_array(initial)
         return info
 
@@ -1227,9 +1126,7 @@ class Model:
             - {"metadata", "rest", "planes", "initial_plastic_strain"}
         )
         if any(not k.startswith(("flow_", "mpm_", "rod_")) for k in fields):
-            raise ValueError(
-                "Unsupported material arrays. Rebuild the scene from its source."
-            )
+            raise ValueError("Unsupported material arrays. Rebuild the scene from its source.")
         self.assets = info.get("assets")
         raw_samples = info.get("samples")
         assets = self.assets or {}
@@ -1264,9 +1161,7 @@ class Model:
             if kind == "fluid" and present and start != len(data["flow_x"]):
                 raise ValueError("Invalid fluid sample count")
         self.sample_ranges = (
-            None
-            if raw_samples is None
-            else {k: (v[0], v[1]) for k, v in samples.items()}
+            None if raw_samples is None else {k: (v[0], v[1]) for k, v in samples.items()}
         )
         if "mpm" in info or "rod" in info:
             from enjade.core.layout.mesh import tensor
@@ -1304,15 +1199,11 @@ class Model:
                 or not sizes
                 or not all(type(n) is int and n > 0 for n in sizes)
             ):
-                raise ValueError(
-                    "Missing or invalid MPM field layout. Rebuild the scene."
-                )
+                raise ValueError("Missing or invalid MPM field layout. Rebuild the scene.")
             if sizes != [row[0] for row in spec["regions"]]:
                 raise ValueError("MPM fields do not match material regions")
             if sizes != [
-                samples[k][1] - samples[k][0]
-                for k, kind in assets.items()
-                if kind == "mpm"
+                samples[k][1] - samples[k][0] for k, kind in assets.items() if kind == "mpm"
             ]:
                 raise ValueError("MPM fields do not match named sample ranges")
             laws = {
@@ -1320,8 +1211,7 @@ class Model:
                 for cls in (MPMMaterial, MPMClay, MPMSand, MPMSnow, MPMPaper, MPMRod)
             }
             regions = [
-                (n, _restore_settings(laws[kind], fields))
-                for n, kind, fields in spec["regions"]
+                (n, _restore_settings(laws[kind], fields)) for n, kind, fields in spec["regions"]
             ]
             m = MPMAlgo(
                 data["mpm_x"],
@@ -1333,9 +1223,7 @@ class Model:
                 settings=_restore_settings(MPMSettings, spec["settings"]),
             )
             if spec.get("grid_nodes") != m.nodes:
-                raise ValueError(
-                    "Incompatible MPM grid layout. Rebuild the scene from its source."
-                )
+                raise ValueError("Incompatible MPM grid layout. Rebuild the scene from its source.")
             # MPMAlgo already initialized and validated x and v.
             for key in m.reset_fields()[2:]:
                 name = "mpm_" + key
@@ -1360,19 +1248,13 @@ class Model:
             m.attached = True
         if "rod" in info:
             from enjade.backend import runtime as gpu
-            from enjade.core.layout.cosserat import (
-                CosseratMaterial,
-                CosseratRod,
-                ring_coordinates,
-            )
+            from enjade.core.layout.cosserat import CosseratMaterial, CosseratRod, ring_coordinates
 
             strands: list[CosseratRod] = []
             start = 0
             names = [name for name, kind in assets.items() if kind == "rod"]
             if "fem_vertices" not in info or "sides" not in info:
-                raise ValueError(
-                    "Incompatible rod layout. Rebuild the scene from its source."
-                )
+                raise ValueError("Incompatible rod layout. Rebuild the scene from its source.")
             for i, (name, law) in enumerate(zip(names, info["rod"], strict=True)):
                 material = _restore_settings(CosseratMaterial, law)
                 prefix = f"rod_{i}_"
@@ -1400,10 +1282,7 @@ class Model:
             radii = np.repeat([0.98 * r.material.radius for r in strands], sizes)
             ring = gpu.tensor(ring_coordinates(info["sides"], radii))
             self.rod_sections = len(radii), info["sides"], ring, offset
-            if (
-                offset + len(radii) * info["sides"] + info["fem_vertices"]
-                != self.soft_vertex_count
-            ):
+            if offset + len(radii) * info["sides"] + info["fem_vertices"] != self.soft_vertex_count:
                 raise ValueError("Invalid rod topology")
 
     def save(self, path: str | PathLike[str] | IO[bytes]) -> None:
@@ -1425,9 +1304,7 @@ class Model:
                         "name": self.name,
                         "materials": materials,
                         "contact": asdict(self.contact),
-                        "plasticity": asdict(self.plasticity)
-                        if self.plasticity
-                        else None,
+                        "plasticity": asdict(self.plasticity) if self.plasticity else None,
                         "body_aliases": self.body_aliases,
                         "link_frames": self.link_frames,
                         "object_ranges": self.object_ranges,
@@ -1498,9 +1375,7 @@ class Model:
                 body["convex_parts"] = tuple(
                     ConvexPolyhedron(**part) for part in body.get("convex_parts", ())
                 )
-                body["primitives"] = tuple(
-                    Primitive(**part) for part in body.get("primitives", ())
-                )
+                body["primitives"] = tuple(Primitive(**part) for part in body.get("primitives", ()))
                 bodies.append(BodyModel(**body))
             model = from_data(
                 data["rest"].copy(),
@@ -1510,9 +1385,7 @@ class Model:
                 meta["name"],
                 meta["length_unit"],
                 bodies,
-                [JointModel(**joint) for joint in meta["joints"]]
-                if "joints" in meta
-                else [],
+                [JointModel(**joint) for joint in meta["joints"]] if "joints" in meta else [],
             )
             if "initial_plastic_strain" in data:
                 model.initial_plastic_strain = data["initial_plastic_strain"].copy()
@@ -1527,9 +1400,7 @@ class Model:
 
             model.plasticity = Plasticity(**meta["plasticity"])
         model.body_aliases = meta.get("body_aliases", {})
-        model.link_frames = {
-            k: tuple(v) for k, v in meta.get("link_frames", {}).items()
-        }
+        model.link_frames = {k: tuple(v) for k, v in meta.get("link_frames", {}).items()}
         model.object_ranges = meta.get("object_ranges", {})
         if model.object_ranges:
             start = 0

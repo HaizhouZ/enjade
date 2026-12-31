@@ -9,9 +9,7 @@ from enjade.interactions.contact.wrench_reduce.spec import WrenchSpec
 
 
 class WrenchAccumulator(KernelComponent[WrenchSpec]):
-    def __init__(
-        self, spec: WrenchSpec, positions: GMemRead[F32], origins: GMemRead[F32]
-    ) -> None:
+    def __init__(self, spec: WrenchSpec, positions: GMemRead[F32], origins: GMemRead[F32]) -> None:
         super().__init__(spec, positions, origins)
         self._positions = positions
         self._origins = origins

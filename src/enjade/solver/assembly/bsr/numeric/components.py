@@ -41,9 +41,7 @@ class ContactLeverData(KernelComponent[BodySpec]):
     def local(cls, spec: BodySpec) -> "ContactLeverData":
         return cls(
             spec,
-            first=cute.make_rmem_tensor(
-                cute.make_ordered_layout((1,), order=(0,)), cutlass.Int32
-            ),
+            first=cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Int32),
             present=cute.make_rmem_tensor(
                 cute.make_ordered_layout((1,), order=(0,)), cutlass.Int32
             ),

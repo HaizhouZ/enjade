@@ -4,11 +4,7 @@ from cutlass.cute import Integer, Pointer
 from kCuteDSL.core import KernelComponent
 from kCuteDSL.dsl import cute, cutlass
 
-from enjade.interactions.joint.joint_ops.spec import (
-    JointInitSpec,
-    JointIOStateSpec,
-    JointStateSpec,
-)
+from enjade.interactions.joint.joint_ops.spec import JointInitSpec, JointIOStateSpec, JointStateSpec
 
 
 class JointError(KernelComponent[JointInitSpec]):
@@ -23,10 +19,7 @@ class JointError(KernelComponent[JointInitSpec]):
 
 class JointDiagnostic(KernelComponent[JointStateSpec | JointIOStateSpec]):
     def __init__(
-        self,
-        spec: JointStateSpec | JointIOStateSpec,
-        pointer: Pointer,
-        stride: int | Integer,
+        self, spec: JointStateSpec | JointIOStateSpec, pointer: Pointer, stride: int | Integer
     ) -> None:
         super().__init__(spec, pointer, stride)
         self._pointer, self._stride = pointer, stride

@@ -22,11 +22,7 @@ def _packed_value(coeff: GMemRead[F32], reference: Int32, a: Int32, b: Int32):
     row = b if (reference & 1) != 0 else a
     column = a if (reference & 1) != 0 else b
     low, high = min(a, b), max(a, b)
-    offset = (
-        low * 3 - low * (low + 1) // 2 + high
-        if (reference & 2) != 0
-        else row * 3 + column
-    )
+    offset = low * 3 - low * (low + 1) // 2 + high if (reference & 2) != 0 else row * 3 + column
     return coeff.load((reference >> 2) + offset)
 
 
@@ -78,9 +74,7 @@ def find_slot(
 
 @common_kernel
 @cute.jit
-def _set_diag(
-    diag: GMemReadWrite[F32], n: Int32, i: Int32, d: Int32, ranked: Constexpr[bool]
-):
+def _set_diag(diag: GMemReadWrite[F32], n: Int32, i: Int32, d: Int32, ranked: Constexpr[bool]):
     scale = F(1)
     if cutlass.const_expr(ranked):
         lane_active = d > 0
@@ -159,9 +153,7 @@ def unpack_row(
                                 score += 0.5 * (neg * neg / 3.0 - score)
                             if cutlass.const_expr(packed):
                                 packed_edge = _pack(col, score)
-                        slot = find_slot(
-                            keys, i, col, index, score, packed, True, atomics
-                        )
+                        slot = find_slot(keys, i, col, index, score, packed, True, atomics)
                         if slot >= 0:
                             if col == i:
                                 for j in cutlass.range_constexpr(9):
@@ -224,9 +216,7 @@ def _select(
     complete = cutlass.Boolean(True)
     while p < width - 1 and complete:
         for link in cutlass.range_constexpr(links):
-            if p == (0 if link == 0 else 4 if link == 4 else 3) and (
-                p != 3 or radius >= 2
-            ):
+            if p == (0 if link == 0 else 4 if link == 4 else 3) and (p != 3 or radius >= 2):
                 k = i
                 weight = F(1)
                 if cutlass.const_expr(link != 0):
@@ -370,14 +360,10 @@ def factor_row(
             d = F(1)
         scale = F(1) / d if lane == k else -a[k] / d
         for j in cutlass.range_constexpr(k + 1, dim):
-            a[j] = scale * cute.arch.shuffle_sync(a[j], k) + (
-                0.0 if lane == k else a[j]
-            )
+            a[j] = scale * cute.arch.shuffle_sync(a[j], k) + (0.0 if lane == k else a[j])
         if cutlass.const_expr(k >= pivot):
             for j in cutlass.range_constexpr(3):
-                rhs[j] = scale * cute.arch.shuffle_sync(rhs[j], k) + (
-                    0.0 if lane == k else rhs[j]
-                )
+                rhs[j] = scale * cute.arch.shuffle_sync(rhs[j], k) + (0.0 if lane == k else rhs[j])
     for k in cutlass.range_constexpr(3):
         d = cute.arch.shuffle_sync(rhs[k], pivot + k)
         if not (d > 0 and cute.math.isfinite(d)):
@@ -389,9 +375,7 @@ def factor_row(
             rhs[j] -= x * (cute.arch.shuffle_sync(rhs[j], pivot + k) * r)
         rhs[k] = x
     finite = (
-        cute.math.isfinite(rhs[0])
-        and cute.math.isfinite(rhs[1])
-        and cute.math.isfinite(rhs[2])
+        cute.math.isfinite(rhs[0]) and cute.math.isfinite(rhs[1]) and cute.math.isfinite(rhs[2])
     )
     if cute.arch.vote_all_sync(finite) and valid:
         row = 1 + i * (66 + width)

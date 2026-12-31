@@ -14,11 +14,7 @@ from enjade.solver.hybrid_dat.joint_commit.spec import CommitSpec
 
 class RunningFlags(KernelComponent[CommitSpec]):
     def __init__(
-        self,
-        spec: CommitSpec,
-        view: GMemReadWrite[I32],
-        pointer: Pointer,
-        stride: Int64,
+        self, spec: CommitSpec, view: GMemReadWrite[I32], pointer: Pointer, stride: Int64
     ) -> None:
         super().__init__(spec, view, pointer, stride)
         self.pointer, self.stride = pointer, stride
@@ -133,26 +129,19 @@ class JointCommit(KernelComponent[CommitSpec]):
                     for slot in cutlass.range_constexpr(2):
                         j = min(SoftId.load((w, r, slot)), nq - 1)
                         coefficient = Raw.load((w, r >> 5, joint_tile_slot(slot, r)))
-                        fraction_j = (
-                            JointNext.load((w, j)) if nq > 0 else cutlass.Float32(0)
-                        )
+                        fraction_j = JointNext.load((w, j)) if nq > 0 else cutlass.Float32(0)
                         positive = max(0.0, coefficient)
                         closing += positive
                         used = cute.math.fma(positive, fraction_j, used)
                         acc = cute.math.fma(coefficient, fraction_j, acc)
                         upper = cute.math.fma(
-                            coefficient,
-                            fraction_j,
-                            upper,
-                            rounding=cute.math.RoundingMode.UP,
+                            coefficient, fraction_j, upper, rounding=cute.math.RoundingMode.UP
                         )
                     next_budget = cutlass.Float32(cutlass.Float32(Bound.load((w, r))))
                     for h in cutlass.range_constexpr(2):
                         if cutlass.Float32(Soft.load((w, r, h))) != 0:
                             value = factors.load((w, SoftId.load((w, r, h)) - nq))
-                            acc = cute.math.fma(
-                                cutlass.Float32(Soft.load((w, r, h))), value, acc
-                            )
+                            acc = cute.math.fma(cutlass.Float32(Soft.load((w, r, h))), value, acc)
                             upper = cute.math.fma(
                                 cutlass.Float32(Soft.load((w, r, h))),
                                 value,
@@ -160,29 +149,21 @@ class JointCommit(KernelComponent[CommitSpec]):
                                 rounding=cute.math.RoundingMode.UP,
                             )
                             if cutlass.Float32(Soft.load((w, r, h))) < 0:
-                                next_budget -= (
-                                    cutlass.Float32(Soft.load((w, r, h))) * value
-                                )
+                                next_budget -= cutlass.Float32(Soft.load((w, r, h))) * value
                     if Soft.load((w, r, 0)) > 0 or Soft.load((w, r, 1)) > 0:
                         closing_active = closing > 0
                         if closing_active:
                             fraction = used / closing
                             for h in cutlass.range_constexpr(2):
                                 if Soft.load((w, r, h)) > 0:
-                                    accepted = factors.load(
-                                        (w, SoftId.load((w, r, h)) - nq)
-                                    )
+                                    accepted = factors.load((w, SoftId.load((w, r, h)) - nq))
                                     next_budget = cute.math.fma(
-                                        Soft.load((w, r, h)),
-                                        fraction - accepted,
-                                        next_budget,
+                                        Soft.load((w, r, h)), fraction - accepted, next_budget
                                     )
                     next_budget *= Scale.load((w, r, 0))
                     Budget.store(next_budget, (w, r))
                     allowance = 8e-07 * cutlass.Float32(
-                        integration_scalars.load(
-                            (w, candidates_I.load((w, Field.length_scale)))
-                        )
+                        integration_scalars.load((w, candidates_I.load((w, Field.length_scale))))
                     )
                     if (
                         not cute.math.isfinite(acc)
@@ -203,17 +184,13 @@ class JointCommit(KernelComponent[CommitSpec]):
                                     Raw.load((w, r >> 5, joint_tile_slot(slot, r)))
                                 )
                                 term_value = (
-                                    JointNext.load((w, j))
-                                    if nq > 0
-                                    else cutlass.Float32(0)
+                                    JointNext.load((w, j)) if nq > 0 else cutlass.Float32(0)
                                 )
                             else:
                                 h = slot - 2
                                 coefficient = cutlass.Float32(Soft.load((w, r, h)))
                                 if coefficient != 0:
-                                    term_value = factors.load(
-                                        (w, SoftId.load((w, r, h)) - nq)
-                                    )
+                                    term_value = factors.load((w, SoftId.load((w, r, h)) - nq))
                             product = cute.math.mul(coefficient, term_value)
                             product_error = cute.math.fma(
                                 coefficient,
@@ -228,18 +205,14 @@ class JointCommit(KernelComponent[CommitSpec]):
                             addition_error = cute.math.add(e1, e2)
                             correction = cute.math.add(
                                 cute.math.add(
-                                    correction,
-                                    product_error,
-                                    rounding=cute.math.RoundingMode.UP,
+                                    correction, product_error, rounding=cute.math.RoundingMode.UP
                                 ),
                                 addition_error,
                                 rounding=cute.math.RoundingMode.UP,
                             )
                             hi = total
                             finite = (
-                                finite
-                                and cute.math.isfinite(hi)
-                                and cute.math.isfinite(correction)
+                                finite and cute.math.isfinite(hi) and cute.math.isfinite(correction)
                             )
                         certified_upper = cute.math.add(
                             hi, correction, rounding=cute.math.RoundingMode.UP
@@ -250,9 +223,7 @@ class JointCommit(KernelComponent[CommitSpec]):
                             or certified_upper > allowance
                         ):
                             failed = cutlass.Boolean(True)
-            for tile in cutlass.range(
-                cute.ceil_div(self.soft_count, self.spec.width * jobs)
-            ):
+            for tile in cutlass.range(cute.ceil_div(self.soft_count, self.spec.width * jobs)):
                 v = (tile * jobs + block) * self.spec.width + lane
                 if v < self.soft_count:
                     if (
@@ -263,9 +234,7 @@ class JointCommit(KernelComponent[CommitSpec]):
                         >= 1e-12
                     ):
                         changed = cutlass.Boolean(True)
-                    integration_factors.store(
-                        cutlass.Float32(factors.load((w, v))), (w, v)
-                    )
+                    integration_factors.store(cutlass.Float32(factors.load((w, v))), (w, v))
                     accepted_soft.store(iteration_Caps.load((w, v)), (w, v))
             if block == 0 and lane < nq:
                 value = cutlass.Float32(JointNext.load((w, lane)))

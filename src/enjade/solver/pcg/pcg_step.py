@@ -14,11 +14,7 @@ from enjade.backend.aot.dispatch import solver_kernels
 from enjade.core.budget import MeshBudget, packing_work
 from enjade.core.data import MatrixFreeWorkspace, PcgWorkspaceData
 from enjade.core.state import BindingOwner
-from enjade.solver.pcg.sparse_solver.spec import (
-    PACKED_COUNTS,
-    PACKED_WORDS,
-    PARTITION_THREADS,
-)
+from enjade.solver.pcg.sparse_solver.spec import PACKED_COUNTS, PACKED_WORDS, PARTITION_THREADS
 
 if TYPE_CHECKING:
     from cutlass.cute import Float32
@@ -51,10 +47,7 @@ def mesh_launch(
     entry = 9 * scalar_bytes + 4
 
     def cache_size(resident: int, limit: int, required: int) -> int:
-        shared = min(
-            device.shared_memory_per_block_optin,
-            device.shared_memory_per_sm // resident,
-        )
+        shared = min(device.shared_memory_per_block_optin, device.shared_memory_per_sm // resident)
         if data.tetrahedral:
             slots = max(0, shared - base - static_reserve) // entry
             return min(limit, slots // 32 * 32)
@@ -62,8 +55,7 @@ def mesh_launch(
         # switch from cached to streamed entries. Batch concurrency requests
         # extra residency, but only the cooperative grid requires it.
         hard_limit = min(
-            device.shared_memory_per_block_optin,
-            device.shared_memory_per_sm // required,
+            device.shared_memory_per_block_optin, device.shared_memory_per_sm // required
         )
         budget = min(shared, hard_limit - static_reserve)
         while limit and base + entry * limit > budget:
@@ -89,10 +81,7 @@ def mesh_launch(
     if concurrent_batches > 1:
         resident = max(resident, min(2, resident_limit))
     if (
-        min(
-            device.shared_memory_per_block_optin,
-            device.shared_memory_per_sm // resident,
-        )
+        min(device.shared_memory_per_block_optin, device.shared_memory_per_sm // resident)
         < base + static_reserve
     ):
         raise ValueError("Insufficient shared memory for cooperative PCGAlgo")
@@ -115,9 +104,7 @@ def mesh_launch(
         and blocks * PARTITION_THREADS <= device.max_threads_per_block
         and work <= blocks * target
     ):
-        budget = (
-            device.shared_memory_per_block_optin // blocks - PACKED_WORDS * scalar_bytes
-        )
+        budget = device.shared_memory_per_block_optin // blocks - PACKED_WORDS * scalar_bytes
         slots = budget // entry // 32 * 32
         if slots >= target:
             packed = min(limit, slots)
@@ -158,9 +145,7 @@ class PCGAlgo(BindingOwner):
             self.soft_result = d.displacement.view(-1, 3) if d.is_mpm else d.soft_result
             vectors = scratch("vectors", (3, len(d.solution), 3))
             self.workspace = MatrixFreeWorkspace(
-                residual=scratch("residual", d.solution.shape)
-                if d.is_mpm
-                else d.residual,
+                residual=scratch("residual", d.solution.shape) if d.is_mpm else d.residual,
                 direction=vectors[0],
                 product=vectors[1],
                 preconditioned=vectors[2],
@@ -171,9 +156,7 @@ class PCGAlgo(BindingOwner):
                 self.mesh_layout = d.mpm_grid.layout
                 grid_nodes = len(d.mpm_grid.grid_ids)
             else:
-                self.mesh_layout = gpu.tensor(
-                    np.array([0, d.soft, self.nodes], np.int32)
-                )
+                self.mesh_layout = gpu.tensor(np.array([0, d.soft, self.nodes], np.int32))
             self.row_lanes, workers = budget.resident_rows(
                 self.nodes, grid_nodes, 0 if d.is_mpm else d.static_work
             )
@@ -188,9 +171,7 @@ class PCGAlgo(BindingOwner):
             self.workspace = replace(self.workspace, sums=sums)
         # Space after forwarding/exit statistics for the three translational
         # grid modes and their projected residuals, including iteration zero.
-        self.stats = gpu.empty(
-            2 * self.inner + 6 + (3 * (self.inner + 3) if d.is_mpm else 0)
-        )
+        self.stats = gpu.empty(2 * self.inner + 6 + (3 * (self.inner + 3) if d.is_mpm else 0))
         if self.forwarding and self.history is None:
             self.history = gpu.zeros_like(d.solution)
             self.history_image = gpu.empty_like(self.history)
@@ -326,9 +307,7 @@ class PCGAlgo(BindingOwner):
         self.multihop = None
         if budget is None:
             budget = MeshBudget.device(gpu.device_properties(data.residual.device), 1)
-        self.preconditioners: tuple[str, ...] = (
-            "multihop" if pcg_radius else "block_jacobi",
-        )
+        self.preconditioners: tuple[str, ...] = ("multihop" if pcg_radius else "block_jacobi",)
         if sections is not None:
             n, k = sections[:2]
             if self.nodes > n * k:
@@ -347,9 +326,7 @@ class PCGAlgo(BindingOwner):
             self._bind_operator(budget, sections, scratch)
             return
 
-        self.blocks, self.cache_blocks, packed = mesh_launch(
-            data, self.nodes, budget.concurrent
-        )
+        self.blocks, self.cache_blocks, packed = mesh_launch(data, self.nodes, budget.concurrent)
         if not pcg_radius:
             self._packed_cache = packed
         self.soft_result = data.soft_result
@@ -410,37 +387,17 @@ class PCGAlgo(BindingOwner):
             return
         if self._submit_solve is None:
             kernels = solver_kernels().pcg.sparse_solver.kernel
-            sms = gpu.device_properties(
-                self.workspace.residual.device
-            ).multi_processor_count
-            large = self.blocks > 2 * sms
-            kernel: Callable[..., None]
-            if self.multihop is not None:
-                slots = self.multihop.cache_slots(self.blocks, sms)
-                hop = (
-                    kernels.solver_pcg_multihop
-                    if self._exit is None
-                    else kernels.solver_pcg_adaptive_hop_large
-                    if large
-                    else kernels.solver_pcg_adaptive_hop
-                )
-                kernel = hop(self.assembly.body_dofs, slots, self.multihop.width)
-            elif self._packed_cache:
-                packed = (
-                    kernels.solver_pcg_adaptive_packed
-                    if self._exit is not None
-                    else kernels.solver_pcg_packed
-                )
-                kernel = packed(self.assembly.body_dofs, self.blocks)
-            else:
-                solve = (
-                    kernels.solver_pcg_pcg
-                    if self._exit is None
-                    else kernels.solver_pcg_adaptive_large
-                    if large
-                    else kernels.solver_pcg_adaptive
-                )
-                kernel = solve(self.assembly.body_dofs)
+            sms = gpu.device_properties(self.workspace.residual.device).multi_processor_count
+            hop = self.multihop
+            adaptive = self._exit is not None
+            solve = kernels.solver_pcg_adaptive if adaptive else kernels.solver_pcg_pcg
+            kernel = solve(
+                self.assembly.body_dofs,
+                hop.cache_slots(self.blocks, sms) if hop is not None else 0,
+                hop.width if hop is not None else 0,
+                self.blocks if self._packed_cache else 0,
+                adaptive and not self._packed_cache and self.blocks > 2 * sms,
+            )
             owner = proxy(self)
             self._submit_solve = gpu.BoundLaunch.from_arguments(
                 kernel, lambda: owner.solve_arguments()
@@ -450,9 +407,7 @@ class PCGAlgo(BindingOwner):
     def solve_arguments(self) -> tuple[object, ...]:
         assert isinstance(self.workspace, PcgWorkspaceData) and self.history is not None
         basis = self.assembly.body_basis if self.assembly.body_dofs == 12 else None
-        direction = (
-            self.assembly.body_direction if self.assembly.body_dofs == 12 else None
-        )
+        direction = self.assembly.body_direction if self.assembly.body_dofs == 12 else None
         args: tuple[object, ...] = (
             self.assembly.bounds.as_cute(0),
             self.assembly.rhs.as_cute(0),
@@ -476,14 +431,9 @@ class PCGAlgo(BindingOwner):
             self.residual_forwarding,
             self.assembly.solver_soft,
             self._packed_cache or self.cache_blocks,
+            self.multihop.index.as_cute(0) if self.multihop is not None else None,
+            self.multihop.values.as_cute(0) if self.multihop is not None else None,
         )
-
-        if self.multihop is not None:
-            args = (
-                *args,
-                self.multihop.index.as_cute(0),
-                self.multihop.values.as_cute(0),
-            )
         if self._exit is None:
             return args
         counters, tolerance = self._exit

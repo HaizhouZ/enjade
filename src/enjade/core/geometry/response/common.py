@@ -2,7 +2,7 @@
 
 from cutlass.base_dsl.typing import Constexpr
 from cutlass.cute import Boolean, Float, Integer, Numeric
-from kCuteDSL.core import GMemRead, common_kernel
+from kCuteDSL.core import GMemRead, GMemReadWrite, common_kernel
 from kCuteDSL.dsl import cute, cutlass
 from kCuteDSL.types import F32, I32, CuteTensorLike
 
@@ -17,7 +17,7 @@ from enjade.core.fields.spec import Field
 @common_kernel
 @cute.jit
 def plane_predictor(
-    state: GMemRead[F32],
+    state: GMemRead[F32] | GMemReadWrite[F32],
     p: int | Integer,
     v: int | Integer,
     w: int | Integer,
@@ -106,13 +106,10 @@ def contact_frame(normal: CuteTensorLike, basis: CuteTensorLike) -> None:
         basis[0, k] = normal[k]
     for k in cutlass.range_constexpr(3):
         basis[1, k] = (
-            normal[(k + 1) % 3] * vector[(k + 2) % 3]
-            - normal[(k + 2) % 3] * vector[(k + 1) % 3]
+            normal[(k + 1) % 3] * vector[(k + 2) % 3] - normal[(k + 2) % 3] * vector[(k + 1) % 3]
         )
     length = cute.math.sqrt(
-        basis[1, 0] * basis[1, 0]
-        + basis[1, 1] * basis[1, 1]
-        + basis[1, 2] * basis[1, 2]
+        basis[1, 0] * basis[1, 0] + basis[1, 1] * basis[1, 1] + basis[1, 2] * basis[1, 2]
     )
     for k in cutlass.range_constexpr(3):
         basis[1, k] /= length
@@ -140,16 +137,7 @@ def radial_tangent_response(
     """Freeze the selected radial complementarity law in physical-force coordinates."""
     basis, prior = tangent_history(normal, history)
     tangent_from_frame(
-        basis,
-        slip,
-        prior,
-        compliance,
-        friction,
-        force,
-        curvature,
-        normal_force,
-        fb,
-        predictor,
+        basis, slip, prior, compliance, friction, force, curvature, normal_force, fb, predictor
     )
 
 
@@ -241,9 +229,7 @@ def tangent_from_frame(
                 inverse_e = den / numerator
                 scaled_d = 1.01 + 0.01 * compliance[j] * inverse_e
                 kappa = inverse_e / scaled_d
-                f = ((0.01 + 0.01 * compliance[j] * inverse_e) / scaled_d) * ft[
-                    j
-                ] - kappa * gt[j]
+                f = ((0.01 + 0.01 * compliance[j] * inverse_e) / scaled_d) * ft[j] - kappa * gt[j]
             else:
                 e = cutlass.Float32(0.0)
                 if den != 0:
@@ -283,30 +269,22 @@ def project_recovered_force(
 @common_kernel
 @cute.jit
 def mesh_soft_contact_width(
-    integers: GMemRead[I32],
-    world: int | Integer,
-    ids: CuteTensorLike,
-    weights: CuteTensorLike,
+    integers: GMemRead[I32], world: int | Integer, ids: CuteTensorLike, weights: CuteTensorLike
 ) -> float | Float:
     offset = integers.load((world, Field.body_soft_contact_width))
-    width = cutlass.Int32(integers.load((world, Field.mesh_width))).bitcast(
-        cutlass.Float32
-    )
+    width = cutlass.Int32(integers.load((world, Field.mesh_width))).bitcast(cutlass.Float32)
     if offset != 0:
         override = cutlass.Float32(0)
         deformable = cutlass.Boolean(False)
         for corner in cutlass.range_constexpr(4):
             vertex = ids[corner]
             if vertex >= 0 and weights[corner] != 0:
-                owner = integers.load(
-                    (world, integers.load((world, Field.vertex_body)) + vertex)
-                )
+                owner = integers.load((world, integers.load((world, Field.vertex_body)) + vertex))
                 if owner < 0:
                     deformable = True
                 else:
                     override = max(
-                        override,
-                        integers.load((world, offset + owner)).bitcast(cutlass.Float32),
+                        override, integers.load((world, offset + owner)).bitcast(cutlass.Float32)
                     )
         if deformable and override > 0.0:
             width = override
@@ -316,14 +294,9 @@ def mesh_soft_contact_width(
 @common_kernel
 @cute.jit
 def plane_width(
-    integers: GMemRead[I32],
-    w: int | Integer,
-    v: int | Integer,
-    cloth_fb: Constexpr[bool] = False,
+    integers: GMemRead[I32], w: int | Integer, v: int | Integer, cloth_fb: Constexpr[bool] = False
 ) -> float | Float:
-    width = cutlass.Int32(integers.load((w, Field.plane_width))).bitcast(
-        cutlass.Float32
-    )
+    width = cutlass.Int32(integers.load((w, Field.plane_width))).bitcast(cutlass.Float32)
     if cutlass.const_expr(cloth_fb):
         integers_active = v >= integers.load((w, Field.soft_vertex_count))
         if integers_active:
@@ -380,9 +353,7 @@ def projected_force(
     predictor: CuteTensorLike | None = None,
 ) -> tuple[float | Float, float | Float]:
     incoming = max(dot(multiplier, normal), 0.0)
-    fn, normal_stiffness = normal_response(
-        depth, incoming, compliance, abs(form), soft_width
-    )
+    fn, normal_stiffness = normal_response(depth, incoming, compliance, abs(form), soft_width)
     h = cute.make_rmem_tensor(cute.make_layout((3, 3)), cutlass.Float32)
     tf = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
     radial_tangent_response(
@@ -433,12 +404,8 @@ def warmstart_force(
         projection = dot(tangent, normal)
         for k in cutlass.range_constexpr(3):
             tangent[k] -= projection * normal[k]
-        scale = min(
-            1.0, friction * ln / max(cute.math.sqrt(dot(tangent, tangent)), 1e-30)
-        )
-        decay = (
-            alpha * gamma if first != 0 and not (preserve_loaded and ln > 0) else 1.0
-        )
+        scale = min(1.0, friction * ln / max(cute.math.sqrt(dot(tangent, tangent)), 1e-30))
+        decay = alpha * gamma if first != 0 and not (preserve_loaded and ln > 0) else 1.0
         for k in cutlass.range_constexpr(3):
             force[k] = decay * (ln * normal[k] + tangent[k] * scale)
     else:
@@ -459,9 +426,7 @@ def affine_point_jacobian(
     """Derivative of world coordinate k at a material point w.r.t. mode j."""
     value = cutlass.Float32(basis.load((world, body, k, j)))
     for axis in cutlass.range_constexpr(3):
-        value += material[axis] * cutlass.Float32(
-            basis.load((world, body, 3 + 3 * axis + k, j))
-        )
+        value += material[axis] * cutlass.Float32(basis.load((world, body, 3 + 3 * axis + k, j)))
     return value
 
 
@@ -482,10 +447,8 @@ def rigid_jacobian(
         a, b = ((j + 1) % 3, (j + 2) % 3)
         jac[row, j] = weight * normal[j]
         jac[row, 3 + j] = weight * (
-            (points[corner, a] - cutlass.Float32(pose.load((world, body, a))))
-            * normal[b]
-            - (points[corner, b] - cutlass.Float32(pose.load((world, body, b))))
-            * normal[a]
+            (points[corner, a] - cutlass.Float32(pose.load((world, body, a)))) * normal[b]
+            - (points[corner, b] - cutlass.Float32(pose.load((world, body, b)))) * normal[a]
         )
 
 
@@ -541,9 +504,7 @@ def mpm_compliance(
     surface_count: int | Integer,
 ) -> float | Float:
     width = 12 if cutlass.const_expr(dofs == 12) else 6
-    soft = cutlass.Int32(
-        arg_integration_integers.load((world, Field.soft_vertex_count))
-    )
+    soft = cutlass.Int32(arg_integration_integers.load((world, Field.soft_vertex_count)))
     bases = cute.make_rmem_tensor(cute.make_layout((16,)), cutlass.Int32)
     jac = cute.make_rmem_tensor(cute.make_layout((16, width)), cutlass.Float32)
     widths = cute.make_rmem_tensor(cute.make_layout((16,)), cutlass.Int32)
@@ -560,16 +521,9 @@ def mpm_compliance(
                 if vertex >= grid_count and vertex < grid_count + surface_count:
                     proxy = vertex - grid_count
                     node = cutlass.Int32(mapped.load((proxy, part)))
-                    scale = weights[c] * cutlass.Float32(
-                        embedding_weights.load((proxy, part))
-                    )
+                    scale = weights[c] * cutlass.Float32(embedding_weights.load((proxy, part)))
                 elif vertex >= grid_count + surface_count and part == 0:
-                    node = (
-                        cutlass.Int32(layout.load(0))
-                        + vertex
-                        - grid_count
-                        - surface_count
-                    )
+                    node = cutlass.Int32(layout.load(0)) + vertex - grid_count - surface_count
                     scale = weights[c]
                 if node >= 0:
                     bases[t] = 3 * node
@@ -583,9 +537,7 @@ def mpm_compliance(
                             (
                                 world,
                                 cutlass.Int32(
-                                    arg_integration_integers.load(
-                                        (world, Field.vertex_body)
-                                    )
+                                    arg_integration_integers.load((world, Field.vertex_body))
                                 )
                                 + vertex,
                             )
@@ -601,26 +553,13 @@ def mpm_compliance(
                                     weights[c]
                                     * normal[k]
                                     * affine_point_jacobian(
-                                        basis,
-                                        world,
-                                        body,
-                                        leading_slice(material, c),
-                                        k,
-                                        j,
+                                        basis, world, body, leading_slice(material, c), k, j
                                     )
                                 )
                     else:
                         assert arg_body_trial is not None
                         rigid_jacobian(
-                            jac,
-                            t,
-                            points,
-                            c,
-                            weights[c],
-                            normal,
-                            arg_body_trial,
-                            world,
-                            body,
+                            jac, t, points, c, weights[c], normal, arg_body_trial, world, body
                         )
     return diagonal_compliance(
         world, arg_assembly_data_bulk_diagonal, bases, widths, jac, 16, width

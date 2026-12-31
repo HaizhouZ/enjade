@@ -10,11 +10,7 @@ from enjade.backend.math.common import binary_bound, eliminate_pair
 from enjade.core.fields.spec import Field
 from enjade.core.geometry.indices.common import joint_tile_slot
 from enjade.core.geometry.simplex.common import pair_fraction
-from enjade.solver.hybrid_dat.joint_offer.components import (
-    FactorMinimum,
-    OfferCache,
-    OfferScratch,
-)
+from enjade.solver.hybrid_dat.joint_offer.components import FactorMinimum, OfferCache, OfferScratch
 from enjade.solver.hybrid_dat.joint_offer.spec import BLOCK_THREADS, OfferSpec
 
 
@@ -110,9 +106,7 @@ class JointOffer(KernelComponent[OfferSpec]):
         accepted_soft = self.accepted_soft
         factor_min = self.factor_min
         block, w = cute.arch.block_idx()[0:2]
-        enabled = (
-            cutlass.Int32(running.load(w)) != 0 and integration_status.load((w, 2)) == 0
-        )
+        enabled = cutlass.Int32(running.load(w)) != 0 and integration_status.load((w, 2)) == 0
         if block == 0 and cute.arch.thread_idx()[0] == 0:
             next_running.store(0, w)
         if enabled:
@@ -120,13 +114,9 @@ class JointOffer(KernelComponent[OfferSpec]):
                 lane = cutlass.Int32(cute.arch.thread_idx()[0])
                 mem = cutlass.utils.SmemAllocator()
                 caps = mem.allocate_tensor(cutlass.Float32, cute.make_layout((64,)), 4)
-                frozen = mem.allocate_tensor(
-                    cutlass.Float32, cute.make_layout((64,)), 4
-                )
+                frozen = mem.allocate_tensor(cutlass.Float32, cute.make_layout((64,)), 4)
                 reject = mem.allocate_tensor(cutlass.Int32, cute.make_layout((1,)), 4)
-                scratch = OfferScratch(
-                    self.spec, caps, frozen, reject, cache.keys, cache.heads
-                )
+                scratch = OfferScratch(self.spec, caps, frozen, reject, cache.keys, cache.heads)
                 if lane < nq:
                     scratch.set_cap(1.0, lane)
                 if lane == 0:
@@ -134,11 +124,7 @@ class JointOffer(KernelComponent[OfferSpec]):
                 cute.arch.sync_threads()
                 if Rows.load(w) <= BLOCK_THREADS and Rows.load(w) > 0:
                     pos, neg = (cutlass.Int32(0), cutlass.Int32(0))
-                    a, b, rhs = (
-                        cutlass.Float32(0),
-                        cutlass.Float32(0),
-                        cutlass.Float32(0),
-                    )
+                    a, b, rhs = (cutlass.Float32(0), cutlass.Float32(0), cutlass.Float32(0))
                     nnz = cutlass.Int32(0)
                     positives = cutlass.Int32(0)
                     down = cute.math.RoundingMode.DOWN
@@ -151,13 +137,9 @@ class JointOffer(KernelComponent[OfferSpec]):
                     if classify:
                         if lane < Rows.load(w):
                             for slot in cutlass.range_constexpr(2):
-                                j = cutlass.Int32(
-                                    min(SoftId.load((w, lane, slot)), nq - 1)
-                                )
+                                j = cutlass.Int32(min(SoftId.load((w, lane, slot)), nq - 1))
                                 c = cutlass.Float32(
-                                    Local.load(
-                                        (w, lane >> 5, joint_tile_slot(slot, lane))
-                                    )
+                                    Local.load((w, lane >> 5, joint_tile_slot(slot, lane)))
                                 )
                                 if c > 0:
                                     if positives == 1:
@@ -169,17 +151,12 @@ class JointOffer(KernelComponent[OfferSpec]):
                                 if c != 0:
                                     nnz = cutlass.Int32(nnz + 1)
                         if cutlass.const_expr(self.spec.cached):
-                            cache.set_record(
-                                pos | neg << 6 | nnz << 12 | positives << 19, 0
-                            )
+                            cache.set_record(pos | neg << 6 | nnz << 12 | positives << 19, 0)
                             cache.set_record(a.bitcast(cutlass.Int32), 1)
                             cache.set_record(b.bitcast(cutlass.Int32), 2)
                     elif cutlass.const_expr(self.spec.cached):
                         code = cutlass.Int32(cache.record(0))
-                        pos, neg = (
-                            cutlass.Int32(code & 63),
-                            cutlass.Int32((code >> 6) & 63),
-                        )
+                        pos, neg = (cutlass.Int32(code & 63), cutlass.Int32((code >> 6) & 63))
                         nnz, positives = (
                             cutlass.Int32((code >> 12) & 127),
                             cutlass.Int32(code >> 19),
@@ -207,9 +184,7 @@ class JointOffer(KernelComponent[OfferSpec]):
                             cute.arch.sync_threads()
                             if paired or shared:
                                 key = pos * nq + neg if paired else shared_key
-                                prev = scratch.exchange_head(
-                                    bucket, cutlass.Int32(lane)
-                                )
+                                prev = scratch.exchange_head(bucket, cutlass.Int32(lane))
                                 scratch.set_key(key << 11 | prev + 1, lane)
                             cute.arch.sync_threads()
                         if paired:
@@ -244,20 +219,12 @@ class JointOffer(KernelComponent[OfferSpec]):
                                         )
                                         c = cutlass.Float64(
                                             Local.load(
-                                                (
-                                                    w,
-                                                    other >> 5,
-                                                    joint_tile_slot(first, other),
-                                                )
+                                                (w, other >> 5, joint_tile_slot(first, other))
                                             )
                                         )
                                         d = -cutlass.Float64(
                                             Local.load(
-                                                (
-                                                    w,
-                                                    other >> 5,
-                                                    joint_tile_slot(second, other),
-                                                )
+                                                (w, other >> 5, joint_tile_slot(second, other))
                                             )
                                         )
                                         limit = min(
@@ -268,9 +235,7 @@ class JointOffer(KernelComponent[OfferSpec]):
                                                 cutlass.Float64(rhs),
                                                 c,
                                                 d,
-                                                cutlass.Float64(
-                                                    Budget.load((w, other))
-                                                ),
+                                                cutlass.Float64(Budget.load((w, other))),
                                                 True,
                                             ),
                                         )
@@ -283,11 +248,7 @@ class JointOffer(KernelComponent[OfferSpec]):
                                     )
                             if limit < 1:
                                 scratch.min_cap(
-                                    pos,
-                                    max(
-                                        JointPrevious.load((w, pos)),
-                                        cutlass.Float32(limit),
-                                    ),
+                                    pos, max(JointPrevious.load((w, pos)), cutlass.Float32(limit))
                                 )
                         cute.arch.sync_threads()
                     scratch.propagate_caps(
@@ -320,9 +281,7 @@ class JointOffer(KernelComponent[OfferSpec]):
                                 changed = cutlass.Boolean(True)
                             xcap = max(
                                 JointPrevious.load((w, x)),
-                                binary_bound(
-                                    low, -high, rhs, JointPrevious.load((w, y))
-                                ),
+                                binary_bound(low, -high, rhs, JointPrevious.load((w, y))),
                             )
                             if xcap < scratch.frozen_value(x):
                                 scratch.min_cap(x, xcap)
@@ -344,21 +303,13 @@ class JointOffer(KernelComponent[OfferSpec]):
                     if lane < Rows.load(w):
                         residual = -rhs
                         if nnz <= 2 and positives == 1:
-                            budget = cute.math.fma(
-                                b, scratch.cap(neg), rhs, rounding=down
-                            )
-                            residual = cute.math.fma(
-                                a, scratch.cap(pos), -budget, rounding=up
-                            )
+                            budget = cute.math.fma(b, scratch.cap(neg), rhs, rounding=down)
+                            residual = cute.math.fma(a, scratch.cap(pos), -budget, rounding=up)
                         else:
                             for slot in cutlass.range_constexpr(2):
-                                j = cutlass.Int32(
-                                    min(SoftId.load((w, lane, slot)), nq - 1)
-                                )
+                                j = cutlass.Int32(min(SoftId.load((w, lane, slot)), nq - 1))
                                 residual = cute.math.fma(
-                                    Local.load(
-                                        (w, lane >> 5, joint_tile_slot(slot, lane))
-                                    ),
+                                    Local.load((w, lane >> 5, joint_tile_slot(slot, lane))),
                                     scratch.cap(j),
                                     residual,
                                     rounding=up,
@@ -386,30 +337,18 @@ class JointOffer(KernelComponent[OfferSpec]):
                                 rounding=cute.math.RoundingMode.DOWN,
                             )
                             remaining = cute.math.add(
-                                1.0,
-                                -scratch.frozen_value(j),
-                                rounding=cute.math.RoundingMode.UP,
+                                1.0, -scratch.frozen_value(j), rounding=cute.math.RoundingMode.UP
                             )
                             demand = cute.math.fma(
-                                max(c, 0.0),
-                                remaining,
-                                demand,
-                                rounding=cute.math.RoundingMode.UP,
+                                max(c, 0.0), remaining, demand, rounding=cute.math.RoundingMode.UP
                             )
                         if demand > 0 and slack < demand:
                             step = cute.math.div(
-                                max(slack, 0.0),
-                                demand,
-                                rounding=cute.math.RoundingMode.DOWN,
+                                max(slack, 0.0), demand, rounding=cute.math.RoundingMode.DOWN
                             )
                             for slot in cutlass.range_constexpr(2):
                                 j = min(SoftId.load((w, row, slot)), nq - 1)
-                                if (
-                                    Local.load(
-                                        (w, row >> 5, joint_tile_slot(slot, row))
-                                    )
-                                    > 0
-                                ):
+                                if Local.load((w, row >> 5, joint_tile_slot(slot, row))) > 0:
                                     room = cute.math.add(
                                         1.0,
                                         -scratch.frozen_value(j),
@@ -430,9 +369,7 @@ class JointOffer(KernelComponent[OfferSpec]):
                 for tile in cutlass.range(
                     cute.ceil_div(candidates_ActiveCount.load(w), BLOCK_THREADS * jobs)
                 ):
-                    entry = (
-                        tile * jobs + block - 1
-                    ) * BLOCK_THREADS + cute.arch.thread_idx()[0]
+                    entry = (tile * jobs + block - 1) * BLOCK_THREADS + cute.arch.thread_idx()[0]
                     if entry < candidates_ActiveCount.load(w):
                         e = cutlass.Int32(candidates_Active.load((w, entry)))
                         start = candidates_I.load((w, Field.dat_candidates)) + 5 * e
@@ -479,45 +416,30 @@ class JointOffer(KernelComponent[OfferSpec]):
                                                 down = cute.math.RoundingMode.DOWN
                                                 budget = cute.math.mul(
                                                     integration_scalars.load(
-                                                        (
-                                                            w,
-                                                            candidates_I.load(
-                                                                (w, Field.dat_gamma)
-                                                            ),
-                                                        )
+                                                        (w, candidates_I.load((w, Field.dat_gamma)))
                                                     ),
-                                                    candidates_Coefficients.load(
-                                                        (w, e, h)
-                                                    ),
+                                                    candidates_Coefficients.load((w, e, h)),
                                                     rounding=down,
                                                 )
                                                 budget = cute.math.fma(
                                                     weight,
-                                                    cute.math.add(
-                                                        old, -other, rounding=down
-                                                    ),
+                                                    cute.math.add(old, -other, rounding=down),
                                                     budget,
                                                     rounding=down,
                                                 )
                                                 closing = cute.math.add(
-                                                    -ca,
-                                                    -cb,
-                                                    rounding=cute.math.RoundingMode.UP,
+                                                    -ca, -cb, rounding=cute.math.RoundingMode.UP
                                                 )
                                                 limit = max(
                                                     old,
-                                                    cute.math.div(
-                                                        budget, closing, rounding=down
-                                                    ),
+                                                    cute.math.div(budget, closing, rounding=down),
                                                 )
                                             if limit < 1:
                                                 factor_min.offer(w, v, limit)
                 for tile in cutlass.range(
                     cute.ceil_div(cutlass.Int32(Rows.load(w)), BLOCK_THREADS * jobs)
                 ):
-                    r = (
-                        tile * jobs + block - 1
-                    ) * BLOCK_THREADS + cute.arch.thread_idx()[0]
+                    r = (tile * jobs + block - 1) * BLOCK_THREADS + cute.arch.thread_idx()[0]
                     if r < cutlass.Int32(Rows.load(w)):
                         soft_active = (
                             cutlass.Float32(Soft.load((w, r, 0))) > 0
@@ -533,9 +455,7 @@ class JointOffer(KernelComponent[OfferSpec]):
                                     for slot in cutlass.range_constexpr(2):
                                         j = min(SoftId.load((w, r, slot)), nq - 1)
                                         c = cutlass.Float32(
-                                            Raw.load(
-                                                (w, r >> 5, joint_tile_slot(slot, r))
-                                            )
+                                            Raw.load((w, r >> 5, joint_tile_slot(slot, r)))
                                         )
                                         z = (
                                             cutlass.Float32(JointPrevious.load((w, j)))
@@ -543,20 +463,14 @@ class JointOffer(KernelComponent[OfferSpec]):
                                             else cutlass.Float32(0)
                                         )
                                         delta = (
-                                            cute.math.add(old, -z, rounding=down)
-                                            if c > 0
-                                            else z
+                                            cute.math.add(old, -z, rounding=down) if c > 0 else z
                                         )
-                                        budget = cute.math.fma(
-                                            abs(c), delta, budget, rounding=down
-                                        )
+                                        budget = cute.math.fma(abs(c), delta, budget, rounding=down)
                                     for k in cutlass.range_constexpr(2):
                                         if k != h and Soft.load((w, r, k)) != 0:
                                             c = cutlass.Float32(Soft.load((w, r, k)))
                                             z = cutlass.Float32(
-                                                accepted_soft.load(
-                                                    (w, SoftId.load((w, r, k)) - nq)
-                                                )
+                                                accepted_soft.load((w, SoftId.load((w, r, k)) - nq))
                                             )
                                             delta = (
                                                 cute.math.add(old, -z, rounding=down)
@@ -568,8 +482,6 @@ class JointOffer(KernelComponent[OfferSpec]):
                                             )
                                     limit = min(
                                         1.0,
-                                        cute.math.div(
-                                            budget, Scale.load((w, r, 1)), rounding=down
-                                        ),
+                                        cute.math.div(budget, Scale.load((w, r, 1)), rounding=down),
                                     )
                                     factor_min.offer(w, v, max(old, limit))

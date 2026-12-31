@@ -1,0 +1,668 @@
+"""Build joint constraints from point and shape candidates."""
+
+from cutlass.cute import Int32
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, aot_kernel, variants
+from kCuteDSL.core import CuteKernel, GMemRead, GMemReadWrite, GMemWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, I32, CuteStreamLike, CuteTensorLike
+
+from enjade.backend.device.components import StatusFlags
+from enjade.backend.device.spec import DYNAMIC_1D, DYNAMIC_2D, DYNAMIC_3D, ROW_MAJOR, Addressable
+from enjade.backend.math.common import dot
+from enjade.backend.views.common import local_arrays
+from enjade.core.fields.spec import Field, ShapeField
+from enjade.core.operators.contact_owner.spec import OwnerSpec
+from enjade.solver.hybrid_dat.joint_rows.common import initialize_rows, point_motion
+from enjade.solver.hybrid_dat.joint_rows.components import JointRowWriter, RowCounter
+from enjade.solver.hybrid_dat.joint_rows.spec import JointRowsSpec
+
+
+@aot_kernel("model_joint_block_candidate_rows")
+class CandidateRowsKernel(CuteKernel[JointRowsSpec]):
+    default_spec = JointRowsSpec
+
+    aot_name = "model_joint_block_candidate_rows"
+
+    def launch_config(self, worlds: int, jobs: int) -> LaunchConfig:
+        assert worlds > 0 and jobs > 0
+        return LaunchConfig(grid=(jobs, worlds, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        Bound: Write("float32", DYNAMIC_2D),
+        Budget: Write("float32", DYNAMIC_2D),
+        JointNext: Write("float32", DYNAMIC_2D),
+        JointPrevious: Write("float32", DYNAMIC_2D),
+        Local: Write("float32", DYNAMIC_3D),
+        Raw: Write("float32", DYNAMIC_3D),
+        Rows: ReadWrite("int32", DYNAMIC_1D, addressable=True),
+        Scale: Write("float32", DYNAMIC_3D),
+        Soft: Write("float32", DYNAMIC_3D),
+        SoftId: Write("int32", DYNAMIC_3D),
+        Work: Write("int32", DYNAMIC_2D),
+        candidates_Coefficients: Read("float32", DYNAMIC_3D),
+        candidates_I: Read("int32", DYNAMIC_2D),
+        integration_scalars: Read("float32", DYNAMIC_2D),
+        integration_status: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        iteration_Caps: Read("float32", DYNAMIC_2D),
+        columns: Read("int32", DYNAMIC_1D),
+        running0: Write("int32", DYNAMIC_1D),
+        running1: Write("int32", DYNAMIC_1D),
+        soft0: Write("float32", DYNAMIC_2D),
+        soft1: Write("float32", DYNAMIC_2D),
+        terminal: Int32,
+        jobs: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        worlds = cute.size(Local, mode=[0])
+        nq = cute.size(JointPrevious, mode=[1])
+        ns = cute.size(soft0, mode=[1])
+        nb = cute.size(columns, mode=[0])
+        cap_count = cute.size(iteration_Caps, mode=[1])
+        capacity = cute.size(Bound, mode=[1])
+        candidates_I_view: GMemRead[I32] = views.candidates_I
+        integration_scalars_view: GMemRead[F32] = views.integration_scalars
+        flags = StatusFlags(
+            OwnerSpec(), integration_status.iterator, cutlass.Int64(integration_status.stride[0])
+        )
+        counter = RowCounter(self.spec, views.Rows, Rows.iterator, cutlass.Int64(Rows.stride[0]))
+        writer = JointRowWriter(
+            self.spec,
+            views.Bound,
+            views.Budget,
+            views.Local,
+            views.Raw,
+            views.Scale,
+            views.Soft,
+            views.SoftId,
+            candidates_I_view,
+            integration_scalars_view,
+            capacity,
+            counter,
+            flags,
+        )
+        self.kernel(
+            views.JointNext,
+            views.JointPrevious,
+            views.Work,
+            views.candidates_Coefficients,
+            candidates_I_view,
+            integration_scalars_view,
+            views.integration_status,
+            views.iteration_Caps,
+            views.columns,
+            views.running0,
+            views.running1,
+            views.soft0,
+            views.soft1,
+            writer,
+            nq,
+            ns,
+            nb,
+            cap_count,
+            terminal,
+            jobs,
+        ).launch(grid=(jobs, worlds, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        JointNext: GMemWrite[F32],
+        JointPrevious: GMemWrite[F32],
+        Work: GMemWrite[I32],
+        candidates_Coefficients: GMemRead[F32],
+        candidates_I: GMemRead[I32],
+        integration_scalars: GMemRead[F32],
+        integration_status: GMemReadWrite[I32],
+        iteration_Caps: GMemRead[F32],
+        columns: GMemRead[I32],
+        running0: GMemWrite[I32],
+        running1: GMemWrite[I32],
+        soft0: GMemWrite[F32],
+        soft1: GMemWrite[F32],
+        writer: JointRowWriter,
+        nq: Int32,
+        ns: Int32,
+        nb: Int32,
+        cap_count: Int32,
+        terminal: Int32,
+        jobs: Int32,
+    ) -> None:
+        block, w = cute.arch.block_idx()[0:2]
+        tid = cute.arch.thread_idx()[0]
+        thread = block * 128 + tid
+        if integration_status.load((w, 2)) == 0:
+            initialize_rows(JointNext, JointPrevious, Work, running0, running1, w, thread, nq)
+            for v in cutlass.range(thread, ns, 128 * jobs):
+                _assigned = (0.0, iteration_Caps.load((w, v)))
+                soft0.store(_assigned[0], (w, v))
+                soft1.store(_assigned[1], (w, v))
+            nv = cap_count - nb
+            count = candidates_I.load((w, Field.candidate_count))
+            for entry in cutlass.range(thread, nb + 4 * count, 128 * jobs):
+                (ids,) = local_arrays(1, (2,), cutlass.Int32)
+                (soft,) = local_arrays(1, (2,), cutlass.Float32)
+                for h in cutlass.range_constexpr(2):
+                    ids[h], soft[h] = (0, 0.0)
+                bound = cutlass.Float32(0)
+                valid = cutlass.Boolean(False)
+                if entry < nb:
+                    scale = integration_scalars.load(
+                        (w, candidates_I.load((w, Field.length_scale)))
+                    )
+                    cap = iteration_Caps.load((w, nv + entry))
+                    bound = cute.math.mul(cap, scale, rounding=cute.math.RoundingMode.DOWN)
+                    valid = columns.load(entry) >= 0 and cap < 1
+                    ids[0], soft[0] = (columns.load(entry), scale)
+                else:
+                    pair, side = ((entry - nb) // 4, (entry - nb) % 4)
+                    base = candidates_I.load((w, Field.dat_candidates)) + 5 * pair
+                    vt = candidates_I.load((w, base)) == 0
+                    left = 0 if vt else side // 2
+                    right = min(3, side + 1) if vt else 2 + side % 2
+                    has_body = cutlass.Boolean(False)
+                    for h in cutlass.range_constexpr(2):
+                        index = left if h == 0 else right
+                        vertex = candidates_I.load((w, base + 1 + index))
+                        owner = candidates_I.load(
+                            (w, candidates_I.load((w, Field.vertex_body)) + vertex)
+                        )
+                        closing = -candidates_Coefficients.load((w, pair, 4 + index))
+                        if owner >= 0:
+                            has_body = True
+                            column = columns.load(owner)
+                            if column >= 0:
+                                ids[h], soft[h] = (column, closing)
+                        else:
+                            ids[h], soft[h] = (nq + vertex, closing)
+                    duplicate = (
+                        not vt
+                        and side != 0
+                        and (candidates_I.load((w, base + 1)) == candidates_I.load((w, base + 2)))
+                        and (candidates_I.load((w, base + 3)) == candidates_I.load((w, base + 4)))
+                    )
+                    valid = (has_body or terminal != 0) and (not vt or side < 3) and (not duplicate)
+                    bound = cute.math.mul(
+                        integration_scalars.load((w, candidates_I.load((w, Field.dat_gamma)))),
+                        candidates_Coefficients.load((w, pair, side)),
+                        rounding=cute.math.RoundingMode.DOWN,
+                    )
+                if valid:
+                    writer.store_pair(ids, soft, bound, w, nq, terminal)
+
+
+@aot_kernel("model_joint_block_rows")
+class CoverageRowsKernel(CuteKernel[JointRowsSpec]):
+    default_spec = JointRowsSpec
+
+    aot_name = "model_joint_block_rows"
+
+    def launch_config(self, worlds: int, jobs: int) -> LaunchConfig:
+        assert worlds > 0 and jobs > 0
+        return LaunchConfig(grid=(jobs, worlds, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        Bound: Write("float32", DYNAMIC_2D),
+        Budget: Write("float32", DYNAMIC_2D),
+        JointNext: Write("float32", DYNAMIC_2D),
+        JointPrevious: Write("float32", DYNAMIC_2D),
+        Local: Write("float32", DYNAMIC_3D),
+        motion: Read("float32", DYNAMIC_3D),
+        Raw: Write("float32", DYNAMIC_3D),
+        Rows: ReadWrite("int32", DYNAMIC_1D, addressable=True),
+        Scale: Write("float32", DYNAMIC_3D),
+        Soft: Write("float32", DYNAMIC_3D),
+        SoftId: Write("int32", DYNAMIC_3D),
+        Work: Write("int32", DYNAMIC_2D),
+        candidates_Coefficients: Read("float32", DYNAMIC_3D),
+        candidates_Geometry: Read("float32", DYNAMIC_3D),
+        candidates_I: Read("int32", DYNAMIC_2D),
+        integration_displacement: Read("float32", DYNAMIC_3D),
+        integration_positions: Read("float32", DYNAMIC_3D),
+        integration_scalars: Read("float32", DYNAMIC_2D),
+        integration_status: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        iteration_Caps: Read("float32", DYNAMIC_2D),
+        plane_table: Read("float32", DYNAMIC_3D),
+        rigid_points: Read("float32", DYNAMIC_3D),
+        running0: Write("int32", DYNAMIC_1D),
+        running1: Write("int32", DYNAMIC_1D),
+        soft0: Write("float32", DYNAMIC_2D),
+        soft1: Write("float32", DYNAMIC_2D),
+        columns: Read("int32", DYNAMIC_1D),
+        jobs: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        worlds = cute.size(Local, mode=[0])
+        nq = cute.size(JointPrevious, mode=[1])
+        ns = cute.size(soft0, mode=[1])
+        vertices = cute.size(integration_positions, mode=[1])
+        planes = cute.size(plane_table, mode=[1])
+        capacity = cute.size(Bound, mode=[1])
+        candidates_I_view: GMemRead[I32] = views.candidates_I
+        integration_scalars_view: GMemRead[F32] = views.integration_scalars
+        flags = StatusFlags(
+            OwnerSpec(), integration_status.iterator, cutlass.Int64(integration_status.stride[0])
+        )
+        counter = RowCounter(self.spec, views.Rows, Rows.iterator, cutlass.Int64(Rows.stride[0]))
+        writer = JointRowWriter(
+            self.spec,
+            views.Bound,
+            views.Budget,
+            views.Local,
+            views.Raw,
+            views.Scale,
+            views.Soft,
+            views.SoftId,
+            candidates_I_view,
+            integration_scalars_view,
+            capacity,
+            counter,
+            flags,
+        )
+        self.kernel(
+            views.JointNext,
+            views.JointPrevious,
+            views.motion,
+            views.Work,
+            views.candidates_Coefficients,
+            views.candidates_Geometry,
+            candidates_I_view,
+            views.integration_displacement,
+            views.integration_positions,
+            integration_scalars_view,
+            views.integration_status,
+            views.iteration_Caps,
+            views.plane_table,
+            views.rigid_points,
+            views.running0,
+            views.running1,
+            views.soft0,
+            views.soft1,
+            views.columns,
+            writer,
+            flags,
+            nq,
+            ns,
+            vertices,
+            planes,
+            jobs,
+        ).launch(grid=(jobs, worlds, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        JointNext: GMemWrite[F32],
+        JointPrevious: GMemWrite[F32],
+        motion: GMemRead[F32],
+        Work: GMemWrite[I32],
+        candidates_Coefficients: GMemRead[F32],
+        candidates_Geometry: GMemRead[F32],
+        candidates_I: GMemRead[I32],
+        integration_displacement: GMemRead[F32],
+        integration_positions: GMemRead[F32],
+        integration_scalars: GMemRead[F32],
+        integration_status: GMemReadWrite[I32],
+        iteration_Caps: GMemRead[F32],
+        plane_table: GMemRead[F32],
+        rigid_points: GMemRead[F32],
+        running0: GMemWrite[I32],
+        running1: GMemWrite[I32],
+        soft0: GMemWrite[F32],
+        soft1: GMemWrite[F32],
+        columns: GMemRead[I32],
+        writer: JointRowWriter,
+        flags: StatusFlags[OwnerSpec],
+        nq: Int32,
+        ns: Int32,
+        vertices: Int32,
+        planes: Int32,
+        jobs: Int32,
+    ) -> None:
+        block, w = cute.arch.block_idx()[0:2]
+        thread = block * 128 + cute.arch.thread_idx()[0]
+        stride = 128 * jobs
+        if cutlass.Int32(integration_status.load((w, 2))) == 0:
+            for vertex in cutlass.range(thread, ns, stride):
+                soft0.store(0.0, (w, vertex))
+                soft1.store(iteration_Caps.load((w, vertex)), (w, vertex))
+            initialize_rows(JointNext, JointPrevious, Work, running0, running1, w, thread, nq)
+            count = candidates_I.load((w, Field.candidate_count))
+            n = vertices
+            total = 4 * count + n * planes
+            allowance = 8e-07 * cutlass.Float32(
+                integration_scalars.load((w, candidates_I.load((w, Field.length_scale))))
+            )
+            for entry in cutlass.range(thread, total, stride):
+                selected_a, selected_b = (cutlass.Int32(-1), cutlass.Int32(-1))
+                if entry < 4 * count:
+                    pair, side = (entry // 4, entry % 4)
+                    first = candidates_I.load((w, Field.dat_candidates)) + 5 * pair
+                    kind = candidates_I.load((w, first))
+                    selected_a = candidates_I.load((w, first + 1 + (0 if kind == 0 else side // 2)))
+                    selected_b = candidates_I.load(
+                        (w, first + 1 + (min(side + 1, 3) if kind == 0 else 2 + side % 2))
+                    )
+                else:
+                    selected_a = (entry - 4 * count) % n
+                    selected_b = cutlass.Int32(-1)
+                if selected_a >= ns or selected_b >= ns:
+                    normal = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+                    ids = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Int32)
+                    soft = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
+                    gap = cutlass.Float32(0.0)
+                    valid = cutlass.Boolean(True)
+                    if entry < 4 * count:
+                        pair, side = (entry // 4, entry % 4)
+                        first = candidates_I.load((w, Field.dat_candidates)) + 5 * pair
+                        kind = candidates_I.load((w, first))
+                        valid = kind != 0 or side < 3
+                        for k in cutlass.range_constexpr(3):
+                            normal[k] = candidates_Geometry.load((w, pair, k))
+                    else:
+                        plane = (entry - 4 * count) // n
+                        gap = -cutlass.Float32(plane_table.load((w, plane, 7))) - cutlass.Float32(
+                            integration_scalars.load(
+                                (w, candidates_I.load((w, Field.collision_thickness)) + selected_a)
+                            )
+                        )
+                        for k in cutlass.range_constexpr(3):
+                            normal[k] = cutlass.Float32(plane_table.load((w, plane, k)))
+                            gap += normal[k] * integration_positions.load((w, selected_a, k))
+                        if candidates_I.load((w, Field.collision_vertex_mask)) != 0:
+                            valid = (
+                                candidates_I.load(
+                                    (
+                                        w,
+                                        candidates_I.load((w, Field.collision_vertex_mask))
+                                        + selected_a,
+                                    )
+                                )
+                                != 0
+                            )
+                    has_body = cutlass.Boolean(False)
+                    for side in cutlass.range_constexpr(2):
+                        vertex = selected_a if side == 0 else selected_b
+                        ids[side], soft[side] = (0, 0.0)
+                        if vertex >= 0:
+                            owner = candidates_I.load(
+                                (w, candidates_I.load((w, Field.vertex_body)) + vertex)
+                            )
+                            sign = cutlass.Float32(1 - 2 * side)
+                            if owner >= 0:
+                                has_body = True
+                                column = columns.load(owner)
+                                if column >= 0:
+                                    (local,) = local_arrays(1)
+                                    for k in cutlass.range_constexpr(3):
+                                        local[k] = rigid_points.load((vertex - ns, k, w))
+                                    ids[side] = column
+                                    soft[side] = -sign * point_motion(
+                                        motion, w, owner, local, normal
+                                    )
+                            else:
+                                ids[side] = nq + vertex
+                                for k in cutlass.range_constexpr(3):
+                                    soft[side] -= (
+                                        sign
+                                        * normal[k]
+                                        * integration_displacement.load((w, vertex, k))
+                                    )
+                    if valid and has_body:
+                        bound = cutlass.Float32(0.0)
+                        if entry < 4 * count:
+                            bound = integration_scalars.load(
+                                (w, candidates_I.load((w, Field.dat_gamma)))
+                            ) * cutlass.Float32(
+                                candidates_Coefficients.load((w, entry // 4, entry % 4))
+                            )
+                        else:
+                            if gap < -allowance:
+                                flags.set(w, cutlass.Int32(32))
+                            bound = cutlass.Float32(
+                                integration_scalars.load(
+                                    (w, candidates_I.load((w, Field.dat_gamma)))
+                                )
+                            ) * max(gap - allowance, 0.0)
+                        writer.store_pair(ids, soft, bound, w, nq, cutlass.Int32(0))
+
+
+@aot_kernel("model_joint_block_primitive")
+@variants(JointRowsSpec(False), JointRowsSpec(True))
+class PrimitiveRowsKernel(CuteKernel[JointRowsSpec]):
+    @classmethod
+    def default_spec(cls) -> JointRowsSpec:
+        return JointRowsSpec(False)
+
+    aot_name = "model_joint_block_primitive"
+
+    def launch_config(self, worlds: int, primitives: int, planes: int) -> LaunchConfig:
+        assert worlds > 0 and primitives >= 0 and planes >= 0
+        return LaunchConfig(
+            grid=(
+                max(8 if self.spec.round_pairs else 1, (2 * primitives * planes + 127) // 128),
+                worlds,
+                1,
+            ),
+            block=(128, 1, 1),
+        )
+
+    @cute.jit
+    def launch(
+        self,
+        Bound: Write("float32", DYNAMIC_2D),
+        Budget: Write("float32", DYNAMIC_2D),
+        JointNext: Write("float32", DYNAMIC_2D),
+        JointPrevious: Write("float32", DYNAMIC_2D),
+        Local: Write("float32", DYNAMIC_3D),
+        motion: Read("float32", DYNAMIC_3D),
+        Raw: Write("float32", DYNAMIC_3D),
+        Rows: ReadWrite("int32", DYNAMIC_1D, addressable=True),
+        Scale: Write("float32", DYNAMIC_3D),
+        Soft: Write("float32", DYNAMIC_3D),
+        SoftId: Write("int32", DYNAMIC_3D),
+        Work: Write("int32", DYNAMIC_2D),
+        candidates_I: Read("int32", DYNAMIC_2D),
+        integration_integers: Read("int32", DYNAMIC_2D),
+        integration_scalars: Read("float32", DYNAMIC_2D),
+        integration_status: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        plane_table: Read("float32", DYNAMIC_3D),
+        rigid_anchor: Read("float32", DYNAMIC_3D),
+        running0: Write("int32", DYNAMIC_1D),
+        running1: Write("int32", DYNAMIC_1D),
+        candidates_Coefficients: Read("float32", DYNAMIC_3D),
+        columns: Read("int32", DYNAMIC_1D),
+        primitive_count: Int32,
+        terminal: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        worlds = cute.size(Local, mode=[0])
+        nq = cute.size(JointPrevious, mode=[1])
+        planes = cute.size(plane_table, mode=[1])
+        capacity = cute.size(Bound, mode=[1])
+        candidates_I_view: GMemRead[I32] = views.candidates_I
+        integration_scalars_view: GMemRead[F32] = views.integration_scalars
+        flags = StatusFlags(
+            OwnerSpec(), integration_status.iterator, cutlass.Int64(integration_status.stride[0])
+        )
+        counter = RowCounter(self.spec, views.Rows, Rows.iterator, cutlass.Int64(Rows.stride[0]))
+        writer = JointRowWriter(
+            self.spec,
+            views.Bound,
+            views.Budget,
+            views.Local,
+            views.Raw,
+            views.Scale,
+            views.Soft,
+            views.SoftId,
+            candidates_I_view,
+            integration_scalars_view,
+            capacity,
+            counter,
+            flags,
+        )
+        blocks = max(
+            8 if cutlass.const_expr(self.spec.round_pairs) else 1,
+            cute.ceil_div(2 * primitive_count * planes, 128),
+        )
+        self.kernel(
+            views.JointNext,
+            views.JointPrevious,
+            views.motion,
+            views.Work,
+            candidates_I_view,
+            views.integration_integers,
+            integration_scalars_view,
+            views.integration_status,
+            views.plane_table,
+            views.rigid_anchor,
+            views.running0,
+            views.running1,
+            views.candidates_Coefficients,
+            views.columns,
+            writer,
+            nq,
+            planes,
+            terminal,
+        ).launch(grid=(blocks, worlds, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        JointNext: GMemWrite[F32],
+        JointPrevious: GMemWrite[F32],
+        motion: GMemRead[F32],
+        Work: GMemWrite[I32],
+        candidates_I: GMemRead[I32],
+        integration_integers: GMemRead[I32],
+        integration_scalars: GMemRead[F32],
+        integration_status: GMemReadWrite[I32],
+        plane_table: GMemRead[F32],
+        rigid_anchor: GMemRead[F32],
+        running0: GMemWrite[I32],
+        running1: GMemWrite[I32],
+        candidates_Coefficients: GMemRead[F32],
+        columns: GMemRead[I32],
+        writer: JointRowWriter,
+        nq: Int32,
+        planes: Int32,
+        terminal: Int32,
+    ) -> None:
+        block, w = cute.arch.block_idx()[0:2]
+        tid = cute.arch.thread_idx()[0]
+        entry = 128 * block + tid
+        if block == 0:
+            initialize_rows(JointNext, JointPrevious, Work, running0, running1, w, tid, nq)
+        geometry = integration_integers.load((w, Field.shape_geometry))
+        primitive_count = integration_integers.load((w, geometry + ShapeField.count))
+        if (
+            entry < 2 * primitive_count * planes
+            and cutlass.Int32(integration_status.load((w, 2))) == 0
+        ):
+            shape = entry // 2 % primitive_count
+            side = entry % 2
+            plane = entry // (2 * primitive_count)
+            shape_entry = (
+                integration_integers.load((w, geometry + ShapeField.shapes))
+                + ShapeField.shape_stride * shape
+            )
+            shape_data = (
+                integration_integers.load((w, geometry + ShapeField.data))
+                + ShapeField.data_stride * shape
+            )
+            body = integration_integers.load((w, shape_entry + 1))
+            kind = integration_integers.load((w, shape_entry))
+            if columns.load(body) >= 0 and (kind == 2 or side == 0):
+                state = cute.make_rmem_tensor(cute.make_layout((12,)), cutlass.Float32)
+                normal, center, u, v = local_arrays(4)
+                radius = integration_scalars.load((w, shape_data + 12))
+                for a in cutlass.range_constexpr(12):
+                    state[a] = cutlass.Float32(rigid_anchor.load((w, body, a)))
+                for j in cutlass.range_constexpr(3):
+                    normal[j] = cutlass.Float32(plane_table.load((w, plane, j)))
+                    center[j] = integration_scalars.load((w, shape_data + j))
+                    if kind == 2:
+                        center[j] += (
+                            (1 - 2 * side)
+                            * integration_scalars.load((w, shape_data + 13))
+                            * integration_scalars.load((w, shape_data + 5 + 3 * j))
+                        )
+                    u[j], v[j] = (0.0, 0.0)
+                gap = cutlass.Float32(
+                    -cutlass.Float32(plane_table.load((w, plane, 7)))
+                    - integration_scalars.load(
+                        (
+                            w,
+                            integration_integers.load((w, Field.collision_thickness))
+                            + integration_integers.load(
+                                (
+                                    w,
+                                    integration_integers.load((w, geometry + ShapeField.proxies))
+                                    + shape,
+                                )
+                            ),
+                        )
+                    )
+                )
+                for i in cutlass.range_constexpr(3):
+                    point = cutlass.Float32(state[i])
+                    for j in cutlass.range_constexpr(3):
+                        point += state[3 + 3 * j + i] * center[j]
+                        u[j] += state[3 + 3 * j + i] * normal[i]
+                        v[j] += motion.load((w, body, 3 + 3 * j + i)) * normal[i]
+                    gap += normal[i] * point
+                norm = cute.math.sqrt(dot(u, u))
+                gap -= radius * norm
+                allowance = 8e-07 * cutlass.Float32(
+                    integration_scalars.load(
+                        (w, integration_integers.load((w, Field.length_scale)))
+                    )
+                )
+                norm_v = cute.math.sqrt(dot(v, v))
+                raw = -point_motion(motion, w, body, center, normal) + radius * (
+                    dot(u, v) + 0.5 * norm_v * norm_v
+                ) / max(norm, 1e-30)
+                (ids,) = local_arrays(1, (2,), cutlass.Int32)
+                (values,) = local_arrays(1, (2,), cutlass.Float32)
+                ids[0], ids[1] = (columns.load(body), 0)
+                values[0], values[1] = (raw, 0.0)
+                bound = integration_scalars.load(
+                    (w, integration_integers.load((w, Field.dat_gamma)))
+                ) * max(gap - allowance, 0.0)
+                writer.store_pair(ids, values, bound, w, nq, terminal, 0, entry)
+        if cutlass.const_expr(self.spec.round_pairs):
+            for pair in cutlass.range(
+                entry, candidates_I.load((w, Field.candidate_count)), cute.arch.grid_dim()[0] * 128
+            ):
+                base = candidates_I.load((w, Field.dat_candidates)) + 5 * pair
+                (ids,) = local_arrays(1, (2,), cutlass.Int32)
+                (values,) = local_arrays(1, (2,), cutlass.Float32)
+                for h in cutlass.range_constexpr(2):
+                    column = columns.load(
+                        candidates_I.load(
+                            (
+                                w,
+                                candidates_I.load((w, Field.vertex_body))
+                                + candidates_I.load((w, base + 1 + 2 * h)),
+                            )
+                        )
+                    )
+                    ids[h] = max(0, column)
+                    values[h] = (
+                        -candidates_Coefficients.load((w, pair, 4 + 2 * h)) if column >= 0 else 0.0
+                    )
+                bound = integration_scalars.load(
+                    (w, candidates_I.load((w, Field.dat_gamma)))
+                ) * candidates_Coefficients.load((w, pair, 0))
+                writer.store_pair(
+                    ids,
+                    values,
+                    bound,
+                    w,
+                    nq,
+                    terminal,
+                    candidates_I.load((w, base + 1)) + 1,
+                    candidates_I.load((w, base + 3)),
+                )

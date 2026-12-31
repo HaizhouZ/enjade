@@ -12,7 +12,9 @@ class PressureSpec(KernelSpec):
 
     def validate(self) -> None:
         assert type(self.poly) is bool and type(self.warm_start) is bool
-        assert (
-            self.poly,
-            self.warm_start,
-        ) in ((False, False), (False, True), (True, False), (True, True))
+        assert (self.poly, self.warm_start) in (
+            (False, False),
+            (False, True),
+            (True, False),
+            (True, True),
+        )

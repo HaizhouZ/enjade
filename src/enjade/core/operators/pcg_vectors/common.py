@@ -29,11 +29,7 @@ def prepare_soft(a: ResidentState, i: int | Integer, width: Constexpr[int]) -> N
     for j in cutlass.range_constexpr(3):
         for k in cutlass.range_constexpr(3):
             h[j, k] = a.inv.load(width * (3 * i + j) + 3 + k)
-    det = (
-        h[0, 0] * cofactor(h, 0, 0)
-        + h[0, 1] * cofactor(h, 0, 1)
-        + h[0, 2] * cofactor(h, 0, 2)
-    )
+    det = h[0, 0] * cofactor(h, 0, 0) + h[0, 1] * cofactor(h, 0, 1) + h[0, 2] * cofactor(h, 0, 2)
     for j in cutlass.range_constexpr(3):
         if not free:
             a.rhs.store(0.0, 3 * i + j)
@@ -138,9 +134,7 @@ def update(
                 soft_active = i < soft
                 if soft_active:
                     prepare_soft(a, i, width)
-            residual = cute.make_rmem_tensor(
-                cute.make_layout((width,)), cutlass.Float32
-            )
+            residual = cute.make_rmem_tensor(cute.make_layout((width,)), cutlass.Float32)
             for j in cutlass.range_constexpr(width):
                 if j < cols:
                     idx = 3 * i + j
@@ -163,9 +157,7 @@ def update(
                         norm += b * b
                     a.ap.store(0.0, idx)
             if cutlass.const_expr(is_mpm):
-                soft_active = (
-                    a.shell_rows > 0 and i < soft and (not chain) and free_soft(a, i)
-                )
+                soft_active = a.shell_rows > 0 and i < soft and (not chain) and free_soft(a, i)
                 if soft_active:
                     for axis in cutlass.range_constexpr(3):
                         translation[axis] += residual[axis]
@@ -177,9 +169,7 @@ def update(
                         for k in cutlass.range_constexpr(width):
                             if k < cols:
                                 z += a.inv.load(width * idx + k) * residual[k]
-                    if not cute.math.isfinite(z) or not cute.math.isfinite(
-                        a.solution.load(idx)
-                    ):
+                    if not cute.math.isfinite(z) or not cute.math.isfinite(a.solution.load(idx)):
                         a.flag_error()
                     if cutlass.const_expr(init):
                         if a.forward == 0:
@@ -198,9 +188,7 @@ def update(
         lane_active = a.shell_rows > 0
         if lane_active:
             for axis in cutlass.range_constexpr(3):
-                reduce_state(
-                    translation[axis], a, 2 * a.inner + 9 + 3 * step + axis, True
-                )
+                reduce_state(translation[axis], a, 2 * a.inner + 9 + 3 * step + axis, True)
     if a.record != 0:
         if cutlass.const_expr(init):
             reduce_state(initial, a, 3, True)
@@ -366,17 +354,10 @@ def reduce_state(
 @common_kernel
 @cute.jit
 def packed_coefficient(
-    coefficients: GMemRead[F32],
-    reference: int | Integer,
-    a: int | Integer,
-    b: int | Integer,
+    coefficients: GMemRead[F32], reference: int | Integer, a: int | Integer, b: int | Integer
 ) -> Float:
     row = b if reference & 1 != 0 else a
     column = a if reference & 1 != 0 else b
     low, high = min(a, b), max(a, b)
-    offset = (
-        low * 3 - low * (low + 1) // 2 + high
-        if reference & 2 != 0
-        else row * 3 + column
-    )
+    offset = low * 3 - low * (low + 1) // 2 + high if reference & 2 != 0 else row * 3 + column
     return coefficients.load((reference >> 2) + offset)

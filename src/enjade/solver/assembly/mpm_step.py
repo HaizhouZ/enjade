@@ -14,11 +14,7 @@ from enjade.solver.assembly.bsr.step import AssemblyAlgo
 
 if TYPE_CHECKING:
     from enjade.core.data import IntegrationData
-    from enjade.solver.assembly.bsr.step import (
-        AssemblyOptions,
-        AssemblyParticles,
-        GridWorld,
-    )
+    from enjade.solver.assembly.bsr.step import AssemblyOptions, AssemblyParticles, GridWorld
     from enjade.solver.hybrid_dat.grid import SolidGrid
 
 
@@ -64,9 +60,7 @@ class MPMAssemblyAlgo(AssemblyAlgo):
             parts,
         )
         self._allocate_bsr(scratch, nodes, capacity, 9 * capacity)
-        self.data.solution = scratch(
-            "grid_solution", (nodes, 3, 1), preserve=True
-        ).zero_()
+        self.data.solution = scratch("grid_solution", (nodes, 3, 1), preserve=True).zero_()
         self._initialize_contacts(scratch)
         degrees = scratch("grid_degrees", (nodes + 1,), gpu.int32)
         self.row_scan = device.ScanAlgo(degrees)
@@ -178,13 +172,7 @@ class MPMAssemblyAlgo(AssemblyAlgo):
         prepare = m.bulk.bind(budget, prepare=True) if m.bulk is not None else ()
         finish = m.bulk.bind(budget, prepare=False) if m.bulk is not None else ()
         grid = self.solid_grid
-        self.transfer_in = (
-            *prepare,
-            *grid.predict,
-            embedding,
-            transfer.begin,
-            *grid.begin,
-        )
+        self.transfer_in = (*prepare, *grid.predict, embedding, transfer.begin, *grid.begin)
         self.transfer_out = (
             transfer.finish,
             grid.load,
@@ -202,9 +190,7 @@ class MPMAssemblyAlgo(AssemblyAlgo):
         width = self.data.body_dofs
         if not self.solid_grid.grid_only:
             self.call_numeric = gpu.BoundLaunch(
-                mpm_kernels().mpm_numeric.kernel.numeric(
-                    width, self.material.reinforced
-                ),
+                mpm_kernels().mpm_numeric.kernel.numeric(width, self.material.reinforced),
                 *self._body_inputs(contacts=False),
                 self.body.diagonal.as_cute(5) if width == 12 else None,
                 self.body.rhs.as_cute(2) if width == 12 else None,

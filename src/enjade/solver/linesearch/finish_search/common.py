@@ -7,9 +7,7 @@ from kCuteDSL.dsl import cute
 
 @common_kernel
 @cute.jit
-def accepts_work(
-    work: Float, slope: Float, amount: Float, error: Float
-) -> bool | Boolean:
+def accepts_work(work: Float, slope: Float, amount: Float, error: Float) -> bool | Boolean:
     return (
         slope < 0
         and cute.math.isfinite(slope)

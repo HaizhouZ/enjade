@@ -31,9 +31,7 @@ def reset_rows(
             integers.store(0, (w, Field.candidate_count))
             integers.store(0, (w, Field.contact_count))
             if cutlass.Int32(history_control.load((w, 0))) < 2147483647:
-                history_control.store(
-                    cutlass.Int32(history_control.load((w, 0))) + 1, (w, 0)
-                )
+                history_control.store(cutlass.Int32(history_control.load((w, 0))) + 1, (w, 0))
             else:
                 flags.set(w, cutlass.Int32(2))
             history_control.store(0, (w, 2))

@@ -29,10 +29,9 @@ class MaterialReferenceData[TensorT: (gpu.Tensor, cute.Tensor)](
 
 
 @dataclass(eq=False)
-class MaterialTopologyData[
-    TensorT: (gpu.Tensor, cute.Tensor),
-    SizeT: (int, cute.SymInt),
-](StateRecord, lifetime=Lifetime.SOLVER):
+class MaterialTopologyData[TensorT: (gpu.Tensor, cute.Tensor), SizeT: (int, cute.SymInt)](
+    StateRecord, lifetime=Lifetime.SOLVER
+):
     elements: TensorT
     tri_count: SizeT
 
@@ -76,9 +75,7 @@ class CompactMaterialData(
         data: CompactMaterialData[gpu.Tensor, int] = CompactMaterialData(
             tri_count=tri_count,
             edge_angles=gpu.empty((edge_count, worlds), dtype=gpu.float32),
-            elements=gpu.empty(
-                (tri_count + valid_edges + tetrahedra, 17), dtype=gpu.uint32
-            ),
+            elements=gpu.empty((tri_count + valid_edges + tetrahedra, 17), dtype=gpu.uint32),
         )
 
         kernels = assembly_setup_kernels().kernel
@@ -88,15 +85,9 @@ class CompactMaterialData(
         if data.tri_count or edge_count:
             data.material_error = gpu.empty((1,), dtype=gpu.int32).zero_()
             data.scales = gpu.empty((16,), dtype=gpu.float32)
-            material = (
-                integers,
-                integration.scalars.as_cute(1),
-                data.scales.as_cute(0),
-            )
+            material = (integers, integration.scalars.as_cute(1), data.scales.as_cute(0))
             reference = (data.edge_angles.as_cute(1), data.material_error.as_cute(0))
-            kernels.assembly_preparation_scales(
-                *material, data.tri_count, edge_count, stream
-            )
+            kernels.assembly_preparation_scales(*material, data.tri_count, edge_count, stream)
             if data.tri_count:
                 kernels.assembly_preparation_triangle_elements(
                     *material, *reference, elements, data.tri_count, stream
@@ -143,9 +134,7 @@ class MaterialPlanInput(Protocol):
 class MaterialPlanAlgo:
     data: MaterialConnectivityData[gpu.Tensor]
 
-    def __init__(
-        self, plan: MaterialTopologyData[gpu.Tensor, int], world: MaterialPlanInput
-    ):
+    def __init__(self, plan: MaterialTopologyData[gpu.Tensor, int], world: MaterialPlanInput):
         data = self.data = MaterialConnectivityData()
         kernels = assembly_setup_kernels().kernel
         stream = gpu.current_stream().native_handle
@@ -172,12 +161,7 @@ class MaterialPlanAlgo:
             data.columns = data.incidence
             data.static_capacity = 8 * soft
             kernels.assembly_preparation_topology_keys(
-                keys.as_cute(1),
-                rows.as_cute(0),
-                elements,
-                sources.as_cute(0),
-                0,
-                stream,
+                keys.as_cute(1), rows.as_cute(0), elements, sources.as_cute(0), 0, stream
             )
             kernels.assembly_preparation_tile_counts(
                 rows.as_cute(0),
@@ -205,29 +189,17 @@ class MaterialPlanAlgo:
         metadata = sources[:5]
         order = device.OrderAlgo(keys)
         flags = gpu.empty((2, len(keys)), dtype=gpu.int32)
-        topology = (
-            keys.as_cute(1),
-            order.result.as_cute(0),
-            flags.as_cute(1),
-            rows.as_cute(0),
-        )
+        topology = (keys.as_cute(1), order.result.as_cute(0), flags.as_cute(1), rows.as_cute(0))
         scan_flags = device.ScanAlgo(flags, inplace=True)
         scan_rows = device.ScanAlgo(rows, inplace=True)
         scan_ends = device.ScanAlgo(ends, inplace=True) if tiled else None
 
         metadata[3:4].zero_()
         kernels.assembly_preparation_topology_keys(
-            keys.as_cute(1),
-            rows.as_cute(0),
-            elements,
-            metadata.as_cute(0),
-            membranes,
-            stream,
+            keys.as_cute(1), rows.as_cute(0), elements, metadata.as_cute(0), membranes, stream
         )
         order()
-        kernels.assembly_preparation_pair_source_flags(
-            *topology, data.offsets.as_cute(0), stream
-        )
+        kernels.assembly_preparation_pair_source_flags(*topology, data.offsets.as_cute(0), stream)
         scan_flags()
         kernels.assembly_preparation_capacity(
             rows.as_cute(0), flags.as_cute(1), metadata.as_cute(0), stream
@@ -246,12 +218,8 @@ class MaterialPlanAlgo:
             metadata[4:5].copy_(ends[-1:])
         else:
             metadata[4:5].zero_()
-        with allow_host_comm(
-            reason="Size the compiled mesh layout from aggregate counts"
-        ):
-            pairs, columns, data.static_capacity, reinforced, segments = (
-                metadata.numpy().tolist()
-            )
+        with allow_host_comm(reason="Size the compiled mesh layout from aggregate counts"):
+            pairs, columns, data.static_capacity, reinforced, segments = metadata.numpy().tolist()
         data.reinforced = bool(reinforced)
         data.pairs = gpu.empty((pairs, 2), dtype=gpu.int32)
         data.contributions = gpu.empty((pairs + 1,), dtype=gpu.int32)

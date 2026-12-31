@@ -84,9 +84,7 @@ def scan_prefix(value: Int32, lane: int | Integer) -> Int32:
         prior = cute.arch.shuffle_sync_up(value, 1 << level, mask_and_clamp=0)
         if lane % 32 >= 1 << level:
             value += prior
-    sums = cute.make_tensor(
-        cute.arch.alloc_smem(cutlass.Int32, 4), cute.make_layout((4,))
-    )
+    sums = cute.make_tensor(cute.arch.alloc_smem(cutlass.Int32, 4), cute.make_layout((4,)))
     with SumWorkspace(ScanSpec(), sums) as workspace:
         with workspace.produce_stage() as write:
             if lane % 32 == 31:

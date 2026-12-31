@@ -1,0 +1,938 @@
+"""Joint source row construction and objective preparation."""
+
+from cutlass.cute import Boolean, Float32, Float64, Int32
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, SymDim, aot_kernel
+from kCuteDSL.core import CuteKernel, GMemRead, GMemReadWrite, GMemWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, F64, I32, U32, CuteStreamLike, CuteTensorLike
+
+from enjade.backend.device.spec import DYNAMIC_1D, ROW_MAJOR, Addressable
+from enjade.backend.views.common import local_arrays
+from enjade.core.geometry.features.common import grid_stride
+from enjade.solver.hybrid_dat.admission.common import column, joint_tolerance
+from enjade.solver.hybrid_dat.joint_sources.common import (
+    attachment_at,
+    inverse_shared,
+    motion_at,
+    scan_segments,
+    words_per_warp,
+    write_box_cost,
+    write_velocity_endpoints,
+    write_velocity_rows,
+)
+from enjade.solver.hybrid_dat.joint_sources.components import SourceRows, SourceStatus
+from enjade.solver.hybrid_dat.joint_sources.spec import JointSourceSpec
+from enjade.solver.hybrid_dat.joint_sources.workspace import (
+    EndpointScanWorkspace,
+    EndpointValueWorkspace,
+)
+
+
+@aot_kernel("hybrid_prepare_objective")
+class ObjectiveKernel(CuteKernel[JointSourceSpec]):
+    default_spec = JointSourceSpec
+
+    aot_name = "prepare_objective"
+
+    def launch_config(self, workers: int) -> LaunchConfig:
+        return LaunchConfig(grid=(workers, 1, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        a: Read("float32", DYNAMIC_1D),
+        t: Read("float32", DYNAMIC_1D),
+        cache: Read("float64", DYNAMIC_1D),
+        ranges: Read("int32", DYNAMIC_1D),
+        delta: Read("float32", DYNAMIC_1D),
+        cap: Read("float64", DYNAMIC_1D),
+        ns: Int32,
+        nb: Int32,
+        upper: ReadWrite("float64", DYNAMIC_1D),
+        flip: ReadWrite("int32", DYNAMIC_1D),
+        packed: Write("float32", DYNAMIC_1D),
+        count: Read("int32", DYNAMIC_1D),
+        owner: Read("int32", DYNAMIC_1D),
+        values: ReadWrite("float64", DYNAMIC_1D),
+        rhs: ReadWrite("float64", DYNAMIC_1D),
+        selection: Int32,
+        scalar_cloth: Read("int32", DYNAMIC_1D),
+        workers: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        upper_view: GMemReadWrite[F64] = views.upper
+        flip_view: GMemReadWrite[I32] = views.flip
+        threads = (cute.ceil_div(3 * ns, 32) + nb) * 32
+        self.kernel(
+            views.a,
+            views.t,
+            views.cache,
+            views.ranges,
+            views.delta,
+            views.cap,
+            ns,
+            nb,
+            upper_view,
+            flip_view,
+            views.packed,
+            selection,
+            views.scalar_cloth,
+        ).launch(
+            grid=(min(workers, cute.ceil_div(threads, 128)), 1, 1), block=(128, 1, 1), stream=stream
+        )
+        self.rows(views.count, views.owner, views.values, views.rhs, upper_view, flip_view).launch(
+            grid=(min(workers, 128), 1, 1), block=(128, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        a: GMemRead[F32],
+        t: GMemRead[F32],
+        cache: GMemRead[F64],
+        ranges: GMemRead[I32],
+        delta: GMemRead[F32],
+        cap: GMemRead[F64],
+        ns: Int32,
+        nb: Int32,
+        upper: GMemReadWrite[F64],
+        flip: GMemReadWrite[I32],
+        packed: GMemWrite[F32],
+        selection: Int32,
+        scalar_cloth: GMemRead[I32],
+    ) -> None:
+        start, step = grid_stride()
+        for thread in cutlass.range(start, (cute.ceil_div(3 * ns, 32) + nb) * 32, step):
+            n = 3 * ns + 7 * nb
+            slot = thread - cute.ceil_div(3 * ns, 32) * 32
+            body, mode = (slot // 32, slot % 32)
+            if thread < 3 * ns or (slot >= 0 and body < nb and (mode < 7)):
+                j = thread
+                extent, price = (cutlass.Float64(0.0), cutlass.Float64(1.0))
+                if thread < 3 * ns:
+                    extent = abs(cutlass.Float64(delta.load(j)))
+                    if scalar_cloth.load(j // 3) and j % 3 == 0:
+                        extent += abs(cutlass.Float64(delta.load(j + 1))) + abs(
+                            cutlass.Float64(delta.load(j + 2))
+                        )
+                else:
+                    j = 3 * ns + 7 * body + mode
+                    total = cutlass.Float64(0.0)
+                    for v in cutlass.range(ranges.load(body), ranges.load(body + 1)):
+                        squared = cutlass.Float64(0.0)
+                        for k in cutlass.range_constexpr(3):
+                            chord = cutlass.Float64(t.load(12 * body + k)) - a.load(12 * body + k)
+                            value = chord if mode == k else cutlass.Float64(0.0)
+                            for m in cutlass.range_constexpr(4):
+                                part = cache.load(12 * v + 4 * k + m)
+                                chord += part
+                                if mode == 3 + m:
+                                    value = part
+                            squared += value * value
+                            total += (
+                                cutlass.Int32(chord > 0.0) - cutlass.Int32(chord < 0.0)
+                            ) * value
+                        extent = max(extent, cute.math.sqrt(squared))
+                    price = cutlass.Float64(0.0)
+                    if extent != 0.0:
+                        price = total / ((ranges.load(body + 1) - ranges.load(body)) * extent)
+                if selection == 3:
+                    signed_price = price * (1000.0 * extent * cap.load(j))
+                    upper.store(1.0, j)
+                    packed.store(1.0, j)
+                    flip.store(cutlass.Int32(signed_price < 0.0), j)
+                    packed.store(cutlass.Float32(abs(signed_price)), n + 9 + j)
+                else:
+                    extent_cap = 1000.0 * extent * cap.load(j)
+                    upper.store(extent_cap, j)
+                    packed.store(cutlass.Float32(extent_cap), j)
+                    flip.store(cutlass.Int32(price < 0.0), j)
+                    packed.store(cutlass.Float32(abs(price)), n + 9 + j)
+
+    @cute.kernel
+    def rows(
+        self,
+        count: GMemRead[I32],
+        owner: GMemRead[I32],
+        values: GMemReadWrite[F64],
+        rhs: GMemReadWrite[F64],
+        upper: GMemReadWrite[F64],
+        flip: GMemReadWrite[I32],
+    ) -> None:
+        rows = count.load(0)
+        start, step = grid_stride()
+        for r in cutlass.range(start, rows, step):
+            shift = cutlass.Float64(0.0)
+            for k in cutlass.range_constexpr(14):
+                val = values.load(k * rows + r)
+                if val != 0.0:
+                    j = column(owner, r, k)
+                    if flip.load(j) and upper.load(j) > 0.0:
+                        shift += val
+                    values.store(
+                        val * (-1.0 if flip.load(j) else 1.0) / upper.load(j)
+                        if upper.load(j) > 0.0
+                        else cutlass.Float64(0.0),
+                        k * rows + r,
+                    )
+            rhs.store(rhs.load(r) - shift, r)
+
+
+@aot_kernel("hybrid_spatial_select_prepared")
+class SelectKernel(CuteKernel[JointSourceSpec]):
+    default_spec = JointSourceSpec
+
+    aot_name = "spatial_select_prepared"
+
+    def launch_config(self, blocks: int) -> LaunchConfig:
+        return LaunchConfig(grid=(blocks, 1, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        src_pairs: Read("int32", DYNAMIC_1D),
+        src_geometry: Read("float32", DYNAMIC_1D),
+        src_coeff: Read("float32", DYNAMIC_1D),
+        src_status: Write("int32", DYNAMIC_1D, addressable=True),
+        src_capacity: Int32,
+        src_ns: Int32,
+        src_stride: Int32,
+        src_gamma: Float64,
+        chord: Read("float64", DYNAMIC_1D),
+        live: Read("int32", DYNAMIC_1D),
+        capacity: Int32,
+        masks: ReadWrite("uint32", DYNAMIC_1D),
+        prefix: ReadWrite("int32", DYNAMIC_1D),
+        totals: ReadWrite("int32", DYNAMIC_1D),
+        ids: Write("int32", DYNAMIC_1D),
+        stream: CuteStreamLike,
+    ) -> None:
+        live_view: GMemRead[I32] = views.live
+        masks_view: GMemReadWrite[U32] = views.masks
+        prefix_view: GMemReadWrite[I32] = views.prefix
+        totals_view: GMemReadWrite[I32] = views.totals
+        words = cute.ceil_div(capacity, 8)
+        blocks = min(128, max(1, cute.ceil_div(words, 4)))
+        source_status = SourceStatus(self.spec, src_status.iterator)
+        self.kernel(
+            views.src_pairs,
+            views.src_geometry,
+            views.src_coeff,
+            views.src_status,
+            src_ns,
+            src_stride,
+            src_gamma,
+            views.chord,
+            live_view,
+            capacity,
+            masks_view,
+            prefix_view,
+            totals_view,
+            source_status,
+        ).launch(grid=(blocks, 1, 1), block=(128, 1, 1), stream=stream)
+        self.scan(totals_view, prefix_view, cutlass.Int32(blocks * 4), words).launch(
+            grid=(1, 1, 1), block=(128, 1, 1), stream=stream
+        )
+        if capacity > 0:
+            self.write(
+                masks_view,
+                prefix_view,
+                totals_view,
+                live_view,
+                capacity,
+                src_capacity,
+                views.ids,
+                source_status,
+            ).launch(grid=(blocks, 1, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        src_pairs: GMemRead[I32],
+        src_geometry: GMemRead[F32],
+        src_coeff: GMemRead[F32],
+        src_status: GMemWrite[I32],
+        src_ns: Int32,
+        src_stride: Int32,
+        src_gamma: Float64,
+        chord: GMemRead[F64],
+        live: GMemRead[I32],
+        capacity: Int32,
+        masks: GMemReadWrite[U32],
+        prefix: GMemReadWrite[I32],
+        totals: GMemReadWrite[I32],
+        source_status: SourceStatus,
+    ) -> None:
+        thread = grid_stride()[0]
+        warp, lane = (thread // 32, thread % 32)
+        count = live.load(0)
+        if thread == 0 and (count < 0 or count > capacity):
+            source_status.overflow()
+        count = min(max(count, 0), capacity)
+        span, total = (words_per_warp(count, capacity), 0)
+        end = min((warp + 1) * span, (count + 7) // 8)
+        for word in cutlass.range(warp * span, end):
+            i, h = (8 * word + lane // 4, lane % 4)
+            keep = False
+            if i < count:
+                edge = src_pairs.load(5 * i) != 0
+                if edge or h < 3:
+                    a = src_pairs.load(5 * i + 1 + (h // 2 if edge else 0))
+                    b = src_pairs.load(5 * i + 1 + (2 + h % 2 if edge else h + 1))
+                    limit = src_gamma * src_coeff.load(8 * i + h)
+                    if a >= src_ns or b >= src_ns:
+                        limit = max(0.0, limit - 8e-07)
+                    top = cutlass.Float64(0.0)
+                    for k in cutlass.range_constexpr(3):
+                        normal = cutlass.Float64(src_geometry.load(src_stride * i + k))
+                        da, db = (
+                            cutlass.Float64(chord.load(3 * a + k)),
+                            cutlass.Float64(chord.load(3 * b + k)),
+                        )
+                        left = max(
+                            0.0, cute.math.mul(-normal, da, rounding=cute.math.RoundingMode.UP)
+                        )
+                        right = max(
+                            0.0, cute.math.mul(normal, db, rounding=cute.math.RoundingMode.UP)
+                        )
+                        term = cute.math.add(left, right, rounding=cute.math.RoundingMode.UP)
+                        top = cute.math.add(top, term, rounding=cute.math.RoundingMode.UP)
+                    keep = top > limit - 1e-14
+            bits = cutlass.Uint32(cute.arch.vote_ballot_sync(keep))
+            if lane == 0:
+                masks.store(bits, word)
+                prefix.store(total, word)
+            total += cutlass.Int32(cute.arch.popc(bits))
+        if lane == 0:
+            totals.store(total, warp)
+
+    @cute.kernel
+    def scan(
+        self, totals: GMemReadWrite[I32], selected: GMemReadWrite[I32], warps: Int32, offset: Int32
+    ) -> None:
+        scratch = cutlass.utils.SmemAllocator().allocate_tensor(
+            cutlass.Int32, cute.make_layout((128,)), byte_alignment=4
+        )
+        scan_segments(totals, warps, selected, offset, scratch)
+
+    @cute.kernel
+    def write(
+        self,
+        masks: GMemReadWrite[U32],
+        prefix: GMemReadWrite[I32],
+        totals: GMemReadWrite[I32],
+        live: GMemRead[I32],
+        capacity: Int32,
+        src_capacity: Int32,
+        ids: GMemWrite[I32],
+        source_status: SourceStatus,
+    ) -> None:
+        thread = grid_stride()[0]
+        warp, lane = (thread // 32, thread % 32)
+        count = min(max(0, live.load(0)), capacity)
+        span = words_per_warp(count, capacity)
+        end = min((warp + 1) * span, (count + 7) // 8)
+        for word in cutlass.range(warp * span, end):
+            bits, bit = (cutlass.Uint32(masks.load(word)), cutlass.Uint32(1) << lane)
+            if bits & bit:
+                index = (
+                    totals.load(warp)
+                    + prefix.load(word)
+                    + cutlass.Int32(cute.arch.popc(bits & bit - cutlass.Uint32(1)))
+                )
+                if index < src_capacity:
+                    ids.store(32 * word + lane, index)
+                else:
+                    source_status.overflow()
+
+
+@aot_kernel("hybrid_prepare_point_modes")
+class PointModesKernel(CuteKernel[JointSourceSpec]):
+    default_spec = JointSourceSpec
+
+    aot_name = "prepare_point_modes"
+
+    def launch_config(self, blocks: int) -> LaunchConfig:
+        return LaunchConfig(grid=(blocks, 1, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        src_owner: Read("int32", DYNAMIC_1D),
+        src_points: Read("float64", DYNAMIC_1D),
+        src_modes: Read("float64", DYNAMIC_1D),
+        src_anchor: Read("float32", DYNAMIC_1D),
+        src_trial: Read("float32", DYNAMIC_1D),
+        src_soft: Read("float32", DYNAMIC_1D),
+        src_ns: Int32,
+        src_scalar_cloth: Read("int32", DYNAMIC_1D),
+        plane: Read("float32", DYNAMIC_1D),
+        fixed: Read("int32", DYNAMIC_1D),
+        bodies: Int32,
+        rigid_points: Int32,
+        caps: Write("float64", DYNAMIC_1D),
+        packed: Write("float32", DYNAMIC_1D),
+        cache: Write("float64", DYNAMIC_1D),
+        chords: Write("float64", DYNAMIC_1D),
+        blocks: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        self.kernel(
+            views.src_owner,
+            views.src_points,
+            views.src_modes,
+            views.src_anchor,
+            views.src_trial,
+            views.src_soft,
+            src_ns,
+            views.src_scalar_cloth,
+            views.plane,
+            views.fixed,
+            bodies,
+            rigid_points,
+            views.caps,
+            views.packed,
+            views.cache,
+            views.chords,
+        ).launch(grid=(blocks, 1, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        src_owner: GMemRead[I32],
+        src_points: GMemRead[F64],
+        src_modes: GMemRead[F64],
+        src_anchor: GMemRead[F32],
+        src_trial: GMemRead[F32],
+        src_soft: GMemRead[F32],
+        src_ns: Int32,
+        src_scalar_cloth: GMemRead[I32],
+        plane: GMemRead[F32],
+        fixed: GMemRead[I32],
+        bodies: Int32,
+        rigid_points: Int32,
+        caps: GMemWrite[F64],
+        packed: GMemWrite[F32],
+        cache: GMemWrite[F64],
+        chords: GMemWrite[F64],
+    ) -> None:
+        t = grid_stride()[0]
+        count = src_ns + bodies
+        if t < count:
+            write_box_cost(
+                t, src_soft, plane, fixed, src_ns, bodies, caps, packed, src_scalar_cloth
+            )
+        if t < src_ns:
+            for axis in cutlass.range_constexpr(3):
+                chords.store(src_soft.load(3 * t + axis), 3 * t + axis)
+        slot = t - cute.ceil_div(count, 32) * 32
+        valid = slot >= 0 and slot < 12 * rigid_points
+        mask = cute.arch.vote_ballot_sync(valid)
+        if valid:
+            axis, k, point = (slot // 4 % 3, slot % 4, slot // 12)
+            b = src_owner.load(src_ns + point)
+            value = cutlass.Float64(0.0)
+            for j in cutlass.range_constexpr(3):
+                value += src_modes.load(36 * b + 9 * k + 3 * axis + j) * src_points.load(
+                    3 * point + j
+                )
+            cache.store(value, slot)
+            chord = cutlass.Float64(src_trial.load(12 * b + axis)) - src_anchor.load(12 * b + axis)
+            for j in cutlass.range_constexpr(4):
+                chord += cute.arch.shuffle_sync(value, j, mask=mask, mask_and_clamp=7199)
+            if k == 0:
+                chords.store(chord, 3 * src_ns + slot // 4)
+
+
+@aot_kernel("hybrid_spatial_pack_cached_velocity")
+class PackKernel(CuteKernel[JointSourceSpec]):
+    default_spec = JointSourceSpec
+
+    aot_name = "spatial_pack_cached_velocity"
+
+    def launch_config(self, blocks: int) -> LaunchConfig:
+        return LaunchConfig(grid=(blocks, 1, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        src_box: Read("int32", DYNAMIC_1D),
+        src_owner: Read("int32", DYNAMIC_1D),
+        src_joint_cols: Read("int32", DYNAMIC_1D),
+        src_mesh_ids: Read("int32", DYNAMIC_1D),
+        src_mesh_count: Read("int32", DYNAMIC_1D),
+        src_pairs: Read("int32", DYNAMIC_1D),
+        src_points: Read("float64", DYNAMIC_1D),
+        src_modes: Read("float64", DYNAMIC_1D),
+        src_joint_values: Read("float64", DYNAMIC_1D),
+        src_joint_bounds: Read("float64", DYNAMIC_1D),
+        src_caps: Read("float64", DYNAMIC_1D),
+        src_anchor: Read("float32", DYNAMIC_1D),
+        src_trial: Read("float32", DYNAMIC_1D),
+        src_geometry: Read("float32", DYNAMIC_1D),
+        src_coeff: Read("float32", DYNAMIC_1D),
+        src_soft: Read("float32", DYNAMIC_1D),
+        src_xyz: Read("float32", DYNAMIC_1D),
+        src_thickness: Read("float32", DYNAMIC_1D),
+        src_plane_mask: Read("int32", DYNAMIC_1D),
+        src_status: Write("int32", DYNAMIC_1D, addressable=True),
+        src_boxes: Int32,
+        src_joints: Int32,
+        src_capacity: Int32,
+        src_ns: Int32,
+        src_stride: Int32,
+        src_gamma: Float64,
+        src_allowance: Float32,
+        src_push: Float32,
+        src_has_plane_mask: Boolean,
+        src_scalar_cloth: Read("int32", DYNAMIC_1D),
+        count: Write("int32", DYNAMIC_1D),
+        columns: Write("int32", DYNAMIC_1D),
+        values: Write("float64", DYNAMIC_1D),
+        bounds: Write("float64", DYNAMIC_1D),
+        point_modes: Read("float64", DYNAMIC_1D),
+        stream: CuteStreamLike,
+    ) -> None:
+        source_status = SourceStatus(self.spec, src_status.iterator)
+        base_blocks = max(1, cute.ceil_div(src_boxes + src_joints, 32))
+        mesh_blocks = min(256, cute.ceil_div(src_capacity, 128))
+        self.kernel(*operands, cutlass.Int32(base_blocks), source_status).launch(
+            grid=(base_blocks + mesh_blocks, 1, 1), block=(128, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        src_box: GMemRead[I32],
+        src_owner: GMemRead[I32],
+        src_joint_cols: GMemRead[I32],
+        src_mesh_ids: GMemRead[I32],
+        src_mesh_count: GMemRead[I32],
+        src_pairs: GMemRead[I32],
+        src_points: GMemRead[F64],
+        src_modes: GMemRead[F64],
+        src_joint_values: GMemRead[F64],
+        src_joint_bounds: GMemRead[F64],
+        src_caps: GMemRead[F64],
+        src_anchor: GMemRead[F32],
+        src_trial: GMemRead[F32],
+        src_geometry: GMemRead[F32],
+        src_coeff: GMemRead[F32],
+        src_soft: GMemRead[F32],
+        src_xyz: GMemRead[F32],
+        src_thickness: GMemRead[F32],
+        src_plane_mask: GMemRead[I32],
+        src_status: GMemWrite[I32],
+        src_boxes: Int32,
+        src_joints: Int32,
+        src_capacity: Int32,
+        src_ns: Int32,
+        src_stride: Int32,
+        src_gamma: Float64,
+        src_allowance: Float32,
+        src_push: Float32,
+        src_has_plane_mask: Boolean,
+        src_scalar_cloth: GMemRead[I32],
+        count: GMemWrite[I32],
+        columns: GMemWrite[I32],
+        values: GMemWrite[F64],
+        bounds: GMemWrite[F64],
+        point_modes: GMemRead[F64],
+        base_blocks: Int32,
+        source_status: SourceStatus,
+    ) -> None:
+        source = SourceRows(
+            src_box,
+            src_owner,
+            src_joint_cols,
+            src_mesh_ids,
+            src_mesh_count,
+            src_pairs,
+            src_points,
+            src_modes,
+            src_joint_values,
+            src_joint_bounds,
+            src_caps,
+            src_anchor,
+            src_trial,
+            src_geometry,
+            src_coeff,
+            src_soft,
+            src_xyz,
+            src_thickness,
+            src_plane_mask,
+            source_status,
+            src_boxes,
+            src_joints,
+            src_capacity,
+            src_ns,
+            src_stride,
+            src_gamma,
+            src_allowance,
+            src_push,
+            src_has_plane_mask,
+            src_scalar_cloth,
+        )
+        block = cute.arch.block_idx()[0]
+        if block < base_blocks:
+            allocator = cutlass.utils.SmemAllocator()
+            planes = allocator.allocate_tensor(
+                cutlass.Float64, cute.make_ordered_layout((14, 32), order=(1, 0)), byte_alignment=8
+            )
+            scales = allocator.allocate_tensor(
+                cutlass.Float64, cute.make_layout((32,)), byte_alignment=8
+            )
+            redundant = allocator.allocate_tensor(
+                cutlass.Int32, cute.make_layout((32,)), byte_alignment=4
+            )
+            write_velocity_rows(
+                source, count, columns, values, bounds, point_modes, planes, scales, redundant
+            )
+        else:
+            write_velocity_endpoints(
+                block - base_blocks,
+                cute.arch.grid_dim()[0] - base_blocks,
+                source,
+                columns,
+                values,
+                bounds,
+                point_modes,
+            )
+
+
+@aot_kernel("hybrid_joint_rows")
+class JointRowsKernel(CuteKernel[JointSourceSpec]):
+    default_spec = JointSourceSpec
+
+    aot_name = "joint_rows"
+
+    def launch_config(self, blocks: int) -> LaunchConfig:
+        return LaunchConfig(grid=(blocks, 1, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        anchor: Read("float32", (SymDim("anchor0"),)),
+        trial: Read("float32", (SymDim("trial0"),)),
+        all_modes: Read("float64", (SymDim("all_modes0"),)),
+        joint: Read("int32", (SymDim("joint0"),)),
+        frames: Read("float64", (SymDim("frames0"),)),
+        status: Write("int32", (SymDim("status0"),), addressable=True),
+        values: Write("float64", (SymDim("values0"),)),
+        bounds: Write("float64", (SymDim("bounds0"),)),
+        blocks: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        self.kernel(
+            views.anchor,
+            views.trial,
+            views.all_modes,
+            views.joint,
+            views.frames,
+            views.status,
+            views.values,
+            views.bounds,
+            SourceStatus(self.spec, status.iterator),
+        ).launch(grid=(blocks, 1, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        anchor: GMemRead[F32],
+        trial: GMemRead[F32],
+        all_modes: GMemRead[F64],
+        joint: GMemRead[I32],
+        frames: GMemRead[F64],
+        status: GMemWrite[I32],
+        values: GMemWrite[F64],
+        bounds: GMemWrite[F64],
+        source_status: SourceStatus,
+    ) -> None:
+        t, j = (cute.arch.thread_idx()[0], cute.arch.block_idx()[0])
+        parent, child = (joint.load(6 * j), joint.load(6 * j + 1))
+        slide, first = (joint.load(6 * j + 2) != 0, joint.load(6 * j + 3))
+        pf, cf = local_arrays(2, (12,), cutlass.Float64)
+        for k in cutlass.range_constexpr(12):
+            pf[k], cf[k] = (frames.load(24 * j + k), frames.load(24 * j + 12 + k))
+        allocator = cutlass.utils.SmemAllocator()
+        prep_buf = allocator.allocate_tensor(
+            cutlass.Float64, cute.make_layout((21,)), byte_alignment=8
+        )
+        inv_buf = allocator.allocate_tensor(
+            cutlass.Float64, cute.make_ordered_layout((3, 3), order=(1, 0)), byte_alignment=8
+        )
+        mid_buf = allocator.allocate_tensor(
+            cutlass.Float64, cute.make_layout((21,)), byte_alignment=8
+        )
+        result_buf = allocator.allocate_tensor(
+            cutlass.Float64, cute.make_layout((6,)), byte_alignment=8
+        )
+        corr2_buf = allocator.allocate_tensor(
+            cutlass.Float64, cute.make_ordered_layout((3, 3), order=(1, 0)), byte_alignment=8
+        )
+        gain_buf = allocator.allocate_tensor(
+            cutlass.Float64, cute.make_layout((3,)), byte_alignment=8
+        )
+        transverse_buf = allocator.allocate_tensor(
+            cutlass.Float64, cute.make_ordered_layout((3, 14), order=(1, 0)), byte_alignment=8
+        )
+        valid0_buf = allocator.allocate_tensor(
+            cutlass.Int32, cute.make_layout((1,)), byte_alignment=4
+        )
+        valid1_buf = allocator.allocate_tensor(
+            cutlass.Int32, cute.make_layout((1,)), byte_alignment=4
+        )
+        with (
+            EndpointValueWorkspace(self.spec, prep_buf) as prep_ws,
+            EndpointValueWorkspace(self.spec, inv_buf) as inv_ws,
+            EndpointValueWorkspace(self.spec, mid_buf) as mid_ws,
+            EndpointValueWorkspace(self.spec, result_buf) as result_ws,
+            EndpointValueWorkspace(self.spec, corr2_buf) as corr2_ws,
+            EndpointValueWorkspace(self.spec, gain_buf) as gain_ws,
+            EndpointValueWorkspace(self.spec, transverse_buf) as transverse_ws,
+            EndpointScanWorkspace(self.spec, valid0_buf) as valid0_ws,
+            EndpointScanWorkspace(self.spec, valid1_buf) as valid1_ws,
+        ):
+            with prep_ws.produce_stage() as prep_out:
+                if t < 3:
+                    prep_out.store(
+                        attachment_at(anchor, 12 * child, cf, 0, t, True)
+                        - attachment_at(anchor, 12 * parent, pf, 0, t, True),
+                        t,
+                    )
+                if slide and t < 9:
+                    i, k = (t // 3, t % 3)
+                    prep_out.store(
+                        attachment_at(anchor, 12 * parent, pf, 3 + 3 * k, i, False), 3 + (3 * i + k)
+                    )
+                    r = cutlass.Float64(0.0)
+                    for m in cutlass.range_constexpr(4):
+                        r += abs(all_modes.load(36 * parent + 9 * m + 3 * i + k))
+                    prep_out.store(r, 12 + (3 * i + k))
+            cute.arch.sync_threads()
+            with prep_ws.consume_stage() as prep:
+                with inv_ws.produce_stage() as inv_out, valid0_ws.produce_stage() as valid0_out:
+                    ok = cutlass.Boolean(True)
+                    if slide and t < 32:
+                        ok = inverse_shared(prep.as_read_view(), 3, inv_out)
+                    if t == 0:
+                        valid0_out.store(cutlass.Int32(ok), 0)
+                cute.arch.sync_threads()
+                with inv_ws.consume_stage() as inv, valid0_ws.consume_stage() as valid0:
+                    initial_ok = valid0.as_read_view().load(0) != 0
+                    with mid_ws.produce_stage() as mid_out:
+                        if slide and initial_ok:
+                            if t < 3:
+                                mid_out.store(
+                                    inv.as_read_view().load((t, 0)) * prep.as_read_view().load(0)
+                                    + inv.as_read_view().load((t, 1)) * prep.as_read_view().load(1)
+                                    + inv.as_read_view().load((t, 2)) * prep.as_read_view().load(2),
+                                    t,
+                                )
+                            if t < 9:
+                                i, k = (t // 3, t % 3)
+                                g = cutlass.Float64(0.0)
+                                for q in cutlass.range_constexpr(3):
+                                    for h in cutlass.range_constexpr(3):
+                                        g += (
+                                            abs(inv.as_read_view().load((i, q)))
+                                            * prep.as_read_view().load(12 + (3 * q + h))
+                                            * abs(pf[3 + 3 * k + h])
+                                        )
+                                mid_out.store(g, 3 + (3 * i + k))
+                                mid_out.store(cutlass.Float64(i == k) - g, 12 + (3 * i + k))
+                    cute.arch.sync_threads()
+                    with mid_ws.consume_stage() as mid:
+                        with result_ws.produce_stage() as result_out:
+                            if slide and initial_ok and (t < 3):
+                                a, r = (cutlass.Float64(0.0), cutlass.Float64(0.0))
+                                for k in cutlass.range_constexpr(3):
+                                    a += pf[3 + 3 * k + t] * mid.as_read_view().load(k)
+                                    r += mid.as_read_view().load(3 + (3 * t + k))
+                                result_out.store(a, t)
+                                result_out.store(r, 3 + t)
+                        cute.arch.sync_threads()
+                        with result_ws.consume_stage() as result:
+                            with (
+                                corr2_ws.produce_stage() as corr2_out,
+                                valid1_ws.produce_stage() as valid1_out,
+                            ):
+                                ok = initial_ok
+                                if slide and initial_ok:
+                                    ok = (
+                                        result.as_read_view().load(3 + 0) < 1.0
+                                        and result.as_read_view().load(3 + 1) < 1.0
+                                        and (result.as_read_view().load(3 + 2) < 1.0)
+                                    )
+                                    if ok and t < 32:
+                                        ok = inverse_shared(mid.as_read_view(), 12, corr2_out)
+                                if t == 0:
+                                    valid1_out.store(cutlass.Int32(ok), 0)
+                                    if not ok:
+                                        source_status.overflow()
+                            cute.arch.sync_threads()
+                            with (
+                                corr2_ws.consume_stage() as corr2,
+                                valid1_ws.consume_stage() as valid1,
+                            ):
+                                valid = valid1.as_read_view().load(0) != 0
+                                with gain_ws.produce_stage() as gain_out:
+                                    if slide and valid and (t < 3):
+                                        gain_out.store(
+                                            corr2.as_read_view().load((t, 0))
+                                            * result.as_read_view().load(3 + 0)
+                                            + corr2.as_read_view().load((t, 1))
+                                            * result.as_read_view().load(3 + 1)
+                                            + corr2.as_read_view().load((t, 2))
+                                            * result.as_read_view().load(3 + 2),
+                                            t,
+                                        )
+                                cute.arch.sync_threads()
+                                with gain_ws.consume_stage() as gain:
+                                    with transverse_ws.produce_stage() as transverse_out:
+                                        if valid and slide and (t < 14):
+                                            net, local_material = local_arrays(
+                                                2, (3,), cutlass.Float64
+                                            )
+                                            for axis in cutlass.range_constexpr(3):
+                                                local_material[axis] = result.as_read_view().load(
+                                                    axis
+                                                )
+                                            for axis in cutlass.range_constexpr(3):
+                                                if t >= 7:
+                                                    net[axis] = motion_at(
+                                                        anchor,
+                                                        trial,
+                                                        all_modes,
+                                                        12 * child,
+                                                        36 * child,
+                                                        cf,
+                                                        0,
+                                                        axis,
+                                                        t - 7,
+                                                        True,
+                                                    )
+                                                else:
+                                                    net[axis] = -motion_at(
+                                                        anchor,
+                                                        trial,
+                                                        all_modes,
+                                                        12 * parent,
+                                                        36 * parent,
+                                                        pf,
+                                                        0,
+                                                        axis,
+                                                        t,
+                                                        True,
+                                                    ) - motion_at(
+                                                        anchor,
+                                                        trial,
+                                                        all_modes,
+                                                        12 * parent,
+                                                        36 * parent,
+                                                        local_material,
+                                                        0,
+                                                        axis,
+                                                        t,
+                                                        False,
+                                                    )
+                                            for i in cutlass.range_constexpr(3):
+                                                transverse_out.store(
+                                                    inv.as_read_view().load((i, 0)) * net[0]
+                                                    + inv.as_read_view().load((i, 1)) * net[1]
+                                                    + inv.as_read_view().load((i, 2)) * net[2],
+                                                    (i, t),
+                                                )
+                                    cute.arch.sync_threads()
+                                    with transverse_ws.consume_stage() as transverse:
+                                        if valid:
+                                            rows = joint.load(6 * j + 5)
+                                            for entry in cutlass.range(
+                                                t, rows * 14, cute.arch.block_dim()[0]
+                                            ):
+                                                row, col = (entry // 14, entry % 14)
+                                                a, rhs = (
+                                                    cutlass.Float64(0.0),
+                                                    cutlass.Float64(0.0),
+                                                )
+                                                if slide and row < 24:
+                                                    i, k = (row // 12, row % 6 // 2)
+                                                    sign, other = (
+                                                        1 if row // 6 % 2 else -1,
+                                                        1 if row % 2 else -1,
+                                                    )
+                                                    a = sign * transverse.as_read_view().load(
+                                                        (i, col)
+                                                    ) + other * gain.as_read_view().load(
+                                                        i
+                                                    ) * transverse.as_read_view().load((k, col))
+                                                    rhs = max(
+                                                        abs(mid.as_read_view().load(i)),
+                                                        cutlass.Float64(
+                                                            0.0001 / 1.4142135623730951
+                                                        ),
+                                                    ) - sign * mid.as_read_view().load(i)
+                                                else:
+                                                    r = row - 24 if slide else row
+                                                    axis, sign = (r % 3, 1 if r % 6 < 3 else -1)
+                                                    point = not slide and r < 6
+                                                    off = (
+                                                        3 * (r // 6)
+                                                        if rows == 24
+                                                        else 0
+                                                        if point
+                                                        else 3 + 3 * (r // 6 if slide else 2)
+                                                    )
+                                                    error = (
+                                                        prep.as_read_view().load(axis)
+                                                        if point
+                                                        else attachment_at(
+                                                            anchor, 12 * child, cf, off, axis, False
+                                                        )
+                                                        - attachment_at(
+                                                            anchor,
+                                                            12 * parent,
+                                                            pf,
+                                                            off,
+                                                            axis,
+                                                            False,
+                                                        )
+                                                    )
+                                                    if col >= 7:
+                                                        a = sign * motion_at(
+                                                            anchor,
+                                                            trial,
+                                                            all_modes,
+                                                            12 * child,
+                                                            36 * child,
+                                                            cf,
+                                                            off,
+                                                            axis,
+                                                            col - 7,
+                                                            point,
+                                                        )
+                                                    else:
+                                                        a = -sign * motion_at(
+                                                            anchor,
+                                                            trial,
+                                                            all_modes,
+                                                            12 * parent,
+                                                            36 * parent,
+                                                            pf,
+                                                            off,
+                                                            axis,
+                                                            col,
+                                                            point,
+                                                        )
+                                                    limit = max(abs(error), joint_tolerance(point))
+                                                    if not slide:
+                                                        trial_error = attachment_at(
+                                                            trial, 12 * child, cf, off, axis, point
+                                                        ) - attachment_at(
+                                                            trial, 12 * parent, pf, off, axis, point
+                                                        )
+                                                        limit = max(limit, abs(trial_error))
+                                                    rhs = limit - sign * error
+                                                values.store(a, 14 * first + entry)
+                                                if col == 0:
+                                                    bounds.store(rhs, first + row)

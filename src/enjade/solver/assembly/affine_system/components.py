@@ -46,8 +46,6 @@ class JointPartials(KernelComponent[AffineSpec]):
             assert self._offsets is not None
             assert self._entries is not None
             assert self._partial is not None
-            for at in cutlass.range(
-                self._offsets.load(owner), self._offsets.load(owner + 1)
-            ):
+            for at in cutlass.range(self._offsets.load(owner), self._offsets.load(owner + 1)):
                 value += self._partial.load((world, self._entries.load(at), channel))
         return value

@@ -1,0 +1,306 @@
+"""Mixed compact numeric assembly."""
+
+from __future__ import annotations
+
+from cutlass.cute import Int32
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, aot_kernel, variants
+from kCuteDSL.core import CuteKernel, GMemRead, GMemReadWrite, GMemWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, I32, CuteStreamLike, CuteTensorLike
+
+from enjade.backend.device.components import AtomicFlags
+from enjade.backend.device.spec import (
+    DYNAMIC_1D,
+    DYNAMIC_2D,
+    DYNAMIC_3D,
+    DYNAMIC_4D,
+    DYNAMIC_6D,
+    ROW_MAJOR,
+    Addressable,
+)
+from enjade.core.operators.blocks.common import joint_affine_cross
+from enjade.core.operators.blocks.components import MaterialFactors
+from enjade.core.operators.blocks.spec import FactorSpec
+from enjade.domains.mpm.mpm_numeric.common import numeric_block
+from enjade.domains.mpm.mpm_numeric.spec import NumericSpec
+from enjade.domains.mpm.mpm_state.common import geometry_row
+
+
+@aot_kernel("model_mpm_solver_numeric")
+@variants(
+    NumericSpec(6, False), NumericSpec(6, True), NumericSpec(12, False), NumericSpec(12, True)
+)
+class NumericKernel(CuteKernel[NumericSpec]):
+    @classmethod
+    def default_spec(cls) -> NumericSpec:
+        return NumericSpec(6, False)
+
+    aot_name = "numeric"
+
+    def launch_config(self, workers: int) -> LaunchConfig:
+        assert workers > 0
+        return LaunchConfig(grid=(workers, 1, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        diagnostic: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        inverse: ReadWrite("float32", DYNAMIC_2D),
+        rows: Read("int32", DYNAMIC_1D),
+        metadata: ReadWrite("int32", DYNAMIC_2D),
+        coefficients: ReadWrite("float32", DYNAMIC_1D),
+        rhs: Write("float32", DYNAMIC_1D),
+        residual: Read("float32", DYNAMIC_3D),
+        body_mode: Read("int32", DYNAMIC_1D),
+        body_ranges: Read("int32", DYNAMIC_1D),
+        body_inverse: Read("float32", DYNAMIC_4D),
+        mass_matrix: Read("float32", DYNAMIC_3D, enabled=self.spec.width == 6),
+        body_partial: Read("float32", DYNAMIC_3D, enabled=self.spec.width == 6),
+        body_diagonal: Read("float32", DYNAMIC_6D, enabled=self.spec.width == 12),
+        body_rhs: Read("float32", DYNAMIC_3D, enabled=self.spec.width == 12),
+        body_basis: Read("float32", DYNAMIC_4D, enabled=self.spec.width == 12),
+        joint_offsets: Read("int32", DYNAMIC_1D),
+        joint_entries: Read("int32", DYNAMIC_1D),
+        joint_ids: Read("int32", DYNAMIC_2D),
+        joint_partial: Read("float32", DYNAMIC_3D),
+        joint_cross: Read("float32", DYNAMIC_4D),
+        grid_ids: Read("int32", DYNAMIC_1D),
+        layout: Read("int32", DYNAMIC_1D),
+        pairs: Read("int32", DYNAMIC_2D),
+        pair_rows: Read("int32", DYNAMIC_2D),
+        contributions: Read("int32", DYNAMIC_2D),
+        sources: Read("int32", DYNAMIC_1D),
+        ids: Read("int32", DYNAMIC_2D),
+        status: ReadWrite("int32", DYNAMIC_1D, addressable=True),
+        solver_soft: Int32,
+        tri_count: Int32,
+        workers: Int32,
+        factors: Read("float32", DYNAMIC_2D, addressable=True),
+        stream: CuteStreamLike,
+    ) -> None:
+        rows_view: GMemRead[I32] = views.rows
+        metadata_view: GMemReadWrite[I32] = views.metadata
+        coefficients_view: GMemReadWrite[F32] = views.coefficients
+        body_mode_view: GMemRead[I32] = views.body_mode
+        mass_matrix_views: tuple[GMemRead[F32], ...] = (
+            (views.mass_matrix,) if mass_matrix is not None else ()
+        )
+        body_partial_views: tuple[GMemRead[F32], ...] = (
+            (views.body_partial,) if body_partial is not None else ()
+        )
+        body_diagonal_views: tuple[GMemRead[F32], ...] = (
+            (views.body_diagonal,) if body_diagonal is not None else ()
+        )
+        body_rhs_views: tuple[GMemRead[F32], ...] = (
+            (views.body_rhs,) if body_rhs is not None else ()
+        )
+        body_basis_views: tuple[GMemRead[F32], ...] = (
+            (views.body_basis,) if body_basis is not None else ()
+        )
+        joint_offsets_view: GMemRead[I32] = views.joint_offsets
+        joint_entries_view: GMemRead[I32] = views.joint_entries
+        joint_ids_view: GMemRead[I32] = views.joint_ids
+        joint_cross_view: GMemRead[F32] = views.joint_cross
+        layout_view: GMemRead[I32] = views.layout
+        factors_view: GMemRead[F32] = GMemRead(
+            MaterialFactors(FactorSpec(), factors), alignment_bytes=4
+        )
+        diagnostic_component = AtomicFlags(self.spec, diagnostic.iterator)
+        status_component = AtomicFlags(self.spec, status.iterator)
+        self.kernel(
+            views.diagnostic,
+            views.inverse,
+            rows_view,
+            metadata_view,
+            coefficients_view,
+            views.rhs,
+            views.residual,
+            body_mode_view,
+            views.body_ranges,
+            views.body_inverse,
+            mass_matrix_views,
+            body_partial_views,
+            body_diagonal_views,
+            body_rhs_views,
+            joint_offsets_view,
+            joint_entries_view,
+            joint_ids_view,
+            views.joint_partial,
+            joint_cross_view,
+            views.grid_ids,
+            layout_view,
+            views.pairs,
+            views.pair_rows,
+            views.contributions,
+            views.sources,
+            views.ids,
+            views.status,
+            solver_soft,
+            tri_count,
+            factors_view,
+            cute.size(grid_ids, mode=[0]),
+            cute.size(ids, mode=[0]),
+            diagnostic_component,
+            status_component,
+        ).launch(grid=(workers, 1, 1), block=(128, 1, 1), stream=stream)
+        if cutlass.const_expr(self.spec.width == 12):
+            assert len(body_basis_views) > 0
+            if cute.size(joint_entries, mode=[0]) > 0:
+                self.compact_cross(
+                    rows_view,
+                    metadata_view,
+                    coefficients_view,
+                    layout_view,
+                    body_mode_view,
+                    body_basis_views[0],
+                    joint_offsets_view,
+                    joint_entries_view,
+                    joint_ids_view,
+                    joint_cross_view,
+                ).launch(
+                    grid=(cute.size(body_mode, mode=[0]), 1, 1),
+                    block=(256, 1, 1),
+                    smem=576,
+                    stream=stream,
+                )
+
+    @cute.kernel
+    def kernel(
+        self,
+        diagnostic: GMemReadWrite[I32],
+        inverse: GMemReadWrite[F32],
+        rows: GMemRead[I32],
+        metadata: GMemReadWrite[I32],
+        coefficients: GMemReadWrite[F32],
+        rhs: GMemWrite[F32],
+        residual: GMemRead[F32],
+        body_mode: GMemRead[I32],
+        body_ranges: GMemRead[I32],
+        body_inverse: GMemRead[F32],
+        mass_matrix_views: tuple[GMemRead[F32], ...],
+        body_partial_views: tuple[GMemRead[F32], ...],
+        body_diagonal_views: tuple[GMemRead[F32], ...],
+        body_rhs_views: tuple[GMemRead[F32], ...],
+        joint_offsets: GMemRead[I32],
+        joint_entries: GMemRead[I32],
+        joint_ids: GMemRead[I32],
+        joint_partial: GMemRead[F32],
+        joint_cross: GMemRead[F32],
+        grid_ids: GMemRead[I32],
+        layout: GMemRead[I32],
+        pairs: GMemRead[I32],
+        pair_rows: GMemRead[I32],
+        contributions: GMemRead[I32],
+        sources: GMemRead[I32],
+        ids: GMemRead[I32],
+        status: GMemReadWrite[I32],
+        solver_soft: Int32,
+        tri_count: Int32,
+        factors: GMemRead[F32],
+        grid_count: Int32,
+        id_count: Int32,
+        diagnostic_component: AtomicFlags[NumericSpec],
+        status_component: AtomicFlags[NumericSpec],
+    ) -> None:
+        diagnostic_flag: GMemWrite[I32] = GMemWrite(diagnostic_component, alignment_bytes=4)
+        status_flag: GMemWrite[I32] = GMemWrite(status_component, alignment_bytes=4)
+        tid = cute.arch.thread_idx()[0]
+        thread = tid % 16
+        first = 8 * cute.arch.block_idx()[0] + tid // 16
+        for row in cutlass.range(first, cutlass.Int32(layout.load(2)), 8 * cute.arch.grid_dim()[0]):
+            if cutlass.Int32(status.load(0)) != 0 and row == 0 and (thread == 0):
+                diagnostic_flag.store(cutlass.Int32(1), 0)
+            if (
+                row < cutlass.Int32(layout.load(2))
+                and diagnostic.load((0, 0)) == 0
+                and (cutlass.Int32(status.load(0)) == 0)
+            ):
+                vertex = geometry_row(layout, grid_count, id_count, row)
+                for at in cutlass.range(
+                    cutlass.Int32(rows.load(4 * row)) + thread,
+                    cutlass.Int32(rows.load(4 * row + 1)),
+                    16,
+                ):
+                    column = cutlass.Int32(metadata.load((at, 0)))
+                    if column >= row:
+                        numeric_block(
+                            self.spec.width,
+                            self.spec.reinforced,
+                            body_diagonal_views,
+                            mass_matrix_views,
+                            body_mode,
+                            body_partial_views,
+                            body_ranges,
+                            coefficients,
+                            factors,
+                            inverse,
+                            metadata,
+                            rows,
+                            layout,
+                            joint_cross,
+                            joint_entries,
+                            joint_ids,
+                            joint_offsets,
+                            joint_partial,
+                            pairs,
+                            pair_rows,
+                            contributions,
+                            sources,
+                            tri_count,
+                            row,
+                            vertex,
+                            at,
+                            column,
+                            grid_count,
+                            id_count,
+                            diagnostic_flag,
+                            status_flag,
+                        )
+                if row >= cutlass.Int32(layout.load(1)) and thread < 3:
+                    body, part = (
+                        (row - cutlass.Int32(layout.load(1))) // (self.spec.width // 3),
+                        (row - cutlass.Int32(layout.load(1))) % (self.spec.width // 3),
+                    )
+                    if cutlass.const_expr(self.spec.width == 12):
+                        rhs.store(
+                            body_rhs_views[0].load((0, body, 3 * part + thread)), 3 * row + thread
+                        )
+                    else:
+                        rhs.store(
+                            residual.load((solver_soft + 2 * body + part, thread, 0)),
+                            3 * row + thread,
+                        )
+                    for b in cutlass.range_constexpr(self.spec.width):
+                        inverse.store(
+                            body_inverse.load((body, 3 * part + thread, b, 0)),
+                            (3 * row + thread, b),
+                        )
+
+    @cute.kernel
+    def compact_cross(
+        self,
+        rows: GMemRead[I32],
+        metadata: GMemReadWrite[I32],
+        coefficients: GMemReadWrite[F32],
+        layout: GMemRead[I32],
+        mode: GMemRead[I32],
+        basis: GMemRead[F32],
+        offsets: GMemRead[I32],
+        entries: GMemRead[I32],
+        ids: GMemRead[I32],
+        cross: GMemRead[F32],
+    ) -> None:
+        joint_affine_cross(
+            rows,
+            metadata,
+            coefficients,
+            layout.load(1),
+            mode,
+            basis,
+            offsets,
+            entries,
+            ids,
+            cross,
+            cute.arch.block_idx()[0],
+            cute.arch.thread_idx()[0],
+        )

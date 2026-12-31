@@ -13,11 +13,7 @@ from enjade.backend.views.common import local_arrays
 @common_kernel
 @cute.jit
 def norm2(f: LocalTensor) -> float | Float:
-    return (
-        dot(f[0, None], f[0, None])
-        + dot(f[1, None], f[1, None])
-        + dot(f[2, None], f[2, None])
-    )
+    return dot(f[0, None], f[0, None]) + dot(f[1, None], f[1, None]) + dot(f[2, None], f[2, None])
 
 
 @common_kernel
@@ -30,9 +26,7 @@ def reconstruct(f: LocalTensor, v: CuteTensorLike, out: LocalTensor) -> None:
 
 @common_kernel
 @cute.jit
-def recover(
-    f: LocalTensor, out: LocalTensor, mu: float | Float, bulk: float | Float
-) -> None:
+def recover(f: LocalTensor, out: LocalTensor, mu: float | Float, bulk: float | Float) -> None:
     (v,) = local_arrays(1, (3, 3))
     s, normal, axis = local_arrays(3)
     jacobi_columns(f, v, s)
@@ -115,10 +109,7 @@ def project(
         avg = (gram[0, 0] + gram[1, 1] + gram[2, 2]) / 3.0
         for i in cutlass.range_constexpr(3):
             gram[i, i] -= avg
-        elastic = (
-            mu * cute.math.sqrt(norm2(gram)) + 3.0 * alpha * (mu * avg + pressure)
-            <= 0.0
-        )
+        elastic = mu * cute.math.sqrt(norm2(gram)) + 3.0 * alpha * (mu * avg + pressure) <= 0.0
     if not elastic:
         (v,) = local_arrays(1, (3, 3))
         s, d, squared = local_arrays(3)
@@ -130,9 +121,7 @@ def project(
             deviator(d)
             norm = cute.math.sqrt(dot(d, d))
             if limit < 0.0:
-                strength = (
-                    -limit + slope * max(0.0, -3.0 * mean) + hardening * accumulated
-                )
+                strength = -limit + slope * max(0.0, -3.0 * mean) + hardening * accumulated
                 increment = max(0.0, (norm - strength) / (1.0 + hardening))
             volume = cutlass.Float32(1)
             for i in cutlass.range_constexpr(3):
@@ -171,8 +160,7 @@ def project(
                         squared[k] = cute.math.exp(2.0 * (cm + a * d[k]))
                     avg = deviator(squared)
                     if (
-                        mu * cute.math.sqrt(dot(squared, squared))
-                        + 3.0 * alpha * (mu * avg + cp)
+                        mu * cute.math.sqrt(dot(squared, squared)) + 3.0 * alpha * (mu * avg + cp)
                         <= 0.0
                     ):
                         lo = a

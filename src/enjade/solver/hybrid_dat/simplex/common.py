@@ -10,11 +10,7 @@ from kCuteDSL.types import CuteTensorLike
 from enjade.backend.device.common import block_any
 from enjade.backend.device.spec import Addressable
 from enjade.solver.hybrid_dat.selection.common import before_lane, first_lane
-from enjade.solver.hybrid_dat.simplex.components import (
-    SpatialGroups,
-    SpatialRows,
-    SubsetInverse,
-)
+from enjade.solver.hybrid_dat.simplex.components import SpatialGroups, SpatialRows, SubsetInverse
 from enjade.solver.hybrid_dat.simplex.spec import (
     INT_MAX,
     TERMS,
@@ -44,14 +40,10 @@ def choose(a: Candidate, b: Candidate, minimize: Constexpr[bool]) -> Candidate:
 
 @common_kernel
 @cute.jit
-def winning_lanes(
-    tied: Integer, bit: Integer, key: Integer, minimize: Constexpr[bool]
-) -> Integer:
+def winning_lanes(tied: Integer, bit: Integer, key: Integer, minimize: Constexpr[bool]) -> Integer:
     active = (tied & bit) != 0
     if cutlass.const_expr(minimize):
-        best = cute.arch.warp_redux_sync(
-            key if active else cutlass.Uint32(0xFFFFFFFF), "umin"
-        )
+        best = cute.arch.warp_redux_sync(key if active else cutlass.Uint32(0xFFFFFFFF), "umin")
     else:
         best = cute.arch.warp_redux_sync(key if active else cutlass.Uint32(0), "umax")
     return cute.arch.vote_ballot_sync(active and key == best)
@@ -68,9 +60,7 @@ def ranked_warp(c: Candidate, minimize: Constexpr[bool]) -> Candidate:
     if tied != 0:
         if (tied & (tied - one)) != 0:
             bits = cutlass.Float64(value).bitcast(cutlass.Uint64)
-            high = cutlass.Uint32(bits >> cutlass.Uint64(32)) & cutlass.Uint32(
-                0x7FFFFFFF
-            )
+            high = cutlass.Uint32(bits >> cutlass.Uint64(32)) & cutlass.Uint32(0x7FFFFFFF)
             tied = winning_lanes(tied, bit, high, minimize)
             if (tied & (tied - one)) != 0:
                 low = cutlass.Uint32(bits & cutlass.Uint64(0xFFFFFFFF))
@@ -100,9 +90,7 @@ def allocate_nominees(mem: SmemAllocator) -> Nominees:
 
 @common_kernel
 @cute.jit
-def zip_nominees(
-    choices: Nominees,
-) -> tuple[Candidate, Candidate, Candidate, Candidate]:
+def zip_nominees(choices: Nominees) -> tuple[Candidate, Candidate, Candidate, Candidate]:
     """Read a candidate per warp from the three shared arrays."""
     scores, ids, owners = choices
     return (
@@ -152,12 +140,7 @@ def select_exchange(
     aa, ab, ba, bb = direction[f0], second[f0], direction[f1], second[f1]
     det = aa * bb - ab * ba
     certified = cutlass.Boolean(False)
-    if (
-        f0 != f1
-        and det > 1.0e-10
-        and bb * pick[0] >= ba * alt[0]
-        and aa * alt[0] >= ab * pick[0]
-    ):
+    if f0 != f1 and det > 1.0e-10 and bb * pick[0] >= ba * alt[0] and aa * alt[0] >= ab * pick[0]:
         cx = (basic[f0] * bb - ab * basic[f1]) / det
         cy = (aa * basic[f1] - ba * basic[f0]) / det
         bad = cx <= 1.0e-12 or cy <= 1.0e-12
@@ -178,19 +161,13 @@ def select_exchange(
             hit = (cutlass.Float64(1.0e300), cutlass.Int32(INT_MAX), cutlass.Int32(-1))
             for a in cutlass.range(t, d + 1, Width):
                 if a != face:
-                    u, v, rhs = (
-                        cutlass.Float64(-1),
-                        cutlass.Float64(0),
-                        cutlass.Float64(0),
-                    )
+                    u, v, rhs = (cutlass.Float64(-1), cutlass.Float64(0), cutlass.Float64(0))
                     if a < d:
                         u, v, rhs = direction[a], second[a], basic[a]
                     den = u * dx + v
                     if den > 1.0e-12:
                         rem = rhs - u * x - v * y
-                        hit = choose(
-                            hit, (max(cutlass.Float64(0), rem) / den, a, a), True
-                        )
+                        hit = choose(hit, (max(cutlass.Float64(0), rem) / den, a, a), True)
             hit = group_best(hit, nominees, True)
             cute.arch.sync_threads()
             walk = hit[1] != INT_MAX and hit[2] != d
@@ -202,17 +179,12 @@ def select_exchange(
                     first, last = last, first
                 if x > 1.0e-12 and y > 1.0e-12 and abs(direction[first]) > 1.0e-10:
                     abs_active = (
-                        abs(
-                            second[last]
-                            - direction[last] * second[first] / direction[first]
-                        )
+                        abs(second[last] - direction[last] * second[first] / direction[first])
                         > 1.0e-10
                     )
                     if abs_active:
                         vertex = choose(
-                            vertex,
-                            (x * pick[0] + y * alt[0], first * d + last, first),
-                            False,
+                            vertex, (x * pick[0] + y * alt[0], first * d + last, first), False
                         )
                 face = hit[2]
                 walk = direction[face] > 1.0e-10
@@ -226,9 +198,7 @@ def select_exchange(
 
 @common_kernel
 @cute.jit
-def inverse_rank_two(
-    old: Scalar, d1: Scalar, d2: Scalar, p1: Scalar, p2: Scalar
-) -> Float:
+def inverse_rank_two(old: Scalar, d1: Scalar, d2: Scalar, p1: Scalar, p2: Scalar) -> Float:
     return cute.math.fma(-d1, p1, cute.math.fma(-d2, p2, old))
 
 
@@ -280,9 +250,7 @@ def warp_sum(value: Integer, lane: Index) -> Integer:
 
 @common_kernel
 @cute.jit
-def inverse_entry(
-    inv: SubsetInverse, row: Index, k: Index, write: Scalar | None = None
-) -> Float:
+def inverse_entry(inv: SubsetInverse, row: Index, k: Index, write: Scalar | None = None) -> Float:
     """Access a packed basis column in shared or overflow storage."""
     value = cutlass.Float64(0)
     if k < inv.shared_columns:
@@ -384,9 +352,7 @@ def reserve_columns(
     cute.arch.sync_threads()
     fits = cutlass.Int64(inv.offset[used]) + count * d <= capacity
     if not fits and t == 0:
-        cute.arch.atomic_cas(
-            header.iterator + 2, cmp=cutlass.Int32(0), val=cutlass.Int32(1)
-        )
+        cute.arch.atomic_cas(header.iterator + 2, cmp=cutlass.Int32(0), val=cutlass.Int32(1))
     return fits
 
 
@@ -473,9 +439,7 @@ def component_ranks(
         leader, prior = first_lane(peers), cutlass.Int32(0)
         if g < ng and lane == leader:
             prior = cutlass.Int32(widths[warps * g + warp])
-            widths[warps * g + warp] = cutlass.Uint16(
-                prior + cutlass.Int32(cute.arch.popc(peers))
-            )
+            widths[warps * g + warp] = cutlass.Uint16(prior + cutlass.Int32(cute.arch.popc(peers)))
         prior = cute.arch.shuffle_sync(prior, leader)
         if j < n:
             index[j] = cutlass.Uint16(prior + before_lane(peers, lane))
@@ -525,17 +489,13 @@ def spatial_header_words(n: Index) -> Integer:
 def spatial_rows_fit(n: Index, m: Index) -> bool | Boolean:
     wide_words = cutlass.Int64(5) * n if n > N else cutlass.Int64(0)
     return (
-        n <= 65535
-        and spatial_header_words(n) + wide_words + spatial_table_words(n, m)
-        <= 2 * N * N
+        n <= 65535 and spatial_header_words(n) + wide_words + spatial_table_words(n, m) <= 2 * N * N
     )
 
 
 @common_kernel
 @cute.jit
-def vectors(
-    ptr: Pointer, length: Index, count: Constexpr[int]
-) -> tuple[Addressable, ...]:
+def vectors(ptr: Pointer, length: Index, count: Constexpr[int]) -> tuple[Addressable, ...]:
     """Split contiguous storage into equal vectors during kernel tracing."""
     layout = cute.make_layout((length,))
     return tuple(cute.make_tensor(ptr + i * length, layout) for i in range(count))
@@ -556,9 +516,7 @@ def spatial_rows_view(
     wide_words = cutlass.Int64(5) * n if n > N else cutlass.Int64(0)
     pitch = cutlass.Int32((m + 31) & -32)
     groups_ptr = cute.recast_ptr(backing.iterator, dtype=cutlass.Int32)
-    groups = SpatialGroups(
-        SimplexSpec(), cute.make_tensor(groups_ptr, cute.make_layout((5,)))
-    )
+    groups = SpatialGroups(SimplexSpec(), cute.make_tensor(groups_ptr, cute.make_layout((5,))))
     headers = vectors(groups_ptr + 5, n, 10)
     vector_ptr = backing.iterator + header_words
     inverse_ptr = vector_ptr + wide_words
@@ -645,9 +603,7 @@ def number_groups(
         if tid == 0:
             ng_active = ng > 1 or n > N
             if ng_active:
-                s.header[1] = (
-                    1 if cutlass.Int64(inv) <= r.inverse_words else (2 if n > N else 0)
-                )
+                s.header[1] = 1 if cutlass.Int64(inv) <= r.inverse_words else (2 if n > N else 0)
     cute.arch.sync_threads()
     if s.header[1] == 2:
         for g in cutlass.range(tid, ng, Width):
@@ -670,11 +626,7 @@ def load_price_row(
 @common_kernel
 @cute.jit
 def scan_price_rows(
-    rows: SpatialRows,
-    group: Index,
-    loss: CuteTensorLike | None,
-    rank: Index,
-    blocks: Index,
+    rows: SpatialRows, group: Index, loss: CuteTensorLike | None, rank: Index, blocks: Index
 ) -> Candidate:
     """The first scan at the upper corner has no basis losses."""
     t = cute.arch.thread_idx()[0]

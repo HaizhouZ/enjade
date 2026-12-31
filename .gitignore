@@ -20,3 +20,6 @@ results/
 # Native build output stays under build/; wheels are local build products.
 dist/
 outputs/
+
+# Expanded from kernel.py.in at configure time.
+/src/enjade/**/kernel.py

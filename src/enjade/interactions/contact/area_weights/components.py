@@ -19,12 +19,7 @@ class AreaGeometry(KernelComponent[AreaSpec]):
         integers: GMemRead[I32],
     ) -> None:
         super().__init__(spec, ids, weights, state, integers)
-        self._ids, self._weights, self._state, self._integers = (
-            ids,
-            weights,
-            state,
-            integers,
-        )
+        self._ids, self._weights, self._state, self._integers = (ids, weights, state, integers)
 
     @cute.jit
     def side(
@@ -40,9 +35,7 @@ class AreaGeometry(KernelComponent[AreaSpec]):
         return projection * weight >= 0
 
     @cute.jit
-    def opponent(
-        self, world: int | Integer, slot: int | Integer, corner: int | Integer
-    ) -> Int32:
+    def opponent(self, world: int | Integer, slot: int | Integer, corner: int | Integer) -> Int32:
         component = cutlass.Int32(-1)
         for j in cutlass.range_constexpr(4):
             v = cutlass.Int32(self._ids.load((world, j, slot)))
@@ -56,10 +49,7 @@ class AreaGeometry(KernelComponent[AreaSpec]):
                     self._integers.load(
                         (
                             world,
-                            cutlass.Int32(
-                                self._integers.load((0, Field.contact_component))
-                            )
-                            + v,
+                            cutlass.Int32(self._integers.load((0, Field.contact_component))) + v,
                         )
                     )
                 )

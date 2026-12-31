@@ -46,17 +46,13 @@ def _primitive_surface(
                 if k == 0 and not half and sign < 0:
                     continue
                 z = half + radius * np.sin(angle[k])
-                rings.append(
-                    np.c_[radius * np.cos(angle[k]) * circle, np.full(count, sign * z)]
-                )
+                rings.append(np.c_[radius * np.cos(angle[k]) * circle, np.full(count, sign * z)])
         pole = half + (radius if rounded else 0.0)
 
         def ring_height(ring: NDArray[np.float64]) -> np.float64:
             return ring[0, 2]
 
-        points = np.vstack(
-            [*sorted(rings, key=ring_height), [[0, 0, -pole], [0, 0, pole]]]
-        )
+        points = np.vstack([*sorted(rings, key=ring_height), [[0, 0, -pole], [0, 0, pole]]])
         last = len(points) - 2
         a = np.arange(last - count)
         b = a + 1 - count * ((a + 1) % count == 0)
@@ -103,19 +99,11 @@ def body_surfaces(
         for part in body.convex_parts:
             append(
                 part.vertices,
-                [
-                    (f[0], f[j], f[j + 1])
-                    for f in part.faces
-                    for j in range(1, len(f) - 1)
-                ],
+                [(f[0], f[j], f[j + 1]) for f in part.faces for j in range(1, len(f) - 1)],
                 i,
             )
     for plane_vertices in planes:
         append(plane_vertices, [[0, 1, 2], [0, 2, 3]], -1)
     if not points:
-        return (
-            np.empty((0, 3), np.float32),
-            np.empty(0, np.int32),
-            np.empty((0, 3), np.int32),
-        )
+        return (np.empty((0, 3), np.float32), np.empty(0, np.int32), np.empty((0, 3), np.int32))
     return np.vstack(points, dtype=np.float32), np.concatenate(owners), np.vstack(faces)

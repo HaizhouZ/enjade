@@ -201,9 +201,7 @@ class MPMClay(MPMMaterial):
 
     def __post_init__(self):
         super().__post_init__()
-        if not all(
-            isfinite(x) and x >= 0 for x in (self.pressure_slope, self.work_hardening)
-        ):
+        if not all(isfinite(x) and x >= 0 for x in (self.pressure_slope, self.work_hardening)):
             raise ValueError("Invalid pressure slope or hardening")
         if self.tensile_limit is not None and not 0 < self.tensile_limit < 1:
             raise ValueError("Expected a positive tensile log strain limit below one")
@@ -247,10 +245,7 @@ class MPMSettings:
         ) -> None: ...
 
     def __post_init__(self):
-        if (
-            self.implicit_boundary is not None
-            and type(self.implicit_boundary) is not bool
-        ):
+        if self.implicit_boundary is not None and type(self.implicit_boundary) is not bool:
             raise ValueError("Expected boolean or automatic implicit_boundary")
         if self.implicit_boundary and self.particle_radius_ratio <= 0:
             raise ValueError(
@@ -403,14 +398,8 @@ class MPMAlgo(
             stop = start + size
             if size <= 0 or stop > n:
                 raise ValueError("Invalid MPM velocity field layout")
-            laws = self.regions[
-                bisect_right(ends, start) : bisect_right(ends, stop - 1) + 1
-            ]
-            key = (
-                -1
-                if all(isinstance(law, (MPMSnow, MPMSand)) for _, law in laws)
-                else entity
-            )
+            laws = self.regions[bisect_right(ends, start) : bisect_right(ends, stop - 1) + 1]
+            key = -1 if all(isinstance(law, (MPMSnow, MPMSand)) for _, law in laws) else entity
             fields.append(keys.setdefault(key, len(keys)))
             start = stop
         self._field_ids = tuple(fields)
@@ -442,11 +431,7 @@ class MPMAlgo(
         for size, law in self.regions:
             span = slice(start, start + size)
             params = gpu.empty(4)
-            coeff = (
-                self.coefficients[span]
-                if self.coefficients is not None
-                else self.mass[:0]
-            )
+            coeff = self.coefficients[span] if self.coefficients is not None else self.mass[:0]
             mpm_kernels().mpm_state.kernel.initialize_particles(
                 self.x[span].as_cute(1),
                 self.v[span].as_cute(1),
@@ -473,15 +458,12 @@ class MPMAlgo(
             blocks.append((span, law, params))
             start += size
         self.parameters = blocks[0][2]
-        with allow_host_comm(
-            reason="Validate occupied MPM bounds before grid allocation"
-        ):
+        with allow_host_comm(reason="Validate occupied MPM bounds before grid allocation"):
             error, occupied, *bounds = validation[:8].numpy()
         # Skip internal binning when the entire reference body fits in one
         # APIC support. Include both end bins to conservatively bound extent.
         self._nonlocal = (
-            sum((int(bounds[j]) + int(bounds[j + 3]) - nn + 3) ** 2 for j in range(3))
-            > 27
+            sum((int(bounds[j]) + int(bounds[j + 3]) - nn + 3) ** 2 for j in range(3)) > 27
         )
         self.occupied_bins = int(occupied)
         if error:
@@ -508,8 +490,7 @@ class MPMAlgo(
         import numpy as np
 
         offsets = np.repeat(
-            np.asarray(self._field_ids, dtype=np.int32) * self.settings.nodes**3,
-            self.field_sizes,
+            np.asarray(self._field_ids, dtype=np.int32) * self.settings.nodes**3, self.field_sizes
         )
         return gpu.tensor(offsets, dtype=gpu.int32)
 
@@ -619,9 +600,7 @@ class MPMAlgo(
         self.steps = 0
 
     def check(self):
-        with allow_host_comm(
-            reason="Report MPM device errors to the synchronous caller"
-        ):
+        with allow_host_comm(reason="Report MPM device errors to the synchronous caller"):
             status = int(self.status.item())
         if status & 8192:
             raise RuntimeError(
@@ -690,9 +669,7 @@ class MPMAlgo(
             with allow_host_comm(
                 reason="Export particle state and plastic history for a host snapshot"
             ):
-                result["equivalent_strain"] = self.accumulated.numpy(
-                    expected=np.float32
-                )
+                result["equivalent_strain"] = self.accumulated.numpy(expected=np.float32)
                 result["Jp"] = self.plastic_volume.numpy(expected=np.float32)
                 result["J"] = determinant.numpy(expected=np.float32)
         return result

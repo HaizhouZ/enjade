@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from kCuteDSL.core import KernelSpec
+from kCuteDSL.core import KernelSpec, LaunchConfig
 
 ROWS_PER_AXIS = 6
 ROWS_PER_SHAPE = 3 * ROWS_PER_AXIS
@@ -14,6 +14,10 @@ class AdmissionSpec(KernelSpec):
 
     def validate(self) -> None:
         assert self.threads == 128
+
+    def launch_config(self, blocks: int) -> LaunchConfig:
+        assert blocks > 0
+        return LaunchConfig(grid=(blocks, 1, 1), block=(self.threads, 1, 1))
 
 
 @dataclass(frozen=True)

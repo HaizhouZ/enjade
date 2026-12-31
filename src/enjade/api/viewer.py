@@ -94,9 +94,7 @@ class Viewer:
         cloth_visual_detail: bool = False,
         kinematic_cloth_drag: bool = False,
     ):
-        if not 0 <= drag_strength <= drag_strength_limit or not np.isfinite(
-            drag_strength_limit
-        ):
+        if not 0 <= drag_strength <= drag_strength_limit or not np.isfinite(drag_strength_limit):
             raise ValueError("Drag strength must be within the configured finite range")
         if drag_strength_limit == 0:
             raise ValueError("Drag strength limit must be positive")
@@ -104,10 +102,7 @@ class Viewer:
             raise ValueError("Viser port must be in the range 1..65535")
         if simulation.device_run is not None:
             raise ValueError("Reset the device run before starting the viewer")
-        if any(
-            not (w.flow or w.mpm or len(w.model.surface_triangles))
-            for w in simulation.worlds
-        ):
+        if any(not (w.flow or w.mpm or len(w.model.surface_triangles)) for w in simulation.worlds):
             raise ValueError("Viewer requires triangles or particles in every world")
         if iteration_controls and not asynchronous:
             raise ValueError("Live solver settings require an asynchronous viewer")
@@ -150,9 +145,7 @@ class Viewer:
             self.commands.put(partial(self._release_client, client.client_id))
 
         self.server.scene.set_up_direction("+z")
-        self.server.scene.add_grid(
-            "/ground", width=2, height=2, cell_size=0.05, section_size=0.25
-        )
+        self.server.scene.add_grid("/ground", width=2, height=2, cell_size=0.05, section_size=0.25)
         self._last_publish = 0.0
         self._stepping = False
         self._closed = False
@@ -185,27 +178,20 @@ class Viewer:
                 with allow_host_comm(
                     reason="Export accepted poses and samples to the interactive viewer"
                 ):
-                    xyz.append(
-                        w.flow.render.numpy(expected=np.float32) / self.units_per_meter
-                    )
+                    xyz.append(w.flow.render.numpy(expected=np.float32) / self.units_per_meter)
             visible.append(np.concatenate(xyz))
         span = max(float(np.ptp(q, axis=0).max()) for q in visible)
         spacing = max(0.1, 1.25 * span)
         columns = int(np.ceil(np.sqrt(len(positions))))
         self.offsets = [
-            spacing * np.array([i % columns, i // columns, 0.0])
-            for i in range(len(positions))
+            spacing * np.array([i % columns, i // columns, 0.0]) for i in range(len(positions))
         ]
-        bounds = np.concatenate(
-            [q + offset for q, offset in zip(visible, self.offsets)]
-        )
+        bounds = np.concatenate([q + offset for q, offset in zip(visible, self.offsets)])
         center = (bounds.min(0) + bounds.max(0)) / 2
         distance = max(0.2, float(np.ptp(bounds, axis=0).max()))
         self.meshes: list[viser.MeshHandle] = []
         self._cloth_meshes: list[viser.MeshHandle | None] = []
-        self._cloth_geometry: list[
-            tuple[np.ndarray, np.ndarray, np.ndarray] | None
-        ] = []
+        self._cloth_geometry: list[tuple[np.ndarray, np.ndarray, np.ndarray] | None] = []
         self._particle_views: list[dict[str, viser.PointCloudHandle]] = []
         self._models = [w.model for w in simulation.worlds]
         for i, w in enumerate(simulation.worlds):
@@ -213,12 +199,7 @@ class Viewer:
             samples: list[tuple[str, gpu.Tensor, float, tuple[int, int, int]]] = []
             if w.flow is not None:
                 samples.append(
-                    (
-                        "flow",
-                        w.flow.render,
-                        w.flow.settings.particle_spacing,
-                        (60, 145, 242),
-                    )
+                    ("flow", w.flow.render, w.flow.settings.particle_spacing, (60, 145, 242))
                 )
             if w.mpm is not None:
                 samples.append(("mpm", w.mpm.x, w.mpm.settings.spacing, (204, 153, 99)))
@@ -274,9 +255,7 @@ class Viewer:
             )
         self._drag_body_mass = [_drag_masses(w.model) for w in simulation.worlds]
         self._vertex_bodies: list[np.ndarray] = []
-        for i, (mesh, world) in enumerate(
-            zip(self.meshes, simulation.worlds, strict=True)
-        ):
+        for i, (mesh, world) in enumerate(zip(self.meshes, simulation.worlds, strict=True)):
             body_ids = world.model.data.vertex_body
             self._vertex_bodies.append(
                 np.full(world.n, -1, dtype=np.int32)
@@ -285,9 +264,7 @@ class Viewer:
             )
             if world.n and len(world.model.surface_triangles):
                 self._bind_pointer_drag(mesh, i)
-        self._visuals: list[list[tuple[int, viser.MeshHandle]]] = [
-            [] for _ in simulation.worlds
-        ]
+        self._visuals: list[list[tuple[int, viser.MeshHandle]]] = [[] for _ in simulation.worlds]
         for i, handles in enumerate(self._visuals):
             for k, (body, vertices, faces, color) in enumerate(visual_meshes):
                 mesh = self.server.scene.add_mesh_simple(
@@ -295,9 +272,7 @@ class Viewer:
                 )
                 self._bind_pointer_drag(mesh, i, body)
                 handles.append((body, mesh))
-        mode = (
-            "Realtime simulation (async GPU)" if asynchronous else "Realtime simulation"
-        )
+        mode = "Realtime simulation (async GPU)" if asynchronous else "Realtime simulation"
         self.server.gui.add_markdown(f"**Mode · {mode}**")
         self.status = self.server.gui.add_markdown("**Paused**　0.00 s")
         self.fps_display = self.server.gui.add_markdown("**Simulation FPS**　—")
@@ -331,9 +306,7 @@ class Viewer:
         self.server.gui.add_button("Single step").on_click(
             lambda e: self.commands.put(self.step_once)
         )
-        self.server.gui.add_button("Reset").on_click(
-            lambda e: self.commands.put(self.reset)
-        )
+        self.server.gui.add_button("Reset").on_click(lambda e: self.commands.put(self.reset))
         self._record_button = self.server.gui.add_button("Record video")
         self._record_button.on_click(
             lambda e: (
@@ -359,18 +332,13 @@ class Viewer:
         )
         self.show_all.on_update(
             lambda e: (
-                self.commands.put(self._update_world_visibility)
-                if e.client is not None
-                else None
+                self.commands.put(self._update_world_visibility) if e.client is not None else None
             )
         )
         with self.server.gui.add_folder("Display"):
-            (
-                self.mesh_mode,
-                self.wireframe_input,
-                self.contacts_input,
-                self.forces_input,
-            ) = display_controls(self.server.gui, visual=bool(visual_meshes))
+            (self.mesh_mode, self.wireframe_input, self.contacts_input, self.forces_input) = (
+                display_controls(self.server.gui, visual=bool(visual_meshes))
+            )
             for control in (self.mesh_mode, self.wireframe_input):
                 control.on_update(
                     lambda e: (
@@ -381,9 +349,7 @@ class Viewer:
                 )
             if not kinematic_cloth_drag or any(
                 mass.any() or world.model.mpm is not None
-                for mass, world in zip(
-                    self._drag_body_mass, simulation.worlds, strict=True
-                )
+                for mass, world in zip(self._drag_body_mass, simulation.worlds, strict=True)
             ):
                 self.server.gui.add_slider(
                     "Drag strength",
@@ -392,9 +358,7 @@ class Viewer:
                     min(1.0, drag_strength_limit / 20),
                     drag_strength,
                 ).on_update(
-                    lambda e: self.commands.put(
-                        partial(self.set_gain, float(e.target.value))
-                    )
+                    lambda e: self.commands.put(partial(self.set_gain, float(e.target.value)))
                 )
         if iteration_controls:
             with self.server.gui.add_folder("Solver"):
@@ -406,11 +370,7 @@ class Viewer:
                     "Outer iterations", simulation.sweeps, min=1, max=50, step=1
                 )
                 self.inner_input = self.server.gui.add_number(
-                    "PCG iterations",
-                    simulation.solver_options.inner,
-                    min=1,
-                    max=200,
-                    step=1,
+                    "PCG iterations", simulation.solver_options.inner, min=1, max=200, step=1
                 )
                 self.server.gui.add_button("Apply solver settings").on_click(
                     lambda e: self.commands.put(self._apply_iteration_budget)
@@ -423,9 +383,7 @@ class Viewer:
         self._update_world_visibility()
         self._publish_visuals()
 
-        self.server.initial_camera.position = center + distance * np.array(
-            [1.1, -1.5, 1.0]
-        )
+        self.server.initial_camera.position = center + distance * np.array([1.1, -1.5, 1.0])
         self.server.initial_camera.look_at = center
 
     @property
@@ -482,16 +440,12 @@ class Viewer:
         if self._recording is None:
 
             def done(video: bytes | None, error: str | None):
-                self.commands.put(
-                    partial(self._finish_recording, client_id, video, error)
-                )
+                self.commands.put(partial(self._finish_recording, client_id, video, error))
 
             try:
                 self._recording = ViewerVideo(client, done)
             except RuntimeError as error:
-                client.add_notification(
-                    "Recording unavailable", str(error), color="red"
-                )
+                client.add_notification("Recording unavailable", str(error), color="red")
                 return
             self._recording_client = client_id
             self._record_button.label = "Stop and download"
@@ -535,9 +489,7 @@ class Viewer:
         self.sim.reset()
         self._step_ms = 0.0
         self._error_message = None
-        self.status.content = (
-            "**Paused**　0.00 s" if self.paused else "**Running**　0.00 s"
-        )
+        self.status.content = "**Paused**　0.00 s" if self.paused else "**Running**　0.00 s"
         self.fps_display.content = "**Simulation FPS**　—"
         self._fps_history.clear()
         self._last_plot_time = 0.0
@@ -569,9 +521,7 @@ class Viewer:
             shown = self.show_all.value or i == self.selected_world
             for cloud in self._particle_views[i].values():
                 cloud.visible = shown
-            mesh.visible = (
-                shown and bool(self.sim.worlds[i].n) and mode in ("Collision", "Both")
-            )
+            mesh.visible = shown and bool(self.sim.worlds[i].n) and mode in ("Collision", "Both")
             mesh.opacity = 0.32 if mode == "Both" else 1.0
             mesh.wireframe = self.wireframe_input.value
             cloth = self._cloth_meshes[i]
@@ -613,9 +563,7 @@ class Viewer:
 
     @staticmethod
     def _body_transform(world: World[gpu.Tensor], body: int):
-        with allow_host_comm(
-            reason="Export accepted poses and samples to the interactive viewer"
-        ):
+        with allow_host_comm(reason="Export accepted poses and samples to the interactive viewer"):
             pose = world.body_pose[body].numpy(expected=np.float32)
         if world.body_dofs == 12:
             matrix = pose[3:].reshape(3, 3).T
@@ -654,9 +602,7 @@ class Viewer:
                         first = world.model.soft_vertex_count
                         vertices = vertices[first:]
                 distance = vertices - point / self.units_per_meter
-                vertex = first + int(
-                    np.argmin(np.einsum("ij,ij->i", distance, distance))
-                )
+                vertex = first + int(np.argmin(np.einsum("ij,ij->i", distance, distance)))
                 self.select_vertex(vertex)
                 body = int(self._vertex_bodies[index][vertex])
                 if body < 0:
@@ -664,9 +610,7 @@ class Viewer:
             self.selected_body = body
             if body is not None:
                 translation, matrix = self._body_transform(world, body)
-                self._drag_local = np.linalg.lstsq(
-                    matrix, point - translation, rcond=None
-                )[0]
+                self._drag_local = np.linalg.lstsq(matrix, point - translation, rcond=None)[0]
             self.set_drag(True)
             if self.drag:
                 self._drag_client = client
@@ -691,13 +635,9 @@ class Viewer:
         if self.selected_body is not None:
             translation, matrix = self._body_transform(world, self.selected_body)
             return (
-                translation
-                if self._drag_local is None
-                else translation + matrix @ self._drag_local
+                translation if self._drag_local is None else translation + matrix @ self._drag_local
             )
-        with allow_host_comm(
-            reason="Export accepted poses and samples to the interactive viewer"
-        ):
+        with allow_host_comm(reason="Export accepted poses and samples to the interactive viewer"):
             return world.position_data[self.selected_vertex].numpy(expected=np.float32)
 
     def select_vertex(self, vertex: int):
@@ -755,12 +695,7 @@ class Viewer:
             with allow_host_comm(
                 reason="Export accepted poses and samples to the interactive viewer"
             ):
-                self._drag_pin = (
-                    flag,
-                    original,
-                    target,
-                    target.numpy(expected=np.float32),
-                )
+                self._drag_pin = (flag, original, target, target.numpy(expected=np.float32))
             target.copy_(self.drag_target)
             self._applied_pin_target = self.drag_target.copy()
             flag.copy_(np.asarray(int(original) & ~1, dtype=np.int32))
@@ -770,9 +705,7 @@ class Viewer:
             distance = _row_norm(rest - rest[self.selected_vertex], axis=1)
             radius = self._cloth_drag_radius * self.units_per_meter
             weights = np.maximum(1 - distance / radius, 0)
-            weights *= (
-                gpu.host_array(world.model.data.particle_flags[:count], np.int32) & 1
-            )
+            weights *= gpu.host_array(world.model.data.particle_flags[:count], np.int32) & 1
             self._cloth_drag_weights = (weights / weights.sum())[:, None]
         if not enabled:
             self._drag_client = None
@@ -805,9 +738,7 @@ class Viewer:
         self.force_gain = gain
 
     def set_target(self, target: np.ndarray):
-        self.drag_target = (
-            target - self.offsets[self.selected_world]
-        ) * self.units_per_meter
+        self.drag_target = (target - self.offsets[self.selected_world]) * self.units_per_meter
 
     def _apply_drag(self):
         if not self.drag:
@@ -817,9 +748,7 @@ class Viewer:
             with allow_host_comm(
                 reason="Export accepted poses and samples to the interactive viewer"
             ):
-                accepted = world.position_data[self.selected_vertex].numpy(
-                    expected=np.float32
-                )
+                accepted = world.position_data[self.selected_vertex].numpy(expected=np.float32)
             delta = self.drag_target - accepted
             distance = np.linalg.norm(delta)
             # Contact acceptance can shorten the previous target. Bound this
@@ -874,9 +803,7 @@ class Viewer:
                     reason="Export accepted poses and samples to the interactive viewer"
                 ):
                     velocity = world.body_velocity[body, :3].numpy(expected=np.float32)
-            acceleration = (
-                self.force_gain * offset - 1.4 * np.sqrt(self.force_gain) * velocity
-            )
+            acceleration = self.force_gain * offset - 1.4 * np.sqrt(self.force_gain) * velocity
             acceleration_limit = 60 * self.units_per_meter
             magnitude = np.linalg.norm(acceleration)
             if magnitude > acceleration_limit:
@@ -912,9 +839,7 @@ class Viewer:
             with gpu.stream(self._stream):
                 assert self._event is not None
                 self._device_run.launch(1)
-                gpu.cuda_call(
-                    cudart.cudaEventRecord, self._event, self._stream.cuda_stream
-                )
+                gpu.cuda_call(cudart.cudaEventRecord, self._event, self._stream.cuda_stream)
         except Exception:
             self._restore_drag()
             raise
@@ -924,10 +849,7 @@ class Viewer:
         assert self._event is not None
         (status,) = cudart.cudaEventQuery(self._event)
         if status == cudart.cudaError_t.cudaErrorNotReady:
-            if (
-                not self._waiting_for_gpu
-                and time.perf_counter() - self._async_start >= 0.25
-            ):
+            if not self._waiting_for_gpu and time.perf_counter() - self._async_start >= 0.25:
                 self.status.content = f"**Waiting for GPU step**　{self.sim.time:.2f} s"
                 self._waiting_for_gpu = True
             return False
@@ -1000,9 +922,7 @@ class Viewer:
         faces, refined, edges = geometry
         with self.server.atomic():
             if self.mesh_mode.value == "Visual" and not self.wireframe_input.value:
-                cloth.vertices = np.concatenate(
-                    (vertices, vertices[edges].mean(axis=1))
-                )
+                cloth.vertices = np.concatenate((vertices, vertices[edges].mean(axis=1)))
                 cloth.faces = refined
             else:
                 cloth.faces = faces
@@ -1024,9 +944,7 @@ class Viewer:
             else:
                 quaternions = poses[:, 3:]
             for body, handle in handles:
-                handle.position = (
-                    poses[body, :3] / self.units_per_meter + self.offsets[i]
-                )
+                handle.position = poses[body, :3] / self.units_per_meter + self.offsets[i]
                 handle.wxyz = quaternions[body]
 
     def _publish_contacts(self, now: float, positions: np.ndarray | None):
@@ -1053,14 +971,8 @@ class Viewer:
         if analytic:
             points = contacts["position"][valid] / self.units_per_meter
         else:
-            vertices = (
-                world.positions() / self.units_per_meter
-                if positions is None
-                else positions
-            )
-            points = np.einsum(
-                "ij,ijk->ik", weights[valid], vertices[ids[valid].clip(min=0)]
-            )
+            vertices = world.positions() / self.units_per_meter if positions is None else positions
+            points = np.einsum("ij,ijk->ik", weights[valid], vertices[ids[valid].clip(min=0)])
             points /= total[valid, None]
         points += self.offsets[index]
         if self.contact_points.visible:
@@ -1115,9 +1027,7 @@ class Viewer:
                     with allow_host_comm(
                         reason="Export accepted poses and samples to the interactive viewer"
                     ):
-                        cloud.points = (
-                            points.numpy(expected=np.float32) / self.units_per_meter
-                        )
+                        cloud.points = points.numpy(expected=np.float32) / self.units_per_meter
             if mesh.visible or (cloth is not None and cloth.visible):
                 positions = world.positions() / self.units_per_meter
                 if index == self.selected_world:
@@ -1125,9 +1035,7 @@ class Viewer:
                 if mesh.visible:
                     mesh.vertices = positions.astype(np.float32, copy=False)
                 if cloth is not None and cloth.visible:
-                    self._publish_cloth(
-                        index, positions[: world.model.soft_vertex_count]
-                    )
+                    self._publish_cloth(index, positions[: world.model.soft_vertex_count])
         self._publish_visuals()
         self._publish_contacts(now, selected_positions)
 

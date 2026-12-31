@@ -12,16 +12,8 @@ class FinishSpec(KernelSpec):
     integral: bool
 
     def validate(self) -> None:
-        assert (
-            type(self.mixed) is bool
-            and type(self.fp32) is bool
-            and type(self.integral) is bool
-        )
-        assert (
-            self.mixed,
-            self.fp32,
-            self.integral,
-        ) in (
+        assert type(self.mixed) is bool and type(self.fp32) is bool and type(self.integral) is bool
+        assert (self.mixed, self.fp32, self.integral) in (
             (False, False, False),
             (False, False, True),
             (True, False, False),
@@ -43,8 +35,6 @@ class TrialSpec(KernelSpec):
 
     def validate(self) -> None:
         assert self.body_dofs in (6, 12)
-        assert self.mixed or not (
-            self.pure_rigid or self.has_joints or self.body_dofs == 12
-        )
+        assert self.mixed or not (self.pure_rigid or self.has_joints or self.body_dofs == 12)
         assert not self.split or not (self.integral or self.mixed)
         assert not self.pure_rigid or self.body_dofs == 6

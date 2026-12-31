@@ -42,19 +42,11 @@ class AffineMaterial:
     orthogonality_energy: float = 1e5
 
     def __post_init__(self):
-        setting_value(
-            self.orthogonality_energy,
-            Real,
-            "Orthogonality energy must be a real number",
-        )
+        setting_value(self.orthogonality_energy, Real, "Orthogonality energy must be a real number")
         value = float(self.orthogonality_energy)
         limits = np.finfo(np.float32)
-        if not np.isfinite(value) or not float(limits.tiny) <= value <= float(
-            limits.max
-        ):
-            raise ValueError(
-                "Orthogonality energy must be positive and representable in float32"
-            )
+        if not np.isfinite(value) or not float(limits.tiny) <= value <= float(limits.max):
+            raise ValueError("Orthogonality energy must be positive and representable in float32")
 
     @classmethod
     def from_stiffness(cls, *, stiffness: float, volume: float):
@@ -112,9 +104,7 @@ class SolidMaterial:
             ):
                 raise ValueError(f"{name} must be a finite real number")
         if self.young <= 0 or self.density <= 0 or self.damping < 0:
-            raise ValueError(
-                "young and density must be positive and damping nonnegative"
-            )
+            raise ValueError("young and density must be positive and damping nonnegative")
         if not -1 < self.poisson < 0.5:
             raise ValueError("Require -1 < poisson < 0.5")
 
@@ -140,9 +130,7 @@ class Plasticity:
             or self.crease_softening < 0
             or (self.crease_softening and self.yield_angle is None)
         ):
-            raise ValueError(
-                "Crease softening needs a bend threshold and nonnegative decay"
-            )
+            raise ValueError("Crease softening needs a bend threshold and nonnegative decay")
         if self.fiber_yield is not None:
             pair = np.asarray(self.fiber_yield, dtype=float)
             if (
@@ -152,9 +140,7 @@ class Plasticity:
                 or self.yield_strain is not None
                 or self.yield_stress is not None
             ):
-                raise ValueError(
-                    "Specify only two nonnegative material-axis yield strains"
-                )
+                raise ValueError("Specify only two nonnegative material-axis yield strains")
             object.__setattr__(self, "fiber_yield", tuple(map(float, pair)))
         if not np.isfinite(self.hardening) or self.hardening < 0:
             raise ValueError("Hardening must be finite and nonnegative")
@@ -166,16 +152,10 @@ class Plasticity:
             return
         if self.hardening:
             raise ValueError("Hardening requires J2 yield stress")
-        if (
-            self.yield_strain is None
-            and self.yield_angle is None
-            and self.fiber_yield is None
-        ):
+        if self.yield_strain is None and self.yield_angle is None and self.fiber_yield is None:
             raise ValueError("Specify a yield strain or bend angle")
         for threshold in (self.yield_strain, self.yield_angle):
-            if threshold is not None and not (
-                np.isfinite(threshold) and threshold >= 0
-            ):
+            if threshold is not None and not (np.isfinite(threshold) and threshold >= 0):
                 raise ValueError("Yield thresholds must be finite and nonnegative")
         if not (np.isfinite(self.rate) and self.rate > 0):
             raise ValueError("Plastic flow rate must be finite and positive")

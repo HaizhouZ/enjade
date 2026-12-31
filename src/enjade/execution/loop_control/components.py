@@ -15,9 +15,7 @@ class FrameStatus(KernelComponent[LatchSpec]):
 
     def __getitem__(self, index: int) -> Int32:
         assert index == 1
-        return cute.make_tensor(
-            self._ptr, cute.make_layout((4,), stride=(self._stride,))
-        )[index]
+        return cute.make_tensor(self._ptr, cute.make_layout((4,), stride=(self._stride,)))[index]
 
     def __setitem__(self, index: int, value: Int32) -> None:
         assert index in (2, 3)

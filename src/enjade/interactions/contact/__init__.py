@@ -9,9 +9,7 @@ if TYPE_CHECKING:
 from enjade.core.geometry.contact import ContactModel as ContactModel
 
 
-def contact_models(
-    model: ContactSelectionGeometry, search: bool
-) -> frozenset[ContactModel]:
+def contact_models(model: ContactSelectionGeometry, search: bool) -> frozenset[ContactModel]:
     """Resolve once per World geometry, before solver and graph binding."""
     models: set[ContactModel] = set()
     if not model.has_solid:
@@ -36,8 +34,6 @@ def contact_models(
             models.add(ContactModel.PP)
         if len(model.planes) or (search and (faces or proxies)):
             models.add(ContactModel.MPM_POINT)
-        if ContactModel.PP in models or (
-            m.implicit_boundary and search and (faces or proxies)
-        ):
+        if ContactModel.PP in models or (m.implicit_boundary and search and (faces or proxies)):
             models.add(ContactModel.MPM_IMPLICIT)
     return frozenset(models)

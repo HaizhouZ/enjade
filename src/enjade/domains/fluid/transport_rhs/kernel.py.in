@@ -1,0 +1,106 @@
+"""Assemble pressure rows and reserve their active indices."""
+
+from cutlass.cute import Float32, Int32
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, SymDim, aot_kernel
+from kCuteDSL.core import CuteKernel, GMemRead, GMemReadWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, I32, CuteStreamLike, CuteTensorLike
+
+from enjade.backend.device.spec import Addressable
+from enjade.domains.fluid.transport_rhs.components import Counter
+from enjade.domains.fluid.transport_rhs.spec import RhsSpec
+
+
+@aot_kernel("solver_stflip_transport_pressure_rhs")
+class RhsKernel(CuteKernel[RhsSpec]):
+    default_spec = RhsSpec
+
+    aot_name = "system_rhs"
+
+    def launch_config(self, workers: int) -> LaunchConfig:
+        assert workers > 0
+        return LaunchConfig(grid=(workers, 1, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        faces: Read("float32", (SymDim("faces0"),)),
+        cells: ReadWrite("float32", (SymDim("cells0"),)),
+        active: ReadWrite("int32", (SymDim("active0"),)),
+        tiles: Read("int32", (SymDim("tiles0"),)),
+        stats: ReadWrite("int32", (SymDim("stats0"),), addressable=True),
+        nx: Int32,
+        ny: Int32,
+        nz: Int32,
+        sparse: Int32,
+        eta: Float32,
+        air_density: Float32,
+        workers: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        stats_view: GMemReadWrite[I32] = GMemReadWrite(
+            Counter(self.spec, stats.iterator), alignment_bytes=4
+        )
+        self.kernel(
+            views.faces,
+            views.cells,
+            stats_view,
+            views.active,
+            views.tiles,
+            nx,
+            ny,
+            nz,
+            sparse,
+            eta,
+            air_density,
+            workers,
+        ).launch(grid=(workers, 1, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        faces: GMemRead[F32],
+        cells: GMemReadWrite[F32],
+        counter: GMemReadWrite[I32],
+        active: GMemReadWrite[I32],
+        tiles: GMemRead[I32],
+        nx: Int32,
+        ny: Int32,
+        nz: Int32,
+        sparse: Int32,
+        eta: Float32,
+        air_density: Float32,
+        workers: Int32,
+    ) -> None:
+        lane, block = cute.arch.thread_idx()[0], cute.arch.block_idx()[0]
+        size = nx * ny * nz
+        end = tiles.load(0) if sparse != 0 else (size + 127) // 128
+        for tile in cutlass.range(block, end, workers):
+            i = tile * 128 + lane
+            if sparse != 0:
+                count = ((nx + 7) // 8) * ((ny + 3) // 4) * ((nz + 3) // 4)
+                base = tiles.load(1 + count + tile)
+                dx, dy, dz = lane % 8, lane // 8 % 4, lane // 32
+                i = size
+                if base % nx + dx < nx and base // nx % ny + dy < ny:
+                    i = base + dx + nx * (dy + ny * dz)
+            if i < size:
+                x0, y0, z0 = i % nx, i // nx % ny, i // (nx * ny)
+                inside = (
+                    x0 > 0 and x0 < nx - 1 and y0 > 0 and y0 < ny - 1 and z0 > 0 and z0 < nz - 1
+                )
+                if inside and (air_density != 0 or cells.load(6 * i) >= 0.5 * eta):
+                    diag, r = cutlass.Float32(0), cutlass.Float32(0)
+                    for a in cutlass.range_constexpr(3):
+                        f = 27 * i + 9 * a
+                        high = f + 27 * (1, nx, nx * ny)[a]
+                        diag += faces.load(f + 4) + faces.load(high + 4)
+                        r += faces.load(f + 3) - faces.load(high + 3)
+                    if diag > 0:
+                        inv = 1.0 / diag
+                        cells.store(inv, 6 * i + 5)
+                        cells.store(r, 6 * i + 2)
+                        cells.store(r * inv, 6 * i + 3)
+                        active.store(i, size + i)
+                        slot = counter.load((0, cutlass.Int32(1)))
+                        active.store(i, slot)

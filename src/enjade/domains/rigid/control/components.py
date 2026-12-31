@@ -8,11 +8,7 @@ from kCuteDSL.types import IndexLike
 
 class ControlStatus[S: KernelSpec](KernelComponent[S]):
     def __init__(
-        self,
-        spec: S,
-        address: Pointer,
-        world_stride: IndexLike,
-        column_stride: IndexLike,
+        self, spec: S, address: Pointer, world_stride: IndexLike, column_stride: IndexLike
     ) -> None:
         super().__init__(spec, address, world_stride, column_stride)
         self._address = address

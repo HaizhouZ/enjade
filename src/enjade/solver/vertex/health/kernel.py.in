@@ -1,0 +1,70 @@
+"""Flag non-finite vertex positions or velocities."""
+
+from cutlass.cute import Int32
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, aot_kernel
+from kCuteDSL.core import CuteKernel, GMemRead, GMemReadWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, I32, CuteStreamLike, CuteTensorLike
+
+from enjade.backend.device.spec import DYNAMIC_2D, DYNAMIC_3D, ROW_MAJOR, Addressable
+from enjade.solver.vertex.health.components import HealthFlags
+from enjade.solver.vertex.health.spec import HealthSpec
+
+
+@aot_kernel("solver_vertex_health")
+class HealthKernel(CuteKernel[HealthSpec]):
+    default_spec = HealthSpec
+
+    aot_name = "solver_vertex_health_256"
+
+    def launch_config(self, vertices: int, worlds: int) -> LaunchConfig:
+        assert vertices > 0 and worlds > 0
+        return LaunchConfig(grid=((vertices + 255) // 256, worlds, 1), block=(256, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        arg_integration_positions: Read("float32", DYNAMIC_3D),
+        arg_integration_status: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        arg_integration_velocity: Read("float32", DYNAMIC_3D),
+        stream: CuteStreamLike,
+    ) -> None:
+        flags = HealthFlags(
+            self.spec,
+            arg_integration_status.iterator,
+            cutlass.Int32(cute.get(arg_integration_status.stride, mode=[0])),
+            cutlass.Int32(cute.get(arg_integration_status.stride, mode=[1])),
+        )
+        self.kernel(
+            *operands, flags, cutlass.Int32(cute.size(arg_integration_positions, mode=[1]))
+        ).launch(
+            grid=(
+                cute.ceil_div(cute.size(arg_integration_positions, mode=[1]), 256),
+                cute.size(arg_integration_positions, mode=[0]),
+                1,
+            ),
+            block=(256, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        positions: GMemRead[F32],
+        status: GMemReadWrite[I32],
+        velocity: GMemRead[F32],
+        flags: HealthFlags,
+        vertices: Int32,
+    ) -> None:
+        block = cute.arch.block_idx()[0]
+        world = cute.arch.block_idx()[1]
+        for lane in cutlass.range(cute.arch.thread_idx()[0], 256, cute.arch.block_dim()[0]):
+            vertex = block * 256 + lane
+            if vertex < vertices:
+                for axis in cutlass.range_constexpr(3):
+                    if not abs(
+                        cutlass.Float32(positions.load((world, vertex, axis)))
+                    ) < cutlass.Float32(float("inf")) or not abs(
+                        cutlass.Float32(velocity.load((world, vertex, axis)))
+                    ) < cutlass.Float32(float("inf")):
+                        flags.mark(world)

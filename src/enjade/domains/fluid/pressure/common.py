@@ -76,9 +76,7 @@ def initialize(
 
 @common_kernel
 @cute.jit
-def start_pcg(
-    stats: GMemReadWrite[F32], accept: Boolean, poly: Constexpr[bool]
-) -> None:
+def start_pcg(stats: GMemReadWrite[F32], accept: Boolean, poly: Constexpr[bool]) -> None:
     if accept:
         stats.store(stats.load(6), 4)
     stats.store(0.0, 6)

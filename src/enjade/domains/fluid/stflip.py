@@ -118,14 +118,7 @@ class STFLIPSettings:
 
     def validate(self, simulation: object | None) -> None:
         if (
-            min(
-                self.dt,
-                self.spacing,
-                self.particle_spacing,
-                self.radius,
-                self.phase_scale,
-            )
-            <= 0
+            min(self.dt, self.spacing, self.particle_spacing, self.radius, self.phase_scale) <= 0
             or not 0 <= self.flip <= 1
             or not 0 <= self.jitter <= 1
             or not 0 <= self.shifts <= 8
@@ -166,10 +159,7 @@ class STFLIPSettings:
                     self.wetting_speed,
                 ]
             ).all()
-            or min(
-                self.viscosity, self.surface_tension, self.air_density, self.hysteresis
-            )
-            < 0
+            or min(self.viscosity, self.surface_tension, self.air_density, self.hysteresis) < 0
             or self.wetting_speed <= 0
             or self.air_density > 1000
             or (
@@ -180,10 +170,7 @@ class STFLIPSettings:
             or not 0 <= self.coupling_tolerance < 1
             or (self.conservative and (simulation is None or self.air_density))
             or not 0 < self.relaxation <= 1
-            or (
-                theta is not None
-                and not self.hysteresis < theta < 180 - self.hysteresis
-            )
+            or (theta is not None and not self.hysteresis < theta < 180 - self.hysteresis)
             or (self.hysteresis and theta is None)
             or (theta is not None and not self.surface_tension)
             or (simulation is None and self.coupling_iterations > 1)
@@ -217,12 +204,7 @@ class FlowArgs:
 
 class ResetWriter(Protocol):
     def write(
-        self,
-        dst: gpu.Tensor,
-        src: gpu.Tensor | None = None,
-        *,
-        first: int = 0,
-        increment: int = 0,
+        self, dst: gpu.Tensor, src: gpu.Tensor | None = None, *, first: int = 0, increment: int = 0
     ) -> None: ...
 
 
@@ -307,9 +289,7 @@ def _fixed_wall(w: FluidBoundary, settings: STFLIPSettings) -> FixedWall:
             inverse = gpu.tensor(
                 np.array(
                     [
-                        np.linalg.inv(body.inertia)
-                        if body.mode == "dynamic"
-                        else np.zeros((3, 3))
+                        np.linalg.inv(body.inertia) if body.mode == "dynamic" else np.zeros((3, 3))
                         for body in model.bodies
                     ],
                     np.float32,
@@ -377,13 +357,7 @@ def _boundary_mesh(
         points = gpu.empty((nv - start, 3))
         points[: len(local)].copy_(local)
         particle_shells(
-            model,
-            end,
-            w.mesh_budget,
-            fixed.template,
-            points[len(local) :],
-            owner[end:],
-            tri[k:],
+            model, end, w.mesh_budget, fixed.template, points[len(local) :], owner[end:], tri[k:]
         )
     return points, owner, tri, affine
 
@@ -464,9 +438,7 @@ class FlowKernels[Rod: SectionClock](ABC):
         self.now = w.position_data
         assert w.mesh_budget is not None
         start = len(self.now)
-        self.shell_count = (
-            len(m.x) if m is not None and m.settings.particle_radius_ratio else 0
-        )
+        self.shell_count = len(m.x) if m is not None and m.settings.particle_radius_ratio else 0
         fixed = _fixed_wall(w, self.settings)
         self.inverse_inertia = fixed.inverse
         if (
@@ -475,9 +447,7 @@ class FlowKernels[Rod: SectionClock](ABC):
             or self.shell_count
             or fixed.weights is not None
         ):
-            points, self.owner, self.tri, self.affine = _boundary_mesh(
-                w, fixed, self.shell_count
-            )
+            points, self.owner, self.tri, self.affine = _boundary_mesh(w, fixed, self.shell_count)
             if len(points):
                 self.now = gpu.empty((len(self.owner), 3))
                 self._boundary = gpu.BoundLaunch(
@@ -485,9 +455,7 @@ class FlowKernels[Rod: SectionClock](ABC):
                     self.now.cute_flat,
                     points.cute_flat,
                     self.owner.cute_flat,
-                    (
-                        self._body_pose if self._body_pose is not None else self.now
-                    ).cute_flat,
+                    (self._body_pose if self._body_pose is not None else self.now).cute_flat,
                     (m.x if m is not None else self.now).cute_flat,
                     start,
                     len(self.owner),
@@ -538,23 +506,14 @@ class FlowKernels[Rod: SectionClock](ABC):
         ]
         self.air = gpu.zeros((count, 3)) if s.air_density else None
         self.tmp = gpu.empty((count, 3)) if s.viscosity else None
-        self.normal = (
-            gpu.zeros((count, 3)) if s.surface_tension or s.viscosity else None
-        )
+        self.normal = gpu.zeros((count, 3)) if s.surface_tension or s.viscosity else None
         self.color = gpu.zeros(count) if s.surface_tension else None
         self.curvature = gpu.zeros(count) if s.surface_tension else None
         self.tiles = gpu.zeros(tiles, dtype="int32") if tiles else None
         self.ledger = (
-            gpu.zeros((len(ENERGY_STAGES), 8))
-            if s.diagnostics or s.conservative
-            else None
+            gpu.zeros((len(ENERGY_STAGES), 8)) if s.diagnostics or s.conservative else None
         )
-        vertical = (
-            s.balanced
-            and not s.air_density
-            and s.gravity[2] < 0
-            and not any(s.gravity[:2])
-        )
+        vertical = s.balanced and not s.air_density and s.gravity[2] < 0 and not any(s.gravity[:2])
         self.moments = gpu.zeros(count) if vertical else None
         self.head_field = gpu.zeros((count, 4)) if vertical else None
         self.warm = gpu.zeros(count) if s.warm_start else None
@@ -582,9 +541,7 @@ class FlowKernels[Rod: SectionClock](ABC):
             cap=links,
             grid_workers=work,
             pressure_workers=pressure,
-            poly_pcg=bool(s.air_density)
-            if s.polynomial_pcg is None
-            else bool(s.polynomial_pcg),
+            poly_pcg=bool(s.air_density) if s.polynomial_pcg is None else bool(s.polynomial_pcg),
         )
         self._tree: tuple[gpu.Tensor, list[gpu.Tensor]] | None = None
         if nt:
@@ -629,83 +586,82 @@ class FlowKernels[Rod: SectionClock](ABC):
             return (counts if buf is None else buf).cute_flat
 
         assert not self._bound or world is not None
-        fields = (
-            *(
-                floats(buf)
-                for buf in (
-                    self.x,
-                    self.v,
-                    self.render,
-                    self.lag,
-                    self.prev,
-                    self.now,
-                    self.impulse,
-                )
-            ),
-            integers(self.tri),
-            faces.cute_flat,
-            faces.view("int32").cute_flat,
-            cells.cute_flat,
-            counts.cute_flat,
-            sums.cute_flat,
-            active.cute_flat,
-            head.cute_flat,
-            links.cute_flat,
-            *(
-                floats(buf)
-                for buf in (self.air, self.tmp, self.normal, self.color, self.curvature)
-            ),
-            integers(self.tiles),
-            floats(self.ledger),
-            floats(self.moments),
-            floats(self.head_field),
-            floats(self.warm),
-            floats(self.cached),
-            integers(self.dirty),
-            integers(self.order),
-            floats(self.multiplier),
-            integers(world.count if self._bound and world is not None else None),
-            a.n,
-            a.nx,
-            a.ny,
-            a.nz,
-            a.nt,
-            a.nv,
-            s.seed,
-            int(self.tiles is not None),
-            int(self.order is not None),
-            int(self.moments is not None),
-            int(s.balanced),
-            int(self.cached is not None),
-            int(self.warm is not None),
-            s.dt,
-            s.spacing,
-            s.particle_spacing,
-            s.radius,
-            s.flip,
-            s.jitter,
-            s.phase_scale,
-            *s.box,
-            *s.gravity,
-            s.viscosity / 1000,
-            s.surface_tension,
-            float(np.deg2rad(s.contact_angle or 0)),
-            float(np.deg2rad(s.hysteresis)),
-            s.wetting_speed,
-            s.air_density / 1000,
-            -1.0 if s.wall_slip is None else s.wall_slip,
-        )
+        fields: dict[str, object] = {
+            "x": floats(self.x),
+            "v": floats(self.v),
+            "render": floats(self.render),
+            "lag": floats(self.lag),
+            "prev": floats(self.prev),
+            "now": floats(self.now),
+            "impulse": floats(self.impulse),
+            "tri": integers(self.tri),
+            "faces": faces.cute_flat,
+            "face_ids": faces.view("int32").cute_flat,
+            "cells": cells.cute_flat,
+            "stats": counts.cute_flat,
+            "sums": sums.cute_flat,
+            "active": active.cute_flat,
+            "head": head.cute_flat,
+            "links": links.cute_flat,
+            "air": floats(self.air),
+            "tmp": floats(self.tmp),
+            "normal": floats(self.normal),
+            "color": floats(self.color),
+            "curvature": floats(self.curvature),
+            "tiles": integers(self.tiles),
+            "ledger": floats(self.ledger),
+            "moments": floats(self.moments),
+            "field": floats(self.head_field),
+            "warm": floats(self.warm),
+            "cached": floats(self.cached),
+            "dirty": integers(self.dirty),
+            "order": integers(self.order),
+            "multiplier": floats(self.multiplier),
+            "status": integers(world.count if self._bound and world is not None else None),
+            "n": a.n,
+            "nx": a.nx,
+            "ny": a.ny,
+            "nz": a.nz,
+            "nt": a.nt,
+            "nv": a.nv,
+            "seed": s.seed,
+            "sparse": int(self.tiles is not None),
+            "sorted_ids": int(self.order is not None),
+            "vertical": int(self.moments is not None),
+            "balanced": int(s.balanced),
+            "cache": int(self.cached is not None),
+            "warm_start": int(self.warm is not None),
+            "dt": s.dt,
+            "h": s.spacing,
+            "dp": s.particle_spacing,
+            "radius": s.radius,
+            "flip": s.flip,
+            "gamma": s.jitter,
+            "eta": s.phase_scale,
+            "bx": s.box[0],
+            "by": s.box[1],
+            "bz": s.box[2],
+            "gx": s.gravity[0],
+            "gy": s.gravity[1],
+            "gz": s.gravity[2],
+            "nu": s.viscosity / 1000,
+            "sigma": s.surface_tension,
+            "theta": float(np.deg2rad(s.contact_angle or 0)),
+            "hysteresis": float(np.deg2rad(s.hysteresis)),
+            "wet_speed": s.wetting_speed,
+            "air_density": s.air_density / 1000,
+            "slip": -1.0 if s.wall_slip is None else s.wall_slip,
+        }
 
-        def stage(
-            kernel: gpu.NativeKernel, workers: int = work, k: int = 0
-        ) -> gpu.BoundLaunch:
-            return gpu.BoundLaunch(kernel, *fields, k, workers)
+        def stage(kernel: gpu.NativeKernel, workers: int = work, k: int = 0) -> gpu.BoundLaunch:
+            # Pack only this stage's ABI at bind time. BoundLaunch supplies the stream.
+            fields["k"], fields["workers"] = k, workers
+            names = gpu.launch_parameters(kernel)
+            return gpu.BoundLaunch(kernel, *(fields[name] for name in names[:-1]))
 
         yield stage(transport_base.begin, 1)
         if self.centroid is not None:
-            yield gpu.BoundLaunch(
-                coupling.centroid, self.x.cute_flat, self.centroid.cute_flat, a.n
-            )
+            yield gpu.BoundLaunch(coupling.centroid, self.x.cute_flat, self.centroid.cute_flat, a.n)
         if self.tiles is not None:
             yield stage(transport_clear.clear)
             yield self.tiles[: (len(self.tiles) + 1) // 2].zero_
@@ -737,11 +693,7 @@ class FlowKernels[Rod: SectionClock](ABC):
             # Cover a particle substep, MAC half-face, and the cache displacement budget.
             margin = s.radius + s.spacing * (0.751 if self.cached is not None else 0.55)
             assert world is not None and self.tri is not None
-            assert (
-                self._tree is not None
-                and self.prev is not None
-                and self.now is not None
-            )
+            assert self._tree is not None and self.prev is not None and self.now is not None
             yield from cell_queries(
                 budget,
                 self._tree,
@@ -829,11 +781,7 @@ class FlowKernels[Rod: SectionClock](ABC):
             if a.nt:
                 yield stage(transport_ledger.particles_state, vertices, 8)
         if self.centroid is not None:
-            assert (
-                self.impulse is not None
-                and self.now is not None
-                and self.ledger is not None
-            )
+            assert self.impulse is not None and self.now is not None and self.ledger is not None
             yield gpu.BoundLaunch(
                 coupling.balance,
                 self.impulse.cute_flat,
@@ -854,11 +802,7 @@ class FlowKernels[Rod: SectionClock](ABC):
         if self._bound:
             yield stage(transport_base.latch, 1)
         if self.iteration is not None:
-            assert (
-                self.residual is not None
-                and self.impulse is not None
-                and self.guess is not None
-            )
+            assert self.residual is not None and self.impulse is not None and self.guess is not None
             self.residual_handle = gpu.BoundLaunch(
                 coupling.control,
                 self.residual.cute_flat,
@@ -880,9 +824,7 @@ class FlowKernels[Rod: SectionClock](ABC):
             if self.rod is not None and not resetting:
                 self.rod.check_bindings()
                 if self.rod.frames != self._rod_frame:
-                    raise RuntimeError(
-                        "Rod advanced independently. Reset or rebind ST-FLIP."
-                    )
+                    raise RuntimeError("Rod advanced independently. Reset or rebind ST-FLIP.")
             elif self.solid is not None and not resetting:
                 self.solid.check_current()
         return self.stream_order.acquire()
@@ -936,9 +878,7 @@ class FlowKernels[Rod: SectionClock](ABC):
     @property
     def last_iterations(self) -> int:
         if self.iteration is not None:
-            with allow_host_comm(
-                reason="Collect fluid solve metrics requested by the caller"
-            ):
+            with allow_host_comm(reason="Collect fluid solve metrics requested by the caller"):
                 return int(self.iteration.numpy()[0])
         return self._iterations
 
@@ -946,9 +886,7 @@ class FlowKernels[Rod: SectionClock](ABC):
     def last_relative_residual(self) -> float | None:
         if self.iteration is None:
             return None
-        with allow_host_comm(
-            reason="Collect fluid solve metrics requested by the caller"
-        ):
+        with allow_host_comm(reason="Collect fluid solve metrics requested by the caller"):
             step, residual, _ = self.iteration.numpy()
         return float(residual) if step else None
 
@@ -970,9 +908,7 @@ class FlowKernels[Rod: SectionClock](ABC):
         """
         self.acquire()
         dp = self.settings.particle_spacing
-        with allow_host_comm(
-            reason="Label disconnected components for the host droplet report"
-        ):
+        with allow_host_comm(reason="Label disconnected components for the host droplet report"):
             labels, counts = components(self.render.numpy(), 2 * dp)
         return labels, counts * dp**3
 
@@ -992,9 +928,7 @@ class FlowKernels[Rod: SectionClock](ABC):
         self.acquire()
         if self.rod is not None:
             self.rod.check()
-        with allow_host_comm(
-            reason="Report fluid device errors to the synchronous caller"
-        ):
+        with allow_host_comm(reason="Report fluid device errors to the synchronous caller"):
             data = self.stats.numpy(expected=np.int32)
         if self.solid:
             state = self.solid.result()
@@ -1015,11 +949,7 @@ class FlowState(FlowKernels[Never]):
     solid: None = None
 
     def __init__(
-        self,
-        x: npt.ArrayLike,
-        v: npt.ArrayLike,
-        settings: STFLIPSettings,
-        world: FluidBoundary,
+        self, x: npt.ArrayLike, v: npt.ArrayLike, settings: STFLIPSettings, world: FluidBoundary
     ) -> None:
         self._generation = ref(world.domain_generation)
         super().__init__(x, v, settings, world, None)

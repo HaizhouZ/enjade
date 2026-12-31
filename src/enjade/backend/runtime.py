@@ -41,11 +41,7 @@ import numpy as np
 from cutlass import cute
 from kCuteDSL.aot import CudaEvent, CudaGraphRunner, CudaStream, is_graph_capturing
 
-_device_memset = {
-    1: cuda.cuMemsetD8Async,
-    2: cuda.cuMemsetD16Async,
-    4: cuda.cuMemsetD32Async,
-}
+_device_memset = {1: cuda.cuMemsetD8Async, 2: cuda.cuMemsetD16Async, 4: cuda.cuMemsetD32Async}
 
 
 float32, int32, int8, uint8 = "float32", "int32", "int8", "uint8"
@@ -109,13 +105,9 @@ def raise_cuda_error(operation: str, code: int) -> None:
 
 
 @overload
-def cuda_call[*Args](
-    function: Callable[[*Args], tuple[int]], /, *args: *Args
-) -> tuple[()]: ...
+def cuda_call[*Args](function: Callable[[*Args], tuple[int]], /, *args: *Args) -> tuple[()]: ...
 @overload
-def cuda_call[T, *Args](
-    function: Callable[[*Args], tuple[int, T]], /, *args: *Args
-) -> T: ...
+def cuda_call[T, *Args](function: Callable[[*Args], tuple[int, T]], /, *args: *Args) -> T: ...
 @overload
 def cuda_call[T, U, *Args](
     function: Callable[[*Args], tuple[int, T, U]], /, *args: *Args
@@ -125,9 +117,7 @@ def cuda_call[*Args](
 ) -> object:
     result = function(*args)
     if int(result[0]) != 0:
-        _check_execution_error(
-            getattr(function, "__name__", type(function).__name__), result[0]
-        )
+        _check_execution_error(getattr(function, "__name__", type(function).__name__), result[0])
         raise RuntimeError(f"CUDA call failed: {result[0]}")
     return result[1] if len(result) == 2 else result[1:]
 
@@ -137,9 +127,7 @@ def _host_copy(dst: int, src: int, size: int, *, upload: bool) -> None:
     if is_graph_capturing():
         raise RuntimeError("Host transfers are forbidden during CUDA Graph capture")
     owner = current_stream()
-    with allow_host_comm(
-        reason="Finish DMA before the caller can release host storage"
-    ):
+    with allow_host_comm(reason="Finish DMA before the caller can release host storage"):
         cuda_call(
             cudart.cudaMemcpyAsync,
             dst,
@@ -171,11 +159,7 @@ _gpu_process_locks: dict[str, ExitStack] = {}
 
 def gpu_pci_bus_id(device: str | Device | None = None) -> str:
     """Return the physical PCI bus ID (e.g. '0000:01:00.0') for a CUDA device."""
-    index = (
-        int(cuda_call(cudart.cudaGetDevice))
-        if device is None
-        else _device(device).index
-    )
+    index = int(cuda_call(cudart.cudaGetDevice)) if device is None else _device(device).index
     raw = cuda_call(cudart.cudaDeviceGetPCIBusId, 32, index)
     return raw.split(b"\x00", 1)[0].decode("ascii", errors="replace").strip().lower()
 
@@ -215,11 +199,7 @@ def acquire_gpu_process_lock(device: str | Device | None = None) -> str | None:
     which triggers an NVIDIA R580 + Ada cross-process GPCCLIENT_GCC Xid 31 fault.
     Set ENJADE_ALLOW_MULTI_PROCESS=1 to bypass for driver verification.
     """
-    if os.environ.get("ENJADE_ALLOW_MULTI_PROCESS", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    ):
+    if os.environ.get("ENJADE_ALLOW_MULTI_PROCESS", "").strip().lower() in ("1", "true", "yes"):
         return None
     bus_id = gpu_pci_bus_id(device)
     with _gpu_lock_mutex:
@@ -230,9 +210,7 @@ def acquire_gpu_process_lock(device: str | Device | None = None) -> str | None:
             # older processes and for shared directories across network namespaces.
             try:
                 if sys.platform == "linux":
-                    sock = locks.enter_context(
-                        socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-                    )
+                    sock = locks.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
                     sock.bind(f"\0enjade-gpu-{bus_id}")
                 try:
                     fd = _acquire_file_lock(bus_id)
@@ -242,10 +220,7 @@ def acquire_gpu_process_lock(device: str | Device | None = None) -> str | None:
                 else:
                     locks.callback(os.close, fd)
             except OSError as exc:
-                if (
-                    not isinstance(exc, BlockingIOError)
-                    and exc.errno != errno.EADDRINUSE
-                ):
+                if not isinstance(exc, BlockingIOError) and exc.errno != errno.EADDRINUSE:
                     raise
                 raise RuntimeError(
                     f"GPU {bus_id} is already in use by another EnJade process. "
@@ -284,9 +259,7 @@ class _Allocation:
             ):
                 # Fault in a short working prefix before graph replay. The tail
                 # remains demand-paged even for worst-case contact capacities.
-                self.address = int(
-                    cuda_call(cudart.cudaMallocManaged, max(nbytes, 1), 1)
-                )
+                self.address = int(cuda_call(cudart.cudaMallocManaged, max(nbytes, 1), 1))
                 stream = _active.get()
                 if nbytes and (stream is None or stream.device.index == device.index):
                     location = cudart.cudaMemLocation()
@@ -376,9 +349,7 @@ class Tensor:
     def is_contiguous(self) -> bool:
         return self.numel() == 0 or all(
             size <= 1 or step == expected
-            for size, step, expected in zip(
-                self.shape, self.strides, strides(self.shape)
-            )
+            for size, step, expected in zip(self.shape, self.strides, strides(self.shape))
         )
 
     def _retain_for_capture(self) -> None:
@@ -395,9 +366,9 @@ class Tensor:
         if leading_dim is None:
             leading_dim = self.ndim - 1
         if leading_dim not in self._cute_views:
-            self._cute_views[leading_dim] = cute.runtime.from_dlpack(
-                self
-            ).mark_layout_dynamic(leading_dim=leading_dim)
+            self._cute_views[leading_dim] = cute.runtime.from_dlpack(self).mark_layout_dynamic(
+                leading_dim=leading_dim
+            )
             # BoundLaunch can be constructed before capture and invoked
             # without another call to Tensor.as_cute().
             _bind_storage(self._cute_views[leading_dim], self._allocation)
@@ -426,19 +397,9 @@ class Tensor:
     @cached_property
     def _cute_pointer(self) -> cute.Pointer:
         """Expose the address of this view and keep its allocation alive."""
-        dtype = (
-            cutlass.Boolean
-            if self.dtype == "bool"
-            else cutlass.dtype(self.dtype.capitalize())
-        )
-        space = (
-            cute.AddressSpace.gmem
-            if self.device.kind == "cuda"
-            else cute.AddressSpace.generic
-        )
-        pointer = native_pointer(
-            dtype, self.data_ptr(), space, assumed_align=self.element_size()
-        )
+        dtype = cutlass.Boolean if self.dtype == "bool" else cutlass.dtype(self.dtype.capitalize())
+        space = cute.AddressSpace.gmem if self.device.kind == "cuda" else cute.AddressSpace.generic
+        pointer = native_pointer(dtype, self.data_ptr(), space, assumed_align=self.element_size())
         # CuTe stores the address only. A bound launch may outlive the source view.
         _bind_storage(pointer, self._allocation)
         return pointer
@@ -446,20 +407,13 @@ class Tensor:
     def element_size(self) -> int:
         return np.dtype(self.dtype).itemsize
 
-    def strided_view(
-        self, shape: Sequence[int], steps: Sequence[int], offset: int = 0
-    ) -> Tensor:
-        if (
-            len(shape) != len(steps)
-            or any(x < 0 for x in (*shape, *steps))
-            or offset < 0
-        ):
+    def strided_view(self, shape: Sequence[int], steps: Sequence[int], offset: int = 0) -> Tensor:
+        if len(shape) != len(steps) or any(x < 0 for x in (*shape, *steps)) or offset < 0:
             raise ValueError("Invalid tensor view")
         byte_offset = self._offset + offset * self.element_size()
         last = (
             byte_offset
-            + (sum((n - 1) * step for n, step in zip(shape, steps)) + 1)
-            * self.element_size()
+            + (sum((n - 1) * step for n, step in zip(shape, steps)) + 1) * self.element_size()
         )
         if math.prod(shape) and last > self._allocation.nbytes:
             raise ValueError("Tensor view exceeds storage")
@@ -545,14 +499,10 @@ class Tensor:
         return self.strided_view(tuple(shape), tuple(steps), offset)
 
     def __setitem__(
-        self,
-        key: Index | tuple[Index, ...],
-        value: Tensor | NDArray[np.generic] | Scalar,
+        self, key: Index | tuple[Index, ...], value: Tensor | NDArray[np.generic] | Scalar
     ) -> None:
         target = self[key]
-        target.copy_(value) if isinstance(
-            value, (Tensor, np.ndarray)
-        ) else target.fill_(value)
+        target.copy_(value) if isinstance(value, (Tensor, np.ndarray)) else target.fill_(value)
 
     def select(self, axis: int, index: int) -> Tensor:
         if not -self.ndim <= axis < self.ndim:
@@ -562,9 +512,7 @@ class Tensor:
 
     @property
     def T(self) -> Tensor:
-        return self.strided_view(
-            tuple(reversed(self.shape)), tuple(reversed(self.strides))
-        )
+        return self.strided_view(tuple(reversed(self.shape)), tuple(reversed(self.strides)))
 
     def copy_(self, source: Tensor | ArrayLike) -> Tensor:
         if isinstance(source, Tensor):
@@ -578,10 +526,7 @@ class Tensor:
                     ctypes.memmove(self.data_ptr(), source.data_ptr(), size)
                 elif self.device.kind == "cpu" or source.device.kind == "cpu":
                     _host_copy(
-                        self.data_ptr(),
-                        source.data_ptr(),
-                        size,
-                        upload=source.device.kind == "cpu",
+                        self.data_ptr(), source.data_ptr(), size, upload=source.device.kind == "cpu"
                     )
                 else:
                     cuda_call(
@@ -620,9 +565,7 @@ class Tensor:
                 if self.device.kind == "cpu":
                     ctypes.memmove(self.data_ptr(), values.ctypes.data, values.nbytes)
                 else:
-                    _host_copy(
-                        self.data_ptr(), values.ctypes.data, values.nbytes, upload=True
-                    )
+                    _host_copy(self.data_ptr(), values.ctypes.data, values.nbytes, upload=True)
             else:
                 for i in range(self.shape[0]):
                     self[i].copy_(values[i])
@@ -675,11 +618,7 @@ class Tensor:
             size = self.numel() * self.element_size()
             if size:
                 cuda_call(
-                    cudart.cudaMemsetAsync,
-                    self.data_ptr(),
-                    0,
-                    size,
-                    current_stream().cuda_stream,
+                    cudart.cudaMemsetAsync, self.data_ptr(), 0, size, current_stream().cuda_stream
                 )
             return self
         return self.fill_(0)
@@ -711,9 +650,7 @@ class Tensor:
         if source.device.kind == "cpu":
             ctypes.memmove(values.ctypes.data, source.data_ptr(), values.nbytes)
         else:
-            _host_copy(
-                values.ctypes.data, source.data_ptr(), values.nbytes, upload=False
-            )
+            _host_copy(values.ctypes.data, source.data_ptr(), values.nbytes, upload=False)
         return values
 
     def __dlpack_device__(self):
@@ -739,9 +676,7 @@ class Tensor:
                 and destination != source
                 and not (destination == 1 and source == 0)
             ):
-                event = cuda_call(
-                    cudart.cudaEventCreateWithFlags, cudart.cudaEventDisableTiming
-                )
+                event = cuda_call(cudart.cudaEventCreateWithFlags, cudart.cudaEventDisableTiming)
                 try:
                     cuda_call(cudart.cudaEventRecord, event, source)
                     cuda_call(cudart.cudaStreamWaitEvent, destination, event, 0)
@@ -781,11 +716,7 @@ class _DLDevice(ctypes.Structure):
 
 
 class _DLDataType(ctypes.Structure):
-    _fields_ = [
-        ("code", ctypes.c_uint8),
-        ("bits", ctypes.c_uint8),
-        ("lanes", ctypes.c_uint16),
-    ]
+    _fields_ = [("code", ctypes.c_uint8), ("bits", ctypes.c_uint8), ("lanes", ctypes.c_uint16)]
 
 
 class _DLTensor(ctypes.Structure):
@@ -819,8 +750,7 @@ class _ManagedPointer(Protocol):
 
 @_DLDeleter
 def _dlpack_release(
-    managed: _ManagedPointer,
-    _is_finalizing: Callable[[], bool] = sys.is_finalizing,
+    managed: _ManagedPointer, _is_finalizing: Callable[[], bool] = sys.is_finalizing
 ):
     if _is_finalizing():
         return
@@ -896,16 +826,10 @@ def _dlpack_capsule(value: Tensor) -> object:
 
 
 def empty(
-    shape: Shape,
-    *,
-    dtype: DTypeLike = float32,
-    device: str | Device = "cuda",
-    sparse: bool = False,
+    shape: Shape, *, dtype: DTypeLike = float32, device: str | Device = "cuda", sparse: bool = False
 ) -> Tensor:
     shape = (shape,) if isinstance(shape, (int, np.integer)) else tuple(shape)
-    if any(
-        (type(n) is not int and not isinstance(n, Integral)) or n < 0 for n in shape
-    ):
+    if any((type(n) is not int and not isinstance(n, Integral)) or n < 0 for n in shape):
         raise ValueError("Tensor dimensions must be nonnegative integers")
     target = _device(device)
     shape = tuple(map(int, shape))
@@ -917,30 +841,21 @@ def empty(
 
 
 @overload
-def host_array[T: np.generic](
-    values: Tensor | ArrayLike, dtype: type[T]
-) -> NDArray[T]: ...
+def host_array[T: np.generic](values: Tensor | ArrayLike, dtype: type[T]) -> NDArray[T]: ...
 @overload
 def host_array(
     values: Tensor | ArrayLike, dtype: DTypeLike | None = None
 ) -> NDArray[np.generic]: ...
-def host_array(
-    values: Tensor | ArrayLike, dtype: DTypeLike | None = None
-) -> NDArray[np.generic]:
+def host_array(values: Tensor | ArrayLike, dtype: DTypeLike | None = None) -> NDArray[np.generic]:
     """Read model data on the host, reusing NumPy storage when possible."""
     if isinstance(values, Tensor):
-        with allow_host_comm(
-            reason="Materialize model data for CPU compilation or serialization"
-        ):
+        with allow_host_comm(reason="Materialize model data for CPU compilation or serialization"):
             values = values.numpy()
     return np.asarray(values, dtype=dtype)
 
 
 def tensor(
-    values: Tensor | ArrayLike,
-    *,
-    dtype: DTypeLike | None = None,
-    device: str | Device = "cuda",
+    values: Tensor | ArrayLike, *, dtype: DTypeLike | None = None, device: str | Device = "cuda"
 ) -> Tensor:
     if isinstance(values, Tensor):
         if dtype is not None and str(dtype) != values.dtype:
@@ -951,24 +866,16 @@ def tensor(
 
 
 def full(
-    shape: Shape,
-    value: Scalar,
-    *,
-    dtype: DTypeLike = float32,
-    device: str | Device = "cuda",
+    shape: Shape, value: Scalar, *, dtype: DTypeLike = float32, device: str | Device = "cuda"
 ) -> Tensor:
     return empty(shape, dtype=dtype, device=device).fill_(value)
 
 
-def zeros(
-    shape: Shape, *, dtype: DTypeLike = float32, device: str | Device = "cuda"
-) -> Tensor:
+def zeros(shape: Shape, *, dtype: DTypeLike = float32, device: str | Device = "cuda") -> Tensor:
     return empty(shape, dtype=dtype, device=device).zero_()
 
 
-def ones(
-    shape: Shape, *, dtype: DTypeLike = float32, device: str | Device = "cuda"
-) -> Tensor:
+def ones(shape: Shape, *, dtype: DTypeLike = float32, device: str | Device = "cuda") -> Tensor:
     return empty(shape, dtype=dtype, device=device).fill_(1)
 
 
@@ -1004,9 +911,7 @@ def cat(values: Sequence[Tensor], dim: int = 0) -> Tensor:
     result = empty(shape, dtype=source.dtype, device=source.device)
     offset = 0
     for value in values:
-        result[
-            (slice(None),) * dim + (slice(offset, offset + value.shape[dim]),)
-        ].copy_(value)
+        result[(slice(None),) * dim + (slice(offset, offset + value.shape[dim]),)].copy_(value)
         offset += value.shape[dim]
     return result
 
@@ -1034,18 +939,10 @@ def device_properties(device: Device | None = None):
     return DevicePropertiesData(
         major=_device_attribute(target, attr.cudaDevAttrComputeCapabilityMajor),
         minor=_device_attribute(target, attr.cudaDevAttrComputeCapabilityMinor),
-        max_threads_per_block=_device_attribute(
-            target, attr.cudaDevAttrMaxThreadsPerBlock
-        ),
-        shared_memory_per_block=_device_attribute(
-            target, attr.cudaDevAttrMaxSharedMemoryPerBlock
-        ),
-        multi_processor_count=_device_attribute(
-            target, attr.cudaDevAttrMultiProcessorCount
-        ),
-        max_threads_per_sm=_device_attribute(
-            target, attr.cudaDevAttrMaxThreadsPerMultiProcessor
-        ),
+        max_threads_per_block=_device_attribute(target, attr.cudaDevAttrMaxThreadsPerBlock),
+        shared_memory_per_block=_device_attribute(target, attr.cudaDevAttrMaxSharedMemoryPerBlock),
+        multi_processor_count=_device_attribute(target, attr.cudaDevAttrMultiProcessorCount),
+        max_threads_per_sm=_device_attribute(target, attr.cudaDevAttrMaxThreadsPerMultiProcessor),
         shared_memory_per_sm=_device_attribute(
             target, attr.cudaDevAttrMaxSharedMemoryPerMultiprocessor
         ),
@@ -1059,17 +956,13 @@ _active: ContextVar[Stream | None] = ContextVar("vertex_cuda_stream", default=No
 
 
 class Stream:
-    def __init__(
-        self, target: str | Device = "cuda", handle: int | None = None
-    ) -> None:
+    def __init__(self, target: str | Device = "cuda", handle: int | None = None) -> None:
         self.device = _device(target)
         if self.device.kind != "cuda":
             raise ValueError("CUDA streams require a CUDA device")
         cuda_call(cudart.cudaSetDevice, self.device.index)
         self.driver = (
-            CudaStream.create(self.device.index)
-            if handle is None
-            else CudaStream.from_raw(handle)
+            CudaStream.create(self.device.index) if handle is None else CudaStream.from_raw(handle)
         )
         self.cuda_stream = self.driver.handle
         self.native_handle: NativeStream = cuda.CUstream(self.cuda_stream)
@@ -1089,14 +982,11 @@ class Stream:
                 fence.record(other.driver).wait(self.driver)
 
     def synchronize(self) -> None:
-        with allow_host_comm(
-            reason="Complete the explicitly requested stream synchronization"
-        ):
+        with allow_host_comm(reason="Complete the explicitly requested stream synchronization"):
             self.driver.synchronize()
 
     def __del__(
-        self,
-        _destroy: Callable[[int], tuple[cudart.cudaError_t]] = cudart.cudaStreamDestroy,
+        self, _destroy: Callable[[int], tuple[cudart.cudaError_t]] = cudart.cudaStreamDestroy
     ):
         if getattr(self, "owned", False):
             _destroy(self.cuda_stream)
@@ -1123,9 +1013,7 @@ class BoundLaunch:
 
     def __init__(self, kernel: NativeKernel, *arguments: object):
         self._arguments = arguments  # Own the tensor and pointer descriptors.
-        packed, self._adapters = kernel.generate_execution_args(
-            *arguments, cuda.CUstream(0)
-        )
+        packed, self._adapters = kernel.generate_execution_args(*arguments, cuda.CUstream(0))
         self._fixed = tuple(packed[:-1])
         self._function = kernel
         self._thread = local()
@@ -1208,9 +1096,7 @@ def stream(value: Stream) -> Generator[None]:
 
 def synchronize() -> None:
     if is_graph_capturing():
-        raise RuntimeError(
-            "Device synchronization is forbidden during CUDA Graph capture"
-        )
+        raise RuntimeError("Device synchronization is forbidden during CUDA Graph capture")
     with allow_host_comm(reason="Wait for all streams at the requested device barrier"):
         cuda_call(cudart.cudaDeviceSynchronize)
 
@@ -1221,9 +1107,7 @@ def memory_info():
 
 def is_current_stream_capturing() -> bool:
     status = cuda_call(cudart.cudaStreamIsCapturing, current_stream().cuda_stream)
-    return int(status) != int(
-        cudart.cudaStreamCaptureStatus.cudaStreamCaptureStatusNone
-    )
+    return int(status) != int(cudart.cudaStreamCaptureStatus.cudaStreamCaptureStatusNone)
 
 
 @lru_cache(maxsize=1)
@@ -1233,10 +1117,7 @@ def _graph_library():
     lib = load_runtime()
     lib.vertex_capture_tail.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_void_p)]
     lib.vertex_capture_depend.argtypes = [ctypes.c_int64, ctypes.c_void_p, ctypes.c_int]
-    lib.vertex_conditional_handle.argtypes = [
-        ctypes.c_int64,
-        ctypes.POINTER(ctypes.c_uint64),
-    ]
+    lib.vertex_conditional_handle.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_uint64)]
     lib.vertex_conditional_begin.argtypes = [
         ctypes.c_int,
         ctypes.c_int64,
@@ -1305,9 +1186,7 @@ def _suspend_capture_gc():
 
 # Child streams record conditional bodies only. Each capture owns its idle
 # streams, so sibling bodies can reuse them without joining world execution.
-_capture_streams: ContextVar[list[Stream] | None] = ContextVar(
-    "capture_streams", default=None
-)
+_capture_streams: ContextVar[list[Stream] | None] = ContextVar("capture_streams", default=None)
 
 
 def conditional_stream() -> Stream | None:
@@ -1445,9 +1324,7 @@ def _capture_conditional(
         prepare(handle.value)
     # Slot zero holds the parent node. Remaining slots are SWITCH branch graphs.
     nodes = (ctypes.c_int64 * max(1, kind))()
-    check_graph_result(
-        library.vertex_conditional_begin(kind, parent, child, handle.value, nodes)
-    )
+    check_graph_result(library.vertex_conditional_begin(kind, parent, child, handle.value, nodes))
     success = False
     try:
         with stream(capture_stream):
@@ -1473,24 +1350,18 @@ def conditional(
 
 
 def graph_switch(
-    branch: Stream | None,
-    prepare: Callable[[int], object],
-    calls: Sequence[Callable[[], object]],
+    branch: Stream | None, prepare: Callable[[int], object], calls: Sequence[Callable[[], object]]
 ) -> None:
     """Append a SWITCH. prepare writes one zero-based branch index on the parent stream."""
     count = len(calls)
     if not 2 <= count <= _MAX_SWITCH_BRANCHES:
-        raise ValueError(
-            f"A graph switch requires 2 to {_MAX_SWITCH_BRANCHES} branches"
-        )
+        raise ValueError(f"A graph switch requires 2 to {_MAX_SWITCH_BRANCHES} branches")
     with _capture_conditional(count, branch, prepare) as (_, nodes):
         library = _graph_library()
         for i, call in enumerate(calls):
             if i:
                 check_graph_result(
-                    library.vertex_conditional_next(
-                        current_stream().cuda_stream, nodes[i]
-                    )
+                    library.vertex_conditional_next(current_stream().cuda_stream, nodes[i])
                 )
             call()
 

@@ -1,0 +1,93 @@
+"""Commit the bounded joint and point fractions for one iteration."""
+
+from cutlass.cute import Int32
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, aot_kernel
+from kCuteDSL.core import CuteKernel, GMemRead, GMemReadWrite, GMemWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import CuteStreamLike, CuteTensorLike
+
+from enjade.backend.device.components import StatusFlags
+from enjade.backend.device.spec import DYNAMIC_1D, DYNAMIC_2D, DYNAMIC_3D, ROW_MAJOR, Addressable
+from enjade.core.operators.contact_owner.spec import OwnerSpec
+from enjade.solver.hybrid_dat.joint_commit.components import JointCommit, RunningFlags
+from enjade.solver.hybrid_dat.joint_commit.spec import CommitSpec
+
+
+@aot_kernel("model_joint_block_finish")
+class JointFinishKernel(CuteKernel[CommitSpec]):
+    default_spec = CommitSpec
+
+    aot_name = "model_joint_block_finish"
+
+    def launch_config(self, worlds: int, jobs: int) -> LaunchConfig:
+        assert worlds > 0 and jobs > 0
+        return LaunchConfig(grid=(jobs, worlds, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        Bound: Read("float32", DYNAMIC_2D),
+        Budget: Write("float32", DYNAMIC_2D),
+        JointNext: Read("float32", DYNAMIC_2D),
+        JointPrevious: ReadWrite("float32", DYNAMIC_2D),
+        Raw: Read("float32", DYNAMIC_3D),
+        Rows: Read("int32", DYNAMIC_1D),
+        Scale: Read("float32", DYNAMIC_3D),
+        Soft: Read("float32", DYNAMIC_3D),
+        SoftId: Read("int32", DYNAMIC_3D),
+        Work: ReadWrite("int32", DYNAMIC_2D),
+        candidates_I: Read("int32", DYNAMIC_2D),
+        integration_factors: Write("float32", DYNAMIC_2D),
+        integration_scalars: Read("float32", DYNAMIC_2D),
+        integration_status: ReadWrite("int32", DYNAMIC_2D, addressable=True),
+        iteration_Caps: Read("float32", DYNAMIC_2D),
+        running: Read("int32", DYNAMIC_1D),
+        next_running: ReadWrite("int32", DYNAMIC_1D, addressable=True),
+        accepted_soft: ReadWrite("float32", DYNAMIC_2D),
+        factors: Read("float32", DYNAMIC_2D),
+        nq: Int32,
+        jobs: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        worlds = cute.size(Raw, mode=[0])
+        soft_count = cute.size(accepted_soft, mode=[1])
+        flags = StatusFlags(
+            OwnerSpec(), integration_status.iterator, cutlass.Int64(integration_status.stride[0])
+        )
+        next_flags = RunningFlags(
+            self.spec,
+            views.next_running,
+            next_running.iterator,
+            cutlass.Int64(next_running.stride[0]),
+        )
+        commit = JointCommit(
+            self.spec,
+            views.Bound,
+            views.Budget,
+            views.JointNext,
+            views.JointPrevious,
+            views.Raw,
+            views.Rows,
+            views.Scale,
+            views.Soft,
+            views.SoftId,
+            views.Work,
+            views.candidates_I,
+            views.integration_factors,
+            views.integration_scalars,
+            views.integration_status,
+            views.iteration_Caps,
+            views.running,
+            views.accepted_soft,
+            views.factors,
+            next_flags,
+            flags,
+            soft_count,
+        )
+        self.kernel(commit, nq, jobs).launch(
+            grid=(jobs, worlds, 1), block=(128, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def kernel(self, commit: JointCommit, nq: Int32, jobs: Int32) -> None:
+        commit.apply(nq, jobs)

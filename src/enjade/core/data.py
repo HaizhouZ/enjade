@@ -14,9 +14,7 @@ StateTensor = TypeVar("StateTensor", Tensor, cute.Tensor)
 
 
 @dataclass
-class MPMGridData[StateTensor: (Tensor, cute.Tensor)](
-    StateRecord, lifetime=Lifetime.SOLVER
-):
+class MPMGridData[StateTensor: (Tensor, cute.Tensor)](StateRecord, lifetime=Lifetime.SOLVER):
     grid_ids: StateTensor
     grid_map: StateTensor
     mapped: StateTensor
@@ -83,9 +81,7 @@ class AssemblyData[StateTensor: (Tensor, cute.Tensor)](
 
 
 @dataclass
-class PcgWorkspaceData[StateTensor: (Tensor, cute.Tensor)](
-    StateRecord, lifetime=Lifetime.SOLVER
-):
+class PcgWorkspaceData[StateTensor: (Tensor, cute.Tensor)](StateRecord, lifetime=Lifetime.SOLVER):
     exchange: StateTensor
     work: StateTensor
     residual: StateTensor
@@ -103,9 +99,7 @@ class MatrixFreeWorkspace[StateTensor: (Tensor, cute.Tensor)](
 
 
 @dataclass(eq=False)
-class DualStateData[StateTensor: (Tensor, cute.Tensor)](
-    StateRecord, lifetime=Lifetime.SOLVER
-):
+class DualStateData[StateTensor: (Tensor, cute.Tensor)](StateRecord, lifetime=Lifetime.SOLVER):
     trial: StateTensor = field(init=False)
     anchor: StateTensor = field(init=False)
     target: StateTensor = field(init=False)

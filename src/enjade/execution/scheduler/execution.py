@@ -93,9 +93,7 @@ def _counter_views(row: gpu.Tensor):
         field, offset = definition[:2]
         assert field.subdtype is not None
         dtype, shape = field.subdtype
-        fields[name] = (
-            row[offset : offset + field.itemsize].view(dtype.name).view(shape)
-        )
+        fields[name] = row[offset : offset + field.itemsize].view(dtype.name).view(shape)
     return fields
 
 
@@ -221,12 +219,8 @@ class Execution(BindingOwner):
     def validate_bindings(self) -> None:
         if len(self.frames) != len(self.worlds) or not all(map(callable, self.frames)):
             raise RuntimeError("Missing world frame schedule")
-        if tuple(self.settings) != self.worlds or len(self.counters) != len(
-            self.worlds
-        ):
-            raise RuntimeError(
-                "Execution settings and counters must follow world order"
-            )
+        if tuple(self.settings) != self.worlds or len(self.counters) != len(self.worlds):
+            raise RuntimeError("Execution settings and counters must follow world order")
 
     def __init__(
         self,
@@ -249,14 +243,10 @@ class Execution(BindingOwner):
         self.stats: dict[object, dict[str, gpu.Tensor]] = {}
         self.mpm: dict[object, dict[str, object]] = {}
         self.dt = simulation.dt
-        self.width = (
-            len(self.worlds) if simulation.batch_execution == "concurrent" else 1
-        )
+        self.width = len(self.worlds) if simulation.batch_execution == "concurrent" else 1
         budget = MeshBudget.device(gpu.device_properties(), self.width)
         connections = os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "")
-        queues = (
-            int(connections) if connections.isdecimal() and len(connections) <= 2 else 8
-        )
+        queues = int(connections) if connections.isdecimal() and len(connections) <= 2 else 8
         self.capture_span = budget.capture_span(queues if 1 <= queues <= 32 else 8)
         for index, w in enumerate(self.worlds):
             if previous is not None and index != edited and w in previous.settings:
@@ -330,10 +320,7 @@ class Execution(BindingOwner):
                     max(
                         float(np.abs(body.points).sum(1).max(initial=0)),
                         max(
-                            (
-                                float(s.radius_from_body_origin())
-                                for s in body.primitives
-                            ),
+                            (float(s.radius_from_body_origin()) for s in body.primitives),
                             default=0.0,
                         ),
                     )
@@ -344,11 +331,7 @@ class Execution(BindingOwner):
                 w.mesh_budget, record, options.outer_speed * self.dt, radius
             )
 
-    def bind_frames(
-        self,
-        simulation: ExecutionSession,
-        edited: int | None = None,
-    ) -> None:
+    def bind_frames(self, simulation: ExecutionSession, edited: int | None = None) -> None:
         from weakref import proxy
 
         from enjade.execution.scheduler.materials import advance_frame
@@ -361,8 +344,7 @@ class Execution(BindingOwner):
             return partial(advance_frame, sim, w, solver)
 
         self.frames = tuple(
-            frame(i, w, self.solvers[i] if w.has_solid else None)
-            for i, w in enumerate(self.worlds)
+            frame(i, w, self.solvers[i] if w.has_solid else None) for i, w in enumerate(self.worlds)
         )
         self.validate_bindings()
 
@@ -383,11 +365,7 @@ class Execution(BindingOwner):
         with allow_host_comm(
             reason="Collect per-world scheduler counters for the execution report"
         ):
-            snapshot = (
-                self.counters.numpy().view(_COUNTERS).reshape(-1)
-                if self.stats
-                else None
-            )
+            snapshot = self.counters.numpy().view(_COUNTERS).reshape(-1) if self.stats else None
         for index, w in enumerate(self.worlds):
             options = self.settings[w]
             assert w.mesh_budget is not None
@@ -399,9 +377,7 @@ class Execution(BindingOwner):
             if w.has_solid:
                 solver = self.solvers[index]
                 pcg = solver.pcg
-                info["contact_models"] = {
-                    c.value: c.dat for c in sorted(w.contact_models)
-                }
+                info["contact_models"] = {c.value: c.dat for c in sorted(w.contact_models)}
                 info["pcg"] = {
                     "workers": pcg.blocks,
                     "resident": True,
@@ -444,10 +420,7 @@ class Execution(BindingOwner):
                     reason="Collect per-world scheduler counters for the execution report"
                 ):
                     info["cache"] = snapshot[index]["cache"][0, :2].tolist()
-            for key, enabled in (
-                ("inner", options.inner_rtol),
-                ("outer", options.outer_speed),
-            ):
+            for key, enabled in (("inner", options.inner_rtol), ("outer", options.outer_speed)):
                 if enabled and w.has_solid:
                     assert snapshot is not None
                     with allow_host_comm(
@@ -468,9 +441,7 @@ class Execution(BindingOwner):
 
 
 class OuterExit:
-    def __init__(
-        self, budget: MeshBudget, stats: gpu.Tensor, eps: float, radius: float
-    ):
+    def __init__(self, budget: MeshBudget, stats: gpu.Tensor, eps: float, radius: float):
         self.stats, self.eps, self.radius = stats, eps, radius
         self.count = gpu.zeros(2, dtype=gpu.int32)
         self.maxima = gpu.empty(min(256, budget.share), dtype=gpu.float32)

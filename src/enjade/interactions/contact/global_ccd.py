@@ -57,11 +57,7 @@ def bind_sweeps(
     from enjade.backend.aot.dispatch import artifact_directory, contact_kernels
 
     arrays = (ints, queue, sizes, scalars, pos, delta, alpha)
-    if (
-        not all(t.is_contiguous() for t in arrays)
-        or sizes.shape[1] != 2
-        or queue.shape[2] != 2
-    ):
+    if not all(t.is_contiguous() for t in arrays) or sizes.shape[1] != 2 or queue.shape[2] != 2:
         raise ValueError("Unexpected ACCD storage layout")
     data = MeshInput(
         *(t.data_ptr() for t in arrays),
@@ -80,11 +76,7 @@ def bind_sweeps(
     )
     native = accd_entry((artifact_directory() / "libuipc_accd.so").resolve())
     kernels = contact_kernels().global_ccd_ops.kernel
-    start = (
-        gpu.BoundLaunch(kernels.begin, counters.as_cute(1))
-        if counters.shape[1]
-        else None
-    )
+    start = gpu.BoundLaunch(kernels.begin, counters.as_cute(1)) if counters.shape[1] else None
     tensors = (ints, scalars, pos, delta, planes, alpha, factors, bodies, counters)
     finish = gpu.BoundLaunch(kernels.sweep, *(t.as_cute() for t in tensors))
 
@@ -151,9 +143,7 @@ def bind(
         publish += [body.states[phase.value], *body.anchor_calls]
 
     def report() -> DATReport:
-        with allow_host_comm(
-            reason="Return CCD stats requested at a host report boundary"
-        ):
+        with allow_host_comm(reason="Return CCD stats requested at a host report boundary"):
             rows = (
                 counters.numpy(expected=np.int64)
                 if record_stats
@@ -165,17 +155,10 @@ def bind(
             "accd_eta": 0.001,
             "accd_max_iter": 1000,
             "counts": [
-                dict(
-                    zip(
-                        ("calls", "zero", "shortened", "vt", "ee", "plane"),
-                        map(int, row[:6]),
-                    )
-                )
+                dict(zip(("calls", "zero", "shortened", "vt", "ee", "plane"), map(int, row[:6])))
                 for row in rows
             ],
-            "toi_and_reduce_us": [
-                float(row[7]) / max(1, int(row[0])) / 1000 for row in rows
-            ],
+            "toi_and_reduce_us": [float(row[7]) / max(1, int(row[0])) / 1000 for row in rows],
         }
 
     return accept, report

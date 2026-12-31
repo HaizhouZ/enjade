@@ -62,9 +62,7 @@ class CarrierAtomics[S: KernelSpec](KernelComponent[S]):
         )
 
     @cute.jit
-    def min_support(
-        self, world: int | Integer, index: int | Integer, token: Uint64
-    ) -> None:
+    def min_support(self, world: int | Integer, index: int | Integer, token: Uint64) -> None:
         pointer = cute.recast_ptr(
             self._geometry
             + world * self._geometry_world_stride

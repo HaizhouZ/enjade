@@ -28,12 +28,8 @@ if TYPE_CHECKING:
     class _Shapes(Protocol):
         def box(self, *, extents: np.ndarray) -> Trimesh: ...
         def icosphere(self, *, subdivisions: int, radius: float) -> Trimesh: ...
-        def cylinder(
-            self, *, radius: float, height: float, sections: int
-        ) -> Trimesh: ...
-        def capsule(
-            self, *, radius: float, height: float, count: list[int]
-        ) -> Trimesh: ...
+        def cylinder(self, *, radius: float, height: float, sections: int) -> Trimesh: ...
+        def capsule(self, *, radius: float, height: float, count: list[int]) -> Trimesh: ...
 
     class _Transforms(Protocol):
         def quaternion_from_matrix(self, matrix: np.ndarray, /) -> np.ndarray: ...
@@ -54,9 +50,7 @@ if TYPE_CHECKING:
         def transformations(self) -> _Transforms: ...
         @property
         def creation(self) -> _Shapes: ...
-        def load_mesh(
-            self, filename: Path, /, *, force: str, process: bool
-        ) -> Trimesh: ...
+        def load_mesh(self, filename: Path, /, *, force: str, process: bool) -> Trimesh: ...
 
     class _MeshOps(Protocol):
         def concatenate(self, meshes: list[Trimesh], /) -> object: ...
@@ -103,10 +97,7 @@ def positive[T: (float, np.ndarray)](value: T) -> T:
 
 
 def link_inertia(
-    mass: float,
-    inertia_matrix: np.ndarray,
-    origin: np.ndarray | None,
-    transform: np.ndarray,
+    mass: float, inertia_matrix: np.ndarray, origin: np.ndarray | None, transform: np.ndarray
 ) -> tuple[float, np.ndarray, np.ndarray]:
     local = np.eye(4) if origin is None else origin
     Ti = transform @ local
@@ -166,16 +157,8 @@ def load_mjcf(
 
     link_map: dict[str, SimpleNamespace] = {}
     geom_ids: dict[str, list[int]] = {}
-    if (
-        bodies
-        and bodies[0].joints
-        and getattr(bodies[0].parent, "name", "world") == "world"
-    ):
-        link_map["world"] = SimpleNamespace(
-            name="world",
-            inertial=None,
-            collisions=[],
-        )
+    if bodies and bodies[0].joints and getattr(bodies[0].parent, "name", "world") == "world":
+        link_map["world"] = SimpleNamespace(name="world", inertial=None, collisions=[])
 
     # MJCF names are optional. Never key the tree by an empty string.
     names = {b.name for b in spec.bodies if b.name}
@@ -205,17 +188,13 @@ def load_mjcf(
             kind = mujoco.mjtGeom(model.geom_type[gid]).name
             origin = transform(model.geom_pos[gid], model.geom_quat[gid])
             size = model.geom_size[gid]
-            geo = SimpleNamespace(
-                box=None, sphere=None, cylinder=None, capsule=None, mesh=None
-            )
+            geo = SimpleNamespace(box=None, sphere=None, cylinder=None, capsule=None, mesh=None)
             if kind == "mjGEOM_BOX":
                 geo.box = SimpleNamespace(size=2 * size)
             elif kind == "mjGEOM_SPHERE":
                 geo.sphere = SimpleNamespace(radius=float(size[0]))
             elif kind in ("mjGEOM_CYLINDER", "mjGEOM_CAPSULE"):
-                shape = SimpleNamespace(
-                    radius=float(size[0]), length=2 * float(size[1])
-                )
+                shape = SimpleNamespace(radius=float(size[0]), length=2 * float(size[1]))
                 setattr(geo, kind.removeprefix("mjGEOM_").lower(), shape)
             elif kind == "mjGEOM_MESH":
                 mid = int(model.geom_dataid[gid])
@@ -232,13 +211,9 @@ def load_mjcf(
             collisions.append(SimpleNamespace(geometry=geo, origin=origin))
         name = body.name or unique(f"body_{bid}", names)
         geom_ids[name] = [
-            g.id
-            for g in body.geoms
-            if model.geom_contype[g.id] or model.geom_conaffinity[g.id]
+            g.id for g in body.geoms if model.geom_contype[g.id] or model.geom_conaffinity[g.id]
         ]
-        link_map[name] = SimpleNamespace(
-            name=name, inertial=inertial, collisions=collisions
-        )
+        link_map[name] = SimpleNamespace(name=name, inertial=inertial, collisions=collisions)
         if body is not bodies[0] or body.joints:
             if len(body.joints) > 1:
                 raise ValueError("MJCF requires at most one joint per body")
@@ -256,9 +231,7 @@ def load_mjcf(
                 mimic=None,
             )
             if joint is not None:
-                kind = {"mjJNT_HINGE": "revolute", "mjJNT_SLIDE": "prismatic"}.get(
-                    joint.type.name
-                )
+                kind = {"mjJNT_HINGE": "revolute", "mjJNT_SLIDE": "prismatic"}.get(joint.type.name)
                 if kind is None:
                     raise NotImplementedError(
                         "MJCF free/ball joints are not supported by EnJade load_mjcf"
@@ -267,9 +240,7 @@ def load_mjcf(
                 node.type = kind
                 node.axis, node.anchor = model.jnt_axis[jid], model.jnt_pos[jid]
                 node.reference = float(model.qpos0[int(model.jnt_qposadr[jid])])
-                node.dynamics.damping = float(
-                    model.dof_damping[int(model.jnt_dofadr[jid])]
-                )
+                node.dynamics.damping = float(model.dof_damping[int(model.jnt_dofadr[jid])])
             joints.append(node)
         for child in body.bodies:
             build_link(child, name)
@@ -298,9 +269,7 @@ def load_mjcf(
         _root=root,
     )
     if model.npair:
-        raise ValueError(
-            "Explicit MJCF contact pairs cannot be represented by body filters"
-        )
+        raise ValueError("Explicit MJCF contact pairs cannot be represented by body filters")
     if self_collision:
         # Fixed links may merge. Only a uniform geom-pair decision is representable.
         groups: list[list[int]] = [[] for _ in robot.bodies]
@@ -308,9 +277,7 @@ def load_mjcf(
             index = robot.body_ids[name]
             if index >= 0:
                 groups[index].extend(ids)
-        with allow_host_comm(
-            reason="Convert MJCF exclusion IDs to a host set during scene import"
-        ):
+        with allow_host_comm(reason="Convert MJCF exclusion IDs to a host set during scene import"):
             exclusions = {int(value) for value in model.exclude_signature}
 
         def enabled(i: int, j: int) -> bool:
@@ -324,9 +291,7 @@ def load_mjcf(
         for a, b in combinations(range(len(groups)), 2):
             decisions = {enabled(i, j) for i in groups[a] for j in groups[b]}
             if len(decisions) > 1:
-                raise ValueError(
-                    "Mixed MJCF geom masks cannot be represented by a body pair"
-                )
+                raise ValueError("Mixed MJCF geom masks cannot be represented by a body pair")
             if decisions == {False}:
                 disabled.append((a, b))
         robot.excluded_pairs = tuple(disabled)
@@ -337,15 +302,11 @@ def _trimesh() -> _MeshIO:
     try:
         import trimesh
     except ModuleNotFoundError as exc:
-        raise ImportError(
-            "Install EnJade with the [robot] extra to load robot geometry."
-        ) from exc
+        raise ImportError("Install EnJade with the [robot] extra to load robot geometry.") from exc
     return trimesh
 
 
-def _transform_mesh(
-    mesh: _MeshEdit, transform: np.ndarray, scale: ArrayLike | None
-) -> None:
+def _transform_mesh(mesh: _MeshEdit, transform: np.ndarray, scale: ArrayLike | None) -> None:
     if scale is not None:
         mesh.apply_scale(scale)
     mesh.apply_transform(transform)
@@ -375,9 +336,7 @@ def load_urdf(
         try:
             from yourdfpy import URDF
         except ModuleNotFoundError as exc:
-            raise ImportError(
-                "Install EnJade with the [robot] extra to load URDF files."
-            ) from exc
+            raise ImportError("Install EnJade with the [robot] extra to load URDF files.") from exc
 
         from xml.etree import ElementTree
 
@@ -403,9 +362,7 @@ def load_urdf(
         y = np.cross(z, x)
         return np.column_stack([x, y, z])
 
-    def joint_motion(
-        kind: JointKind, axis: np.ndarray, anchor: np.ndarray, q: float
-    ) -> np.ndarray:
+    def joint_motion(kind: JointKind, axis: np.ndarray, anchor: np.ndarray, q: float) -> np.ndarray:
         if kind == JointKind.REVOLUTE:
             return trimesh.transformations.rotation_matrix(q, axis, point=anchor)
         motion = np.eye(4)
@@ -420,9 +377,7 @@ def load_urdf(
     specs: dict[str, JointSpecData] = {}
     children: dict[str, list[str]] = {name: [] for name in links}
     incoming: set[str] = set()
-    coordinates: Mapping[str, float] = (
-        joint_positions if joint_positions is not None else {}
-    )
+    coordinates: Mapping[str, float] = joint_positions if joint_positions is not None else {}
     for node in root.joints:
         name = node.name
         if name in specs:
@@ -430,11 +385,7 @@ def load_urdf(
         reference = getattr(node, "reference", 0.0)
         coordinate = float(coordinates.get(name, reference))
         try:
-            kind = (
-                JointKind.REVOLUTE
-                if node.type == "continuous"
-                else JointKind(node.type)
-            )
+            kind = JointKind.REVOLUTE if node.type == "continuous" else JointKind(node.type)
         except ValueError as exc:
             raise ValueError("Unsupported/duplicate URDF joint") from exc
         if kind not in (JointKind.FIXED, JointKind.REVOLUTE, JointKind.PRISMATIC):
@@ -449,17 +400,9 @@ def load_urdf(
         if not np.isfinite(coordinate) or (kind == JointKind.FIXED and coordinate != 0):
             raise ValueError("Invalid initial joint coordinate")
         dynamics = node.dynamics
-        if (
-            dynamics is not None
-            and dynamics.friction is not None
-            and float(dynamics.friction) != 0
-        ):
+        if dynamics is not None and dynamics.friction is not None and float(dynamics.friction) != 0:
             raise ValueError("URDF dry joint friction is not implemented")
-        damping = (
-            0.0
-            if dynamics is None or dynamics.damping is None
-            else float(dynamics.damping)
-        )
+        damping = 0.0 if dynamics is None or dynamics.damping is None else float(dynamics.damping)
         origin = np.eye(4) if node.origin is None else node.origin
         anchor = getattr(node, "anchor", np.zeros(3))
         if reference:
@@ -471,11 +414,7 @@ def load_urdf(
         joint = JointSpecData(
             node.parent, node.child, kind, axis, origin, coordinate, damping, anchor
         )
-        if (
-            joint.parent not in links
-            or joint.child not in links
-            or joint.child in incoming
-        ):
+        if joint.parent not in links or joint.child not in links or joint.child in incoming:
             raise ValueError(
                 f"URDF must be a tree of known links: parent={joint.parent!r} "
                 f"child={joint.child!r} known={sorted(links)!r} incoming={sorted(incoming)!r}"
@@ -535,9 +474,7 @@ def load_urdf(
                 if inertia.mass is None or inertia.inertia is None:
                     raise ValueError("Invalid link inertia")
                 inertials.append(
-                    link_inertia(
-                        float(inertia.mass), inertia.inertia, inertia.origin, Tlink
-                    )
+                    link_inertia(float(inertia.mass), inertia.inertia, inertia.origin, Tlink)
                 )
             for collision in node.collisions:
                 g = collision.geometry
@@ -569,9 +506,7 @@ def load_urdf(
                         if analytic:
                             primitive = Primitive.sphere(radius)
                         else:
-                            mesh = trimesh.creation.icosphere(
-                                subdivisions=2, radius=radius
-                            )
+                            mesh = trimesh.creation.icosphere(subdivisions=2, radius=radius)
                     else:
                         assert g.cylinder is not None
                         height = positive(float(g.cylinder.length))
@@ -592,9 +527,7 @@ def load_urdf(
                         primitive = Primitive.capsule(radius, length * 0.5)
                 elif isinstance(g.mesh, SimpleNamespace) and _root is not None:
                     mesh = trimesh.Trimesh(
-                        vertices=g.mesh.vertices.copy(),
-                        faces=g.mesh.faces.copy(),
-                        process=False,
+                        vertices=g.mesh.vertices.copy(), faces=g.mesh.faces.copy(), process=False
                     )
                 elif g.mesh is not None:
                     filename = g.mesh.filename
@@ -609,25 +542,18 @@ def load_urdf(
                         filename = path.parent / filename
                     mesh = trimesh.load_mesh(filename, force="mesh", process=True)
                     scale = g.mesh.scale if g.mesh.scale is not None else [1, 1, 1]
-                    if (
-                        np.asarray(scale).shape != (3,)
-                        or not np.isfinite(np.asarray(scale)).all()
-                    ):
+                    if np.asarray(scale).shape != (3,) or not np.isfinite(np.asarray(scale)).all():
                         raise ValueError("Invalid URDF mesh scale")
                 else:
                     raise ValueError("Invalid collision geometry")
                 local = np.eye(4) if collision.origin is None else collision.origin
                 transform = Tlink @ local
                 if primitive is not None:
-                    primitives.append(
-                        primitive.transformed(transform[:3, :3], transform[:3, 3])
-                    )
+                    primitives.append(primitive.transformed(transform[:3, :3], transform[:3, 3]))
                     continue
                 assert mesh is not None
                 if analytic:
-                    collision_faces.extend(
-                        range(face_offset, face_offset + len(mesh.faces))
-                    )
+                    collision_faces.extend(range(face_offset, face_offset + len(mesh.faces)))
                 face_offset += len(mesh.faces)
                 _transform_mesh(mesh, transform, scale)
                 meshes.append(mesh)
@@ -639,9 +565,7 @@ def load_urdf(
         mass = sum(row[0] for row in inertials)
         if mass <= 0:
             if not static:
-                raise ValueError(
-                    f"Moving cluster {leader} needs positive inertial mass"
-                )
+                raise ValueError(f"Moving cluster {leader} needs positive inertial mass")
                 # A static body's inertia is unused; keep a valid storage placeholder.
             mass = 1.0
             center = transforms[leader][:3, 3]
@@ -651,16 +575,12 @@ def load_urdf(
             Iworld = np.zeros((3, 3))
             for m, p, inertia_matrix in inertials:
                 r = p - center
-                Iworld += inertia_matrix + m * (
-                    np.dot(r, r) * np.eye(3) - np.outer(r, r)
-                )
+                Iworld += inertia_matrix + m * (np.dot(r, r) * np.eye(3) - np.outer(r, r))
         R = transforms[leader][:3, :3]
         if meshes:
             merged = trimesh.util.concatenate(meshes)
             if not isinstance(merged, trimesh.Trimesh):
-                raise ValueError(
-                    "Expected a triangle mesh after merging collision shapes"
-                )
+                raise ValueError("Expected a triangle mesh after merging collision shapes")
             # Weld coincident vertices using trimesh's mesh precision.
             merged.merge_vertices()
             points = (np.asarray(merged.vertices) - center) @ R
@@ -692,9 +612,7 @@ def load_urdf(
             body_ids[name] = bi
             frame = transforms[name]
             local = R.T @ (frame[:3, 3] - center)
-            link_frames[name] = tuple(
-                map(float, np.r_[local, quat(R.T @ frame[:3, :3])])
-            )
+            link_frames[name] = tuple(map(float, np.r_[local, quat(R.T @ frame[:3, :3])]))
     joints: list[JointModel] = []
     joint_ids: dict[str, int] = {}
     for name, s in specs.items():
@@ -707,17 +625,12 @@ def load_urdf(
             frame[:3, 3] += frame[:3, :3] @ s.anchor
         U = align(s.axis)
         frames: list[tuple[np.ndarray, np.ndarray]] = []
-        for link, bi, world in (
-            (s.parent, parent, origin_world),
-            (s.child, child, child_world),
-        ):
+        for link, bi, world in ((s.parent, parent, origin_world), (s.child, child, child_world)):
             if bi < 0:
                 basis, t = np.eye(3), np.zeros(3)
             else:
                 basis, t = transforms[clusters[link]][:3, :3], body_t[bi]
-            frames.append(
-                (basis.T @ (world[:3, 3] - t), quat(basis.T @ world[:3, :3] @ U))
-            )
+            frames.append((basis.T @ (world[:3, 3] - t), quat(basis.T @ world[:3, :3] @ U)))
         joint_ids[name] = len(joints)
         joints.append(
             JointModel(

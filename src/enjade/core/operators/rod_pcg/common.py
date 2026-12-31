@@ -2,13 +2,7 @@
 
 from cutlass.base_dsl.typing import Constexpr
 from cutlass.cute import Float, Integer, Numeric
-from kCuteDSL.core import (
-    GMemRead,
-    GMemReadWrite,
-    GMemWrite,
-    SMemReadView,
-    common_kernel,
-)
+from kCuteDSL.core import GMemRead, GMemReadWrite, GMemWrite, SMemReadView, common_kernel
 from kCuteDSL.dsl import cute, cutlass
 from kCuteDSL.types import F32, F64, I32, CuteTensorLike
 
@@ -182,10 +176,7 @@ def publish_chain(
 @common_kernel
 @cute.jit
 def _apply_row(
-    a: ResidentState,
-    b: SMemReadView[F32 | F64],
-    tid: int | Integer,
-    level: int | Integer,
+    a: ResidentState, b: SMemReadView[F32 | F64], tid: int | Integer, level: int | Integer
 ) -> Numeric:
     assert a.work is not None
     result = (cutlass.Float64 if a.spec.precision == 64 else cutlass.Float32)(0)
@@ -205,10 +196,7 @@ def apply_short(
     first = cute.make_tensor(b.iterator, cute.make_layout((768,)))
     second = cute.make_tensor(b.iterator + 768, cute.make_layout((768,)))
     thread = cute.arch.thread_idx()[0]
-    with (
-        RodScratchWorkspace(a.spec, first) as left,
-        RodScratchWorkspace(a.spec, second) as right,
-    ):
+    with RodScratchWorkspace(a.spec, first) as left, RodScratchWorkspace(a.spec, second) as right:
         with left.produce_stage() as dst:
             for tid in cutlass.range(thread, 6 * a.sections, 128):
                 base = 3 * (a.layout.load(0) + tid // 6 * a.k)
@@ -233,13 +221,9 @@ def apply_short(
                         y = view.load(tid)
                         for k in cutlass.range_constexpr(6):
                             if i >= stride:
-                                y -= a.work.load(row + k) * view.load(
-                                    6 * (i - stride) + k
-                                )
+                                y -= a.work.load(row + k) * view.load(6 * (i - stride) + k)
                             if i + stride < a.sections:
-                                y -= a.work.load(row + 6 + k) * view.load(
-                                    6 * (i + stride) + k
-                                )
+                                y -= a.work.load(row + 6 + k) * view.load(6 * (i + stride) + k)
                         dst.store(y, tid)
             if active:
                 cute.arch.sync_threads()
@@ -290,9 +274,7 @@ def lift(a: ResidentState, final: Constexpr[bool]) -> None:
             arm = 3 * (i * a.k + j)
             for k in cutlass.range_constexpr(3):
                 u, v = ((k + 1) % 3, (k + 2) % 3)
-                dw = dx[3 + u] * a.lever.load(arm + v) - dx[3 + v] * a.lever.load(
-                    arm + u
-                )
+                dw = dx[3 + u] * a.lever.load(arm + v) - dx[3 + v] * a.lever.load(arm + u)
                 vector.store(cutlass.Float32(dx[k] + dw), base + 3 * j + k)
 
 
@@ -329,23 +311,16 @@ def pull(a: ResidentState, step: int | Integer) -> None:
             f = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float64)
             for k in cutlass.range_constexpr(3):
                 pos = base + 3 * j + k
-                f[k] = (
-                    cutlass.Float64(a.ap.load(pos))
-                    - cutlass.Float64(a.p.load(pos)) * mass
-                )
+                f[k] = cutlass.Float64(a.ap.load(pos)) - cutlass.Float64(a.p.load(pos)) * mass
                 if j < 2:
-                    a.p.store(
-                        cutlass.Float32(a.matrix.load(row + 115 + 3 * j + k)), pos
-                    )
+                    a.p.store(cutlass.Float32(a.matrix.load(row + 115 + 3 * j + k)), pos)
                 else:
                     a.p.store(0.0, pos)
                     a.ap.store(0.0, pos)
             for k in cutlass.range_constexpr(3):
                 u, v = ((k + 1) % 3, (k + 2) % 3)
                 load[k] += f[k]
-                load[3 + k] += (
-                    a.lever.load(arm + u) * f[v] - a.lever.load(arm + v) * f[u]
-                )
+                load[3 + k] += a.lever.load(arm + u) * f[v] - a.lever.load(arm + v) * f[u]
         cute.arch.sync_warp()
         for j in cutlass.range_constexpr(6):
             value = cutlass.Float64(0)

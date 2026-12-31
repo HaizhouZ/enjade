@@ -144,9 +144,7 @@ class SolverComparison:
 
     global_ccd: bool = False
     analytic_scalar_final: bool = False
-    hybrid_joint_solver: Literal["maximal_jacobi", "primal_simplex_jacobi"] = (
-        "maximal_jacobi"
-    )
+    hybrid_joint_solver: Literal["maximal_jacobi", "primal_simplex_jacobi"] = "maximal_jacobi"
 
     analytic_motion_bounds: bool = False
 
@@ -178,9 +176,12 @@ class SolverComparison:
             raise ValueError("Select one geometric acceptance method")
         if type(self.hybrid_final_ubt) is not bool:
             raise ValueError("hybrid_final_ubt must be a boolean")
-        if type(
-            self.hybrid_ubt_jacobi_sweeps
-        ) is not int or self.hybrid_ubt_jacobi_sweeps not in (0, 1, 2, 4):
+        if type(self.hybrid_ubt_jacobi_sweeps) is not int or self.hybrid_ubt_jacobi_sweeps not in (
+            0,
+            1,
+            2,
+            4,
+        ):
             raise ValueError("Experimental UBT accepts 1, 2 or 4 Jacobi sweeps")
         if (self.hybrid_ubt_jacobi_sweeps or self.hybrid_final_ubt) and not hybrid:
             raise ValueError("Explicit UBT requires hybrid DAT")
@@ -326,9 +327,7 @@ class SolverSettings(_SettingsBinding):
         if type(self.pcg_neighbors) is not int or self.pcg_neighbors not in (6, 9):
             raise ValueError("pcg_neighbors must be 6 or 9")
         if not self.pcg_radius and self.pcg_neighbors != 6:
-            raise ValueError(
-                "Set a positive pcg_radius to enable the wider sparse inverse"
-            )
+            raise ValueError("Set a positive pcg_radius to enable the wider sparse inverse")
         if self.pcg_radius and self.coarse_modes:
             raise ValueError("Multihop cannot be combined with coarse correction")
         if not matches(self.comparison, SolverComparison):
@@ -366,10 +365,7 @@ class SolverSettings(_SettingsBinding):
             raise ValueError("cloth_final_lp must be scalar or component")
         if self.hybrid_dat_coordinates not in (None, "auto", "unit", "mm"):
             raise ValueError("hybrid_dat_coordinates must be auto, unit, mm or None")
-        if (
-            self.hybrid_dat_coordinates in ("unit", "mm")
-            and self.affine_bodies != self.joint_dat
-        ):
+        if self.hybrid_dat_coordinates in ("unit", "mm") and self.affine_bodies != self.joint_dat:
             raise ValueError(
                 "Hybrid DAT requires affine_bodies and joint_dat to be enabled together"
             )
@@ -385,14 +381,10 @@ class SolverSettings(_SettingsBinding):
             raise ValueError("coarse_modes must be a nonnegative integer")
         object.__setattr__(self, "inner", iteration_count("inner", self.inner))
         object.__setattr__(
-            self,
-            "dat_max_passes",
-            iteration_count("dat_max_passes", self.dat_max_passes),
+            self, "dat_max_passes", iteration_count("dat_max_passes", self.dat_max_passes)
         )
         if self.joint_dat and not self.affine_bodies:
-            raise ValueError(
-                "joint_dat requires affine_bodies=True; the 6D rigid LP was removed"
-            )
+            raise ValueError("joint_dat requires affine_bodies=True; the 6D rigid LP was removed")
 
 
 @dataclass(slots=True, kw_only=True)
@@ -417,9 +409,7 @@ class SimulationCfg:
     contact_warning_interval: int = 0
 
 
-def _auto_coordinates(
-    model: AutoModel, options: SolverSettings
-) -> Literal["unit"] | None:
+def _auto_coordinates(model: AutoModel, options: SolverSettings) -> Literal["unit"] | None:
     if getattr(model, "strands", None):
         return "unit"
     if options.comparison.global_ccd or options.refinement:
@@ -471,11 +461,7 @@ def world_settings(world: SolverWorld, common: SolverSettings):
     if coordinates == "auto":
         coordinates = _auto_coordinates(model, common)
     search = common.linesearch
-    if (
-        not world.has_solid
-        or model.mpm is not None
-        or getattr(model, "rod_sections", None)
-    ):
+    if not world.has_solid or model.mpm is not None or getattr(model, "rod_sections", None):
         search = False
     elif search:
         from enjade.execution.dual_state_step import TrialLineSearchAlgo
@@ -486,14 +472,10 @@ def world_settings(world: SolverWorld, common: SolverSettings):
             and not model.joints
             and world.has_mesh_contact_pairs()
         )
-        reason = TrialLineSearchAlgo.unsupported_reason(
-            model, common.affine_bodies, mesh
-        )
+        reason = TrialLineSearchAlgo.unsupported_reason(model, common.affine_bodies, mesh)
         if reason:
             warnings.warn(
-                f"{reason}. Disabling line search for this world.",
-                RuntimeWarning,
-                stacklevel=3,
+                f"{reason}. Disabling line search for this world.", RuntimeWarning, stacklevel=3
             )
             search = False
     method = common.linesearch_method if search else "endpoint"
@@ -504,10 +486,7 @@ def world_settings(world: SolverWorld, common: SolverSettings):
     ):
         return common
     return replace(
-        common,
-        hybrid_dat_coordinates=coordinates,
-        linesearch=search,
-        linesearch_method=method,
+        common, hybrid_dat_coordinates=coordinates, linesearch=search, linesearch_method=method
     )
 
 
@@ -519,9 +498,7 @@ def validate_contact_binding(contact: SolverContact, cloth_only_fb_offset: bool)
             raise ValueError("Cloth-only FB offset requires a 0.5 mm contact radius")
 
 
-def validate_solver_configuration(
-    models: Iterable[SolverModel], options: SolverSettings
-):
+def validate_solver_configuration(models: Iterable[SolverModel], options: SolverSettings):
     models = tuple(models)
     for model in models:
         validate_contact_binding(model.contact, options.cloth_only_fb_offset)
@@ -534,9 +511,7 @@ def validate_solver_configuration(
             raise ValueError(
                 "Rod sections with analytic or moving obstacles require SolverSettings.mesh_hybrid()"
             )
-        if getattr(model, "rod_sections", None) and (
-            options.pcg_radius or options.coarse_modes
-        ):
+        if getattr(model, "rod_sections", None) and (options.pcg_radius or options.coarse_modes):
             raise ValueError("Rod sections use chain preconditioning")
         if model.mpm is not None:
             from enjade.core.budget import MeshBudget
@@ -556,15 +531,10 @@ def validate_solver_configuration(
             if options.pcg_radius:
                 raise ValueError("Matrix-free MPM requires block Jacobi PCG")
             if options.point_dat and not options.joint_dat:
-                raise ValueError(
-                    "Independent Point DAT is incompatible with MPM embeddings"
-                )
+                raise ValueError("Independent Point DAT is incompatible with MPM embeddings")
             if options.hybrid_dat_coordinates in ("unit", "mm") and (
                 options.hybrid_dat_coordinates != "unit"
-                or (
-                    (len(model.planes) or model.bodies)
-                    and not model.mpm.settings.local_dat
-                )
+                or ((len(model.planes) or model.bodies) and not model.mpm.settings.local_dat)
             ):
                 raise ValueError(
                     "MPM Hybrid DAT requires a solid unit coordinates and local grid support for planes and bodies"
@@ -572,9 +542,7 @@ def validate_solver_configuration(
         if model.plasticity is not None:
             if model.plasticity.fiber_yield is not None and len(model.data.tet_indices):
                 raise ValueError("Directional yield requires a shell")
-            if model.plasticity.yield_stress is not None and not len(
-                model.data.tet_indices
-            ):
+            if model.plasticity.yield_stress is not None and not len(model.data.tet_indices):
                 raise ValueError("J2 plasticity requires tetrahedral elements")
             if not len(model.data.tri_indices):
                 raise ValueError("Plasticity requires shell or tetrahedral elements")
@@ -592,12 +560,8 @@ def validate_solver_configuration(
                 or options.point_dat
                 or (model.bodies and not options.affine_bodies)
             ):
-                raise ValueError(
-                    "refinement supports mesh FEM and joint-free ABD with scalar DAT"
-                )
-    if options.pdas and any(
-        model.mpm is not None or model.analytic_collision for model in models
-    ):
+                raise ValueError("refinement supports mesh FEM and joint-free ABD with scalar DAT")
+    if options.pdas and any(model.mpm is not None or model.analytic_collision for model in models):
         raise ValueError("PDAS requires mesh FEM contacts")
     if options.pd_cloth or options.coarse_modes:
         for model in models:

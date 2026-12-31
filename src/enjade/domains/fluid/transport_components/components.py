@@ -17,9 +17,7 @@ class UnionFind(KernelComponent[ComponentSpec]):
     def root(self, index: int | Integer) -> int | Integer:
         running = cutlass.Boolean(True)
         while index != 0 and running:
-            parent = cute.arch.atomic_add(
-                self._address + self._offset + index, cutlass.Int32(0)
-            )
+            parent = cute.arch.atomic_add(self._address + self._offset + index, cutlass.Int32(0))
             running = parent != index
             index = parent
         return index
@@ -35,9 +33,7 @@ class UnionFind(KernelComponent[ComponentSpec]):
                 high = max(first, second)
                 running = (
                     cute.arch.atomic_cas(
-                        self._address + self._offset + high,
-                        cmp=high,
-                        val=min(first, second),
+                        self._address + self._offset + high, cmp=high, val=min(first, second)
                     )
                     != high
                 )

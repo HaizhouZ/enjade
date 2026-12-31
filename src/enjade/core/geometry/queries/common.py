@@ -19,11 +19,7 @@ from enjade.core.geometry.features.components import (
 )
 from enjade.core.geometry.features.spec import ShapeTableSpec
 from enjade.core.geometry.simplex.common import CanonicalFeature, mesh_ids, mesh_weights
-from enjade.core.layout.body_math.common import (
-    inverse_frame,
-    pair_ownership,
-    pose_matrix,
-)
+from enjade.core.layout.body_math.common import inverse_frame, pair_ownership, pose_matrix
 
 
 @common_kernel
@@ -68,11 +64,7 @@ def primitive_distance(
     pose_extent: int | Integer,
 ) -> None:
 
-    ids, weights, normal = (
-        result_geometry.ids,
-        result_geometry.weights,
-        result_geometry.normal,
-    )
+    ids, weights, normal = (result_geometry.ids, result_geometry.weights, result_geometry.normal)
     points, distance, status = (
         result_geometry.points,
         result_geometry.distance,
@@ -86,8 +78,7 @@ def primitive_distance(
         alignment_bytes=4,
     )
     Positions: GMemRead[F32] = GMemRead(
-        PackedPositionWindow(ShapeTableSpec(3), source_positions, w),
-        alignment_bytes=4,
+        PackedPositionWindow(ShapeTableSpec(3), source_positions, w), alignment_bytes=4
     )
     shape_state = ShapeStateData.from_packed(
         I, F, Pose, pose_extent, positions=Positions, extended=extended
@@ -98,25 +89,11 @@ def primitive_distance(
     normals = cute.make_rmem_tensor(cute.make_layout((1, 1, 3)), cutlass.Float32)
     if cutlass.const_expr(key is not None and feature is None):
         assert key is not None
-        geometry_support(
-            w,
-            2,
-            a,
-            b,
-            key,
-            source_integers=source_integers,
-        )
+        geometry_support(w, 2, a, b, key, source_integers=source_integers)
     if cutlass.const_expr(key is not None and mesh_support):
         assert key is not None and ids is not None
         canonical_distance(
-            shape_state,
-            result,
-            flags,
-            0,
-            a,
-            b,
-            normals,
-            (source_integers, w, key, ids, weights),
+            shape_state, result, flags, 0, a, b, normals, (source_integers, w, key, ids, weights)
         )
     else:
         carrier = None
@@ -124,17 +101,7 @@ def primitive_distance(
             assert key is not None and ids is not None
             carrier = (source_integers, w, key, ids, weights)
         pair_distance(
-            shape_state,
-            result,
-            flags,
-            0,
-            0,
-            a,
-            b,
-            normals,
-            feature,
-            carrier,
-            mesh_support,
+            shape_state, result, flags, 0, 0, a, b, normals, feature, carrier, mesh_support
         )
     assert points is not None and distance is not None and status is not None
     status[0] = flags[0, 0, 0]
@@ -189,10 +156,7 @@ def primitive_distance(
 @common_kernel
 @cute.jit
 def mesh_eligible(
-    integers: GMemRead[I32],
-    kind: int | Integer,
-    ids: CuteTensorLike,
-    ownership: CuteTensorLike,
+    integers: GMemRead[I32], kind: int | Integer, ids: CuteTensorLike, ownership: CuteTensorLike
 ) -> bool | Boolean:
     pair_ownership(integers, ids, ownership)
     a, b, c, d = (ids[0], ids[1], ids[2], ids[3])
@@ -203,10 +167,7 @@ def mesh_eligible(
             valid = valid and integers.load(mask + ids[k]) != 0
     width = integers.load(Field.section_width)
     if width > 0:
-        start, end = (
-            integers.load(Field.section_start),
-            integers.load(Field.section_end),
-        )
+        start, end = (integers.load(Field.section_start), integers.load(Field.section_end))
         if a >= start and a < end and (c >= start) and (c < end):
             ra, rc = ((a - start) // width, (c - start) // width)
             rb, rd = ((b - start) // width, (d - start) // width)
@@ -215,15 +176,11 @@ def mesh_eligible(
             else:
                 valid = valid and (
                     not (
-                        ra == rb
-                        and (ra == rc or ra == rd)
-                        or (rc == rd and (rc == ra or rc == rb))
+                        ra == rb and (ra == rc or ra == rd) or (rc == rd and (rc == ra or rc == rb))
                     )
                 )
     if kind == 0:
-        valid = (
-            valid and a != b and (c != d or c >= integers.load(Field.soft_vertex_count))
-        )
+        valid = valid and a != b and (c != d or c >= integers.load(Field.soft_vertex_count))
     else:
         valid = valid and a != b and (c != d) and (b != c) and (b != d)
     return valid

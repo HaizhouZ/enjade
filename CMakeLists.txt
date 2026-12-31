@@ -64,6 +64,14 @@ file(MAKE_DIRECTORY "${VERTEX_NATIVE_DIR}/types/enjade-stubs")
 file(WRITE "${VERTEX_NATIVE_DIR}/types/enjade-stubs/py.typed" "partial\n")
 file(CREATE_LINK "../enjade/backend" "${VERTEX_NATIVE_DIR}/types/enjade-stubs/backend" SYMBOLIC)
 
+# Materialize complete kCuteDSL operators before discovery, type checks and AOT.
+file(GLOB_RECURSE KERNEL_TEMPLATES CONFIGURE_DEPENDS "${SOURCE_ROOT}/kernel.py.in")
+set(KERNEL_GENERATOR "${CMAKE_SOURCE_DIR}/scripts/generate_kernels.py")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  ${KERNEL_TEMPLATES} "${KERNEL_GENERATOR}" "${CMAKE_SOURCE_DIR}/src/ruff.toml")
+execute_process(COMMAND "${Python_EXECUTABLE}" "${KERNEL_GENERATOR}"
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" COMMAND_ERROR_IS_FATAL ANY)
+
 # Keep host validation ahead of code generation, including on incremental builds.
 file(GLOB_RECURSE HOST_SOURCES CONFIGURE_DEPENDS
   "${SOURCE_ROOT}/*.py" "${CMAKE_SOURCE_DIR}/tests/typing/*.py")

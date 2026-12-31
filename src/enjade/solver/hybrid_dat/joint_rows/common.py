@@ -31,11 +31,7 @@ def initialize_rows(
 @common_kernel
 @cute.jit
 def point_motion(
-    motion: GMemRead[F32],
-    world: Int32,
-    body: Int32,
-    local: CuteTensorLike,
-    normal: CuteTensorLike,
+    motion: GMemRead[F32], world: Int32, body: Int32, local: CuteTensorLike, normal: CuteTensorLike
 ) -> Float32:
     result = cutlass.Float32(0.0)
     for i in cutlass.range_constexpr(3):

@@ -48,9 +48,7 @@ class STFLIP(FlowKernels["CudaRod"]):
                 or controller is not None
                 or settings.coupling_iterations != 1
             ):
-                raise ValueError(
-                    "Bind a CudaRod with its contact world for staggered coupling"
-                )
+                raise ValueError("Bind a CudaRod with its contact world for staggered coupling")
             rod.check_bindings()
             simulation = rod.simulation
         if simulation is None and controller is not None:
@@ -60,25 +58,19 @@ class STFLIP(FlowKernels["CudaRod"]):
         ):
             raise ValueError("Use one world with the same time step")
         self.simulation = simulation
-        super().__init__(
-            x, v, settings, simulation.world if simulation is not None else None, rod
-        )
+        super().__init__(x, v, settings, simulation.world if simulation is not None else None, rod)
         self.bind_step(simulation, controller)
 
     @property
     def world(self):
         return self.simulation.world if self.simulation is not None else None
 
-    def bind_step(
-        self, simulation: Simulation | None, controller: Controller | None = None
-    ):
+    def bind_step(self, simulation: Simulation | None, controller: Controller | None = None):
         if self.solid_positions is not None:
             from enjade.interactions.fluid_solid import FluidCoupling
 
             assert simulation is not None and simulation.world.mesh_budget is not None
-            self.coupling = FluidCoupling(
-                simulation.world, self, simulation.world.mesh_budget
-            )
+            self.coupling = FluidCoupling(simulation.world, self, simulation.world.mesh_budget)
         from enjade.api.domain_bindings import bind_checkpoint
 
         if simulation is not None:

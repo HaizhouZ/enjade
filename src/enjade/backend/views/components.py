@@ -9,9 +9,7 @@ from kCuteDSL.types import I32
 class BorrowedIntegerRow[S: KernelSpec](KernelComponent[S]):
     """A read-only row borrowed from an in-place integer view."""
 
-    def __init__(
-        self, spec: S, source: GMemReadWrite[I32], world: int | Integer
-    ) -> None:
+    def __init__(self, spec: S, source: GMemReadWrite[I32], world: int | Integer) -> None:
         super().__init__(spec, source, world)
         self._source = source
         self._world = world

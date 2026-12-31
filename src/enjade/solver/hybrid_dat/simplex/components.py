@@ -23,15 +23,7 @@ class SubsetInverse(KernelComponent[SimplexSpec]):
         has_offset: Boolean,
     ) -> None:
         super().__init__(
-            spec,
-            dimension,
-            shared_columns,
-            slot,
-            original,
-            offset,
-            resident,
-            overflow,
-            has_offset,
+            spec, dimension, shared_columns, slot, original, offset, resident, overflow, has_offset
         )
         self.dimension = dimension
         self.shared_columns = shared_columns
@@ -164,10 +156,7 @@ class Input(KernelComponent[SimplexSpec]):
 
 class Compact(KernelComponent[SimplexSpec]):
     def __init__(
-        self,
-        spec: SimplexSpec,
-        warp_offset: GMemReadWrite[I32],
-        kept: GMemReadWrite[I32],
+        self, spec: SimplexSpec, warp_offset: GMemReadWrite[I32], kept: GMemReadWrite[I32]
     ) -> None:
         super().__init__(spec, warp_offset, kept)
         self.warp_offset = warp_offset
@@ -188,15 +177,7 @@ class Work(KernelComponent[SimplexSpec]):
         packet_base: Pointer,
     ) -> None:
         super().__init__(
-            spec,
-            header,
-            variable,
-            candidate,
-            best,
-            packets,
-            control,
-            variables,
-            packet_base,
+            spec, header, variable, candidate, best, packets, control, variables, packet_base
         )
         self.header = header
         self.variable = variable
@@ -275,9 +256,7 @@ class PricingWorkspace(KernelComponent[SimplexSpec]):
         requests: Pointer,
         completions: Pointer,
     ) -> None:
-        super().__init__(
-            spec, loss, value, row, request, completed, requests, completions
-        )
+        super().__init__(spec, loss, value, row, request, completed, requests, completions)
         self.loss = loss
         self.value = value
         self.row = row
@@ -288,18 +267,14 @@ class PricingWorkspace(KernelComponent[SimplexSpec]):
 
 
 class ColumnMap(KernelComponent[SimplexSpec]):
-    def __init__(
-        self, spec: SimplexSpec, columns: GMemReadWrite[I32], address: Pointer
-    ) -> None:
+    def __init__(self, spec: SimplexSpec, columns: GMemReadWrite[I32], address: Pointer) -> None:
         super().__init__(spec, columns, address)
         self.columns = columns
         self.address = address
 
 
 class IterationState(KernelComponent[SimplexSpec]):
-    def __init__(
-        self, spec: SimplexSpec, entries: GMemReadWrite[I32], address: Pointer
-    ) -> None:
+    def __init__(self, spec: SimplexSpec, entries: GMemReadWrite[I32], address: Pointer) -> None:
         super().__init__(spec, entries, address)
         self.entries = entries
         self.address = address
@@ -307,11 +282,7 @@ class IterationState(KernelComponent[SimplexSpec]):
 
 class TableArena(KernelComponent[SimplexSpec]):
     def __init__(
-        self,
-        spec: SimplexSpec,
-        storage: GMemReadWrite[F64],
-        base: Pointer,
-        words: Int32,
+        self, spec: SimplexSpec, storage: GMemReadWrite[F64], base: Pointer, words: Int32
     ) -> None:
         super().__init__(spec, storage, base, words)
         self.storage = storage

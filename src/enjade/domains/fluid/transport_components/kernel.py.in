@@ -1,0 +1,108 @@
+"""Pressure connected-component construction and nullspace gauge."""
+
+from cutlass.cute import Int32
+from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, SymDim, aot_kernel, variants
+from kCuteDSL.core import CuteKernel, GMemRead, GMemReadWrite, GMemWrite, LaunchConfig
+from kCuteDSL.dsl import cute, cutlass
+from kCuteDSL.types import F32, I32, CuteStreamLike, CuteTensorLike
+
+from enjade.backend.device.spec import Addressable
+from enjade.domains.fluid.transport_components.components import FloatAdd, UnionFind
+from enjade.domains.fluid.transport_components.spec import ComponentSpec
+
+
+@aot_kernel("solver_stflip_transport_pressure_components")
+@variants(ComponentSpec("components"), ComponentSpec("sum_sealed"), ComponentSpec("gauge"))
+class ComponentKernel(CuteKernel[ComponentSpec]):
+    @classmethod
+    def default_spec(cls) -> ComponentSpec:
+        return ComponentSpec("components")
+
+    aot_name = self.spec.stage
+
+    def launch_config(self, workers: int) -> LaunchConfig:
+        assert workers > 0
+        return LaunchConfig(grid=(workers, 1, 1), block=(128, 1, 1))
+
+    @cute.jit
+    def launch(
+        self,
+        faces: Read("float32", (SymDim("faces0"),)),
+        cells: ReadWrite("float32", (SymDim("cells0"),), addressable=True),
+        stats: Read("int32", (SymDim("stats0"),)),
+        active: ReadWrite("int32", (SymDim("active0"),), addressable=True),
+        sums: Write("float32", (SymDim("sums0"),), addressable=True),
+        nx: Int32,
+        ny: Int32,
+        nz: Int32,
+        workers: Int32,
+        stream: CuteStreamLike,
+    ) -> None:
+        sums_view: GMemWrite[F32] = GMemWrite(FloatAdd(self.spec, sums.iterator), alignment_bytes=4)
+        parents = UnionFind(self.spec, active.iterator, nx * ny * nz)
+        cell_component = FloatAdd(self.spec, cells.iterator)
+        self.kernel(
+            views.faces,
+            views.cells,
+            views.stats,
+            sums_view,
+            views.active,
+            nx,
+            ny,
+            workers,
+            parents,
+            cell_component,
+        ).launch(grid=(workers, 1, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        faces: GMemRead[F32],
+        cells: GMemReadWrite[F32],
+        stats: GMemRead[I32],
+        sum_add: GMemWrite[F32],
+        active: GMemReadWrite[I32],
+        nx: Int32,
+        ny: Int32,
+        workers: Int32,
+        parents: UnionFind,
+        cell_component: FloatAdd,
+    ) -> None:
+        cell_add: GMemWrite[F32] = GMemWrite(cell_component, alignment_bytes=4)
+        op = cutlass.const_expr(self.spec.stage)
+        lane, block = cute.arch.thread_idx()[0], cute.arch.block_idx()[0]
+        tid, threads = block * 128 + lane, workers * 128
+        total = cutlass.Float32(0)
+        for k0 in cutlass.range(tid, stats.load(0), threads):
+            j = active.load(k0)
+            if cutlass.const_expr(op == "components"):
+                for a in cutlass.range_constexpr(3):
+                    d = (1, nx, nx * ny)[a]
+                    f = 27 * j + 9 * a + 4
+                    if faces.load(f) > 0:
+                        parents.unite(j, j - d if cells.load(6 * (j - d) + 5) > 0 else 0)
+                    if faces.load(f + 27 * d) > 0 and cells.load(6 * (j + d) + 5) == 0:
+                        parents.unite(j, cutlass.Int32(0))
+            else:
+                root = parents.root(j)
+                if cutlass.const_expr(op == "sum_sealed"):
+                    if root != 0:
+                        cell_add.store(cells.load(6 * j + 2), 6 * root + 4)
+                        cell_add.store(cutlass.Float32(1), 6 * root + 1)
+                else:
+                    c = 6 * j
+                    if root != 0:
+                        cells.store(
+                            cells.load(c + 2) - cells.load(6 * root + 4) / cells.load(6 * root + 1),
+                            c + 2,
+                        )
+                        if j == root:
+                            cells.store(0.0, c + 5)
+                            cells.store(0.0, c + 2)
+                        cells.store(cells.load(c + 5) * cells.load(c + 2), c + 3)
+                    total += cells.load(c + 3) * cells.load(c + 2)
+        if cutlass.const_expr(op == "gauge"):
+            for level in cutlass.range_constexpr(5):
+                total += cute.arch.shuffle_sync_down(total, 16 >> level)
+            if cute.arch.thread_idx()[0] % 32 == 0 and total != 0.0:
+                sum_add.store(total, 4)

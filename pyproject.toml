@@ -30,9 +30,9 @@ ninja.version = ">=1.11"
 build-dir = "build/cmake"
 wheel.packages = ["src/enjade"]
 wheel.py-api = "py3"
-wheel.exclude = ["**/__pycache__/**", "**/*.cu", "**/*.cuh", "**/*.cc", "**/*.h"]
+wheel.exclude = ["**/*.py.in", "**/__pycache__/**", "**/*.cu", "**/*.cuh", "**/*.cc", "**/*.h"]
 wheel.license-files = ["LICENSE", "THIRD_PARTY.md", "licenses/*.txt"]
-sdist.exclude = ["results", "build", "dist", "outputs", "data", ".venv", "**/__pycache__/**", "**/artifacts/**", "**/pcg_artifacts/**"]
+sdist.exclude = ["src/enjade/**/kernel.py", "results", "build", "dist", "outputs", "data", ".venv", "**/__pycache__/**", "**/artifacts/**", "**/pcg_artifacts/**"]
 
 [tool.mypy]
 mypy_path = ["build/native/types", "src"]
@@ -182,3 +182,7 @@ enforced_modules = [
 ]
 lint_paths = ["src/enjade"]
 test_paths = ["tests"]
+
+[tool.ruff]
+respect-gitignore = false
+extend-exclude = ["build", "dist", "outputs"]

@@ -12,11 +12,7 @@ from enjade.backend.device.spec import Addressable
 from enjade.backend.math.common import cross, dot, sym_index
 from enjade.backend.views.common import local_arrays
 from enjade.core.fields.spec import Field
-from enjade.core.geometry.response.common import (
-    plane_predictor,
-    plane_width,
-    projected_force,
-)
+from enjade.core.geometry.response.common import plane_predictor, plane_width, projected_force
 from enjade.core.operators.blocks.components import RetirementControl
 from enjade.core.operators.blocks.spec import CrossSpec
 from enjade.core.operators.blocks.workspace import CrossWorkspace
@@ -47,9 +43,7 @@ def surface_factors(storage: Addressable) -> Addressable:
     # share a contiguous component, viewed with the same [element, field]
     # indexing as the per-element volume layout.
     count = cute.size(storage, mode=[0])
-    return cute.make_tensor(
-        storage.iterator, cute.make_layout((count, 32), stride=(1, count))
-    )
+    return cute.make_tensor(storage.iterator, cute.make_layout((count, 32), stride=(1, count)))
 
 
 @common_kernel
@@ -62,11 +56,7 @@ def _tet_component(
     axis: Constexpr[int],
 ) -> float | Float:
     return (
-        -(
-            f[element, offset + axis]
-            + f[element, offset + 3 + axis]
-            + f[element, offset + 6 + axis]
-        )
+        -(f[element, offset + axis] + f[element, offset + 3 + axis] + f[element, offset + 6 + axis])
         if corner == 0
         else f[element, offset + 3 * max(0, corner - 1) + axis]
     )
@@ -96,18 +86,13 @@ def _tet_metric(
 @common_kernel
 @cute.jit
 def rest_gradient_factors(
-    f: GMemRead[F32],
-    element: int | Integer,
-    corner: int | Integer,
-    tetrahedral: Constexpr[bool],
+    f: GMemRead[F32], element: int | Integer, corner: int | Integer, tetrahedral: Constexpr[bool]
 ) -> tuple[float | Float, float | Float]:
     first = cutlass.Float32(corner == 1) - cutlass.Float32(corner == 0)
     second = cutlass.Float32(corner == 2) - cutlass.Float32(corner == 0)
     return (
-        f.load((element, 6, tetrahedral)) * first
-        + f.load((element, 8, tetrahedral)) * second,
-        f.load((element, 7, tetrahedral)) * first
-        + f.load((element, 15, tetrahedral)) * second,
+        f.load((element, 6, tetrahedral)) * first + f.load((element, 8, tetrahedral)) * second,
+        f.load((element, 7, tetrahedral)) * first + f.load((element, 15, tetrahedral)) * second,
     )
 
 
@@ -171,11 +156,9 @@ def factor_add(
             n0, n1 = rest_gradient_factors(f, element, b, tetrahedral)
             dp = m0 * n0 + m1 * n1
             nc = m0 * (
-                f.load((element, 27, tetrahedral)) * n0
-                + f.load((element, 28, tetrahedral)) * n1
+                f.load((element, 27, tetrahedral)) * n0 + f.load((element, 28, tetrahedral)) * n1
             ) + m1 * (
-                f.load((element, 28, tetrahedral)) * n0
-                + f.load((element, 29, tetrahedral)) * n1
+                f.load((element, 28, tetrahedral)) * n0 + f.load((element, 29, tetrahedral)) * n1
             )
             cc = f.load((element, 31, tetrahedral)) * (m1 * n0 - m0 * n1)
             diagonal = f.load((element, 30, tetrahedral)) * dp
@@ -211,8 +194,7 @@ def factor_add(
                     value += f.load((element, 18, tetrahedral)) * (
                         dp
                         * (
-                            f.load((element, i, tetrahedral))
-                            * f.load((element, j, tetrahedral))
+                            f.load((element, i, tetrahedral)) * f.load((element, j, tetrahedral))
                             + f.load((element, 3 + i, tetrahedral))
                             * f.load((element, 3 + j, tetrahedral))
                         )
@@ -224,13 +206,13 @@ def factor_add(
                             or f.load((element, 21, tetrahedral)) > 0
                         )
                         if element_active:
-                            value += f.load(
-                                (element, 20, tetrahedral)
-                            ) * m0 * n0 * f.load((element, i, tetrahedral)) * f.load(
-                                (element, j, tetrahedral)
-                            ) + f.load((element, 21, tetrahedral)) * m1 * n1 * f.load(
-                                (element, 3 + i, tetrahedral)
-                            ) * f.load((element, 3 + j, tetrahedral))
+                            value += f.load((element, 20, tetrahedral)) * m0 * n0 * f.load(
+                                (element, i, tetrahedral)
+                            ) * f.load((element, j, tetrahedral)) + f.load(
+                                (element, 21, tetrahedral)
+                            ) * m1 * n1 * f.load((element, 3 + i, tetrahedral)) * f.load(
+                                (element, 3 + j, tetrahedral)
+                            )
                     h[i, j] += value * f.load((element, 17, tetrahedral))
     else:
         kind = f.load((element, 31, tetrahedral))
@@ -297,9 +279,7 @@ def factor_add(
                     tet_diagonal += left[column] * right[column]
                 for axis in cutlass.range_constexpr(3):
                     left_cofactor[axis] = tet_component_factors(f, element, a, 18, axis)
-                    right_cofactor[axis] = tet_component_factors(
-                        f, element, b, 18, axis
-                    )
+                    right_cofactor[axis] = tet_component_factors(f, element, b, 18, axis)
                 diag_term = f27 * tet_diagonal
                 for i in cutlass.range_constexpr(3):
                     lci = f28 * left_cofactor[i]
@@ -354,9 +334,7 @@ def contact_point(
 
 @common_kernel
 @cute.jit
-def jacobian(
-    lever: CuteTensorLike, i: int | Integer, a: int | Integer
-) -> float | Float:
+def jacobian(lever: CuteTensorLike, i: int | Integer, a: int | Integer) -> float | Float:
     return (
         cutlass.Float32(i == a)
         if a < 3
@@ -399,14 +377,10 @@ def body_coefficient(
             channel = 6 + sym_index(a, b, 6)
             for k in cutlass.range(body_ranges.load(body), body_ranges.load(body + 1)):
                 result[0] += body_partial.load((0, k, channel))
-            for k in cutlass.range(
-                joint_offsets.load(body), joint_offsets.load(body + 1)
-            ):
+            for k in cutlass.range(joint_offsets.load(body), joint_offsets.load(body + 1)):
                 result[0] += joint_partial.load((0, joint_entries.load(k), channel))
         else:
-            for k in cutlass.range(
-                joint_offsets.load(body), joint_offsets.load(body + 1)
-            ):
+            for k in cutlass.range(joint_offsets.load(body), joint_offsets.load(body + 1)):
                 entry = joint_entries.load(k)
                 joint, side = (entry // 2, entry % 2)
                 if joint_ids.load((joint, 1 - side)) == peer:
@@ -486,9 +460,7 @@ def plane_axis_response(
     force[0] = cutlass.Float32(0)
     area = (
         cutlass.Float32(
-            scalars.load(
-                (0, cutlass.Int32(integers.load((0, Field.contact_area))) + vertex)
-            )
+            scalars.load((0, cutlass.Int32(integers.load((0, Field.contact_area))) + vertex))
         )
         if cutlass.Int32(integers.load((0, Field.contact_area_enabled))) != 0
         else 1.0
@@ -507,27 +479,18 @@ def plane_axis_response(
                 + cutlass.Float32(plane_table.load((0, plane, 11)))
                 + cutlass.Float32(
                     scalars.load(
-                        (
-                            0,
-                            cutlass.Int32(integers.load((0, Field.collision_thickness)))
-                            + vertex,
-                        )
+                        (0, cutlass.Int32(integers.load((0, Field.collision_thickness))) + vertex)
                     )
                 )
                 - dot(normal, x)
             )
-            st = cute.make_rmem_tensor(
-                cute.make_ordered_layout((2,), order=(0,)), cutlass.Float32
-            )
+            st = cute.make_rmem_tensor(cute.make_ordered_layout((2,), order=(0,)), cutlass.Float32)
             hessian = cute.make_rmem_tensor(
                 cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32
             )
             for j in cutlass.range_constexpr(2):
                 st[j] = (
-                    area
-                    * cutlass.Float32(
-                        plane_tangent_views[0].load((plane, vertex, j, 0))
-                    )
+                    area * cutlass.Float32(plane_tangent_views[0].load((plane, vertex, j, 0)))
                     if cutlass.const_expr(len(plane_tangent_views) > 0)
                     else 0.0
                 )
@@ -540,8 +503,7 @@ def plane_axis_response(
                 mu,
                 fc,
                 cutlass.Int32(integers.load((0, Field.contact_normal_form))),
-                area
-                * cutlass.Float32(plane_compliance_views[0].load((plane, vertex, 0)))
+                area * cutlass.Float32(plane_compliance_views[0].load((plane, vertex, 0)))
                 if cutlass.const_expr(len(plane_compliance_views) > 0)
                 else 0.0,
                 st,
@@ -553,9 +515,7 @@ def plane_axis_response(
             force[0] += area * (
                 fc[axis]
                 + (
-                    -cutlass.Float32(plane_table.load((0, plane, 9)))
-                    * ns
-                    * normal[axis]
+                    -cutlass.Float32(plane_table.load((0, plane, 9))) * ns * normal[axis]
                     if active and ns < 0
                     else 0.0
                 )
@@ -564,9 +524,7 @@ def plane_axis_response(
                 increment = area * (
                     hessian[axis, k]
                     + (
-                        cutlass.Float32(plane_table.load((0, plane, 9)))
-                        * normal[axis]
-                        * normal[k]
+                        cutlass.Float32(plane_table.load((0, plane, 9))) * normal[axis] * normal[k]
                         if active and ns < 0
                         else 0.0
                     )
@@ -589,9 +547,7 @@ def add_inertia(
     dt: float | Float,
 ) -> float | Float:
     mass = cutlass.Float32(
-        scalars.load(
-            (0, cutlass.Int32(integers.load((0, Field.particle_mass))) + vertex)
-        )
+        scalars.load((0, cutlass.Int32(integers.load((0, Field.particle_mass))) + vertex))
     ) / (dt * dt)
     if cutlass.const_expr(cute.rank(diagonal) == 2):
         diagonal[axis, axis] += mass
@@ -627,19 +583,10 @@ def vertex_force(
         if cutlass.const_expr(len(factors_views) > 0):
             assert len(factors_views) > 0 and h is not None and (tri_count is not None)
             factor_add(
-                factors_views[0],
-                code // 4,
-                code % 4,
-                code % 4,
-                h,
-                tri_count,
-                True,
-                reinforced,
+                factors_views[0], code // 4, code % 4, code % 4, h, tri_count, True, reinforced
             )
         for axis in cutlass.range_constexpr(3):
-            total[axis] += cutlass.Float32(
-                forces.load((code % 4 * 3 + axis, code // 4))
-            )
+            total[axis] += cutlass.Float32(forces.load((code % 4 * 3 + axis, code // 4)))
 
 
 @common_kernel
@@ -663,8 +610,7 @@ def joint_affine_cross(
         cutlass.Float32, cute.make_ordered_layout((12, 12), order=(1, 0)), 4
     )
     for at in cutlass.range(
-        cutlass.Int32(joint_offsets.load(body)),
-        cutlass.Int32(joint_offsets.load(body + 1)),
+        cutlass.Int32(joint_offsets.load(body)), cutlass.Int32(joint_offsets.load(body + 1))
     ):
         entry = cutlass.Int32(joint_entries.load(at))
         joint, side = (entry // 2, entry % 2)
@@ -695,10 +641,7 @@ def joint_affine_cross(
                             value += cutlass.Float32(
                                 body_basis.load((0, body, k, a))
                             ) * src.as_read_view().load((k, b))
-                        node, column = (
-                            soft + 4 * body + a // 3,
-                            soft + 4 * peer + b // 3,
-                        )
+                        node, column = (soft + 4 * body + a // 3, soft + 4 * peer + b // 3)
                         destination = find_column(
                             metadata,
                             cutlass.Int32(rows.load(4 * node)),
@@ -738,14 +681,7 @@ def material_pair_sum(
     for at in cutlass.range(begin + lane, end, width):
         code = cutlass.Int32(sources.load(at))
         factor_add(
-            factors,
-            code // 16,
-            code % 16 // 4,
-            code % 4,
-            h,
-            tri_count,
-            tetrahedral,
-            reinforced,
+            factors, code // 16, code % 16 // 4, code % 4, h, tri_count, tetrahedral, reinforced
         )
 
 
@@ -772,9 +708,7 @@ def retire_rows(
             cute.arch.atomic_or(control.iterator + 3, cutlass.Int32(1))
             control[0, 4] = cutlass.Int32(0)
     for row in cutlass.range(
-        block * 128 + thread,
-        cutlass.Int32(control[0, 1]),
-        cute.arch.grid_dim()[0] * 128,
+        block * 128 + thread, cutlass.Int32(control[0, 1]), cute.arch.grid_dim()[0] * 128
     ):
         slot = cutlass.Int32(previous[0, row])
         if cutlass.Int32(seen[0, slot]) != cutlass.Int32(control[0, 0]):
@@ -813,7 +747,7 @@ def retire_rows_typed(
     order_rank: GMemReadWrite[I32],
     previous: GMemRead[I32],
     seen: GMemReadWrite[I32],
-    free: GMemWrite[I32],
+    free: GMemWrite[I32] | GMemReadWrite[I32],
     status: GMemWrite[I32],
     free_count: GMemRead[I32],
     control_flag: RetirementControl,
@@ -828,15 +762,11 @@ def retire_rows_typed(
             control_flag.mark_changed()
             control.store(cutlass.Int32(0), (0, 4))
     for row in cutlass.range(
-        block * 128 + thread,
-        cutlass.Int32(control.load((0, 1))),
-        cute.arch.grid_dim()[0] * 128,
+        block * 128 + thread, cutlass.Int32(control.load((0, 1))), cute.arch.grid_dim()[0] * 128
     ):
         slot = cutlass.Int32(previous.load((0, row)))
         if cutlass.Int32(seen.load((0, slot))) != cutlass.Int32(control.load((0, 0))):
-            rekey = cutlass.Int32(seen.load((0, slot))) == -cutlass.Int32(
-                control.load((0, 0))
-            )
+            rekey = cutlass.Int32(seen.load((0, slot))) == -cutlass.Int32(control.load((0, 0)))
             for corner in cutlass.range_constexpr(4):
                 at = cutlass.Int32(order_rank.load((0, 4 * slot + corner)))
                 if at >= 0:

@@ -30,9 +30,7 @@ def pair_fraction(
     previous_b: float | Float,
     gamma: float | Float,
 ) -> float | Float:
-    closing = cute.math.add(
-        max(-ca, 0.0), max(-cb, 0.0), rounding=cute.math.RoundingMode.UP
-    )
+    closing = cute.math.add(max(-ca, 0.0), max(-cb, 0.0), rounding=cute.math.RoundingMode.UP)
     fraction = cutlass.Float32(1.0)
     if closing > 0:
         budget = cute.math.mul(gamma, gap, rounding=cute.math.RoundingMode.DOWN)
@@ -44,8 +42,7 @@ def pair_fraction(
         )
         if budget < closing:
             fraction = max(
-                0.0,
-                cute.math.div(budget, closing, rounding=cute.math.RoundingMode.DOWN),
+                0.0, cute.math.div(budget, closing, rounding=cute.math.RoundingMode.DOWN)
             )
     return fraction
 
@@ -222,16 +219,10 @@ def separating_edge_normal(
             value = cutlass.Float32(0)
             for k in cutlass.range_constexpr(3):
                 value = cute.math.fma(
-                    normal[k],
-                    points[h // 2, k],
-                    value,
-                    rounding=cute.math.RoundingMode.DOWN,
+                    normal[k], points[h // 2, k], value, rounding=cute.math.RoundingMode.DOWN
                 )
                 value = cute.math.fma(
-                    -normal[k],
-                    points[2 + h % 2, k],
-                    value,
-                    rounding=cute.math.RoundingMode.DOWN,
+                    -normal[k], points[2 + h % 2, k], value, rounding=cute.math.RoundingMode.DOWN
                 )
             valid[0] = valid[0] and value > 0
 
@@ -358,12 +349,7 @@ def robust_normal(
                         axis.fill(0.0)
                         for k in cutlass.range_constexpr(3):
                             axis[k] = cutlass.Float32(
-                                k
-                                == (
-                                    cutlass.Int32(abs(v[0]) > 0.9)
-                                    if attempt == 1
-                                    else 2
-                                )
+                                k == (cutlass.Int32(abs(v[0]) > 0.9) if attempt == 1 else 2)
                             )
                     cross(v, axis, candidate)
                     found = norm(candidate) > 1e-6
@@ -392,12 +378,8 @@ def project_pair(
         x = F.load(I.load(Field.reference) + 3 * u + k)
         y = F.load(I.load(Field.reference) + 3 * v + k)
         scale = max(scale, max(abs(x), abs(y)))
-        distance = cute.math.fma(
-            normal[k], x, distance, rounding=cute.math.RoundingMode.DOWN
-        )
-        distance = cute.math.fma(
-            -normal[k], y, distance, rounding=cute.math.RoundingMode.DOWN
-        )
+        distance = cute.math.fma(normal[k], x, distance, rounding=cute.math.RoundingMode.DOWN)
+        distance = cute.math.fma(-normal[k], y, distance, rounding=cute.math.RoundingMode.DOWN)
     return (distance, scale)
 
 
@@ -530,19 +512,11 @@ def rigid_support(
                         point[k] = Vertices.load(vertex, k)
     elif kind == 1:
         for k in cutlass.range_constexpr(3):
-            point[k] = (
-                Data.load(shape, 12 + k)
-                if local_d[k] >= 0
-                else -Data.load(shape, 12 + k)
-            )
+            point[k] = Data.load(shape, 12 + k) if local_d[k] >= 0 else -Data.load(shape, 12 + k)
     elif kind == 3:
         length = cute.math.sqrt(local_d[0] * local_d[0] + local_d[1] * local_d[1])
         for k in cutlass.range_constexpr(2):
-            point[k] = (
-                Data.load(shape, 12) * local_d[k] / max(length, 1e-30)
-                if length > 0
-                else 0.0
-            )
+            point[k] = Data.load(shape, 12) * local_d[k] / max(length, 1e-30) if length > 0 else 0.0
         point[2] = (
             0.0
             if cutlass.const_expr(centered)
@@ -557,9 +531,7 @@ def rigid_support(
                 else (Data.load(shape, 12) if k == 0 else 0.0)
             )
         if kind == 2:
-            point[2] += (
-                Data.load(shape, 13) if local_d[2] >= 0 else -Data.load(shape, 13)
-            )
+            point[2] += Data.load(shape, 13) if local_d[2] >= 0 else -Data.load(shape, 13)
     for k in cutlass.range_constexpr(3):
         local[k] = Data.load(shape, k)
         for j in cutlass.range_constexpr(3):
@@ -821,14 +793,7 @@ def mesh_weights(
 def canonical_mesh_feature(canonical: CanonicalFeature) -> None:
     integers, world, key, ids, weights = canonical
     reduce_key(world, key, ids, weights, source_integers=integers)
-    feature_ids(
-        world,
-        key[0],
-        key[1],
-        ids,
-        analytic=True,
-        source_integers=integers,
-    )
+    feature_ids(world, key[0], key[1], ids, analytic=True, source_integers=integers)
 
 
 @common_kernel
@@ -891,24 +856,11 @@ def _closest_box_edges(
                 q[k] += d if edge // 4 == j else side
         if count == 3:
             segment_triangle(
-                p,
-                q,
-                a,
-                b,
-                c,
-                x,
-                y,
-                separation=delta if cutlass.const_expr(repair) else None,
+                p, q, a, b, c, x, y, separation=delta if cutlass.const_expr(repair) else None
             )
         else:
             segment_witness(
-                p,
-                q,
-                a,
-                b,
-                x,
-                y,
-                separation=delta if cutlass.const_expr(repair) else None,
+                p, q, a, b, x, y, separation=delta if cutlass.const_expr(repair) else None
             )
         if cutlass.const_expr(not repair):
             delta.store(x.load() - y.load())
@@ -998,18 +950,14 @@ def box_mesh_distance(
         overlap = overlap or lo <= hi
     # All remaining closest pairs touch a box edge. This also detects a
     # large triangle slicing the box with all three triangle edges outside.
-    best = _closest_box_edges(
-        axes, extent, mesh, count, best, left, right, separation, False
-    )
+    best = _closest_box_edges(axes, extent, mesh, count, best, left, right, separation, False)
     if cutlass.const_expr(mesh_support):
         overlap_active = not overlap and best > 0
         if overlap_active:
             # The projection along the unnormalized witness vector must equal
             # its squared length for a closest pair. Only refine an uncertified
             # edge result. Keep the original DAT acceptance test downstream.
-            lower = -max(
-                dot(separation, a), max(dot(separation, b), dot(separation, c))
-            )
+            lower = -max(dot(separation, a), max(dot(separation, b), dot(separation, c)))
             for j in cutlass.range_constexpr(3):
                 axis_dot = cutlass.Float32(0)
                 for k in cutlass.range_constexpr(3):
@@ -1112,9 +1060,7 @@ def face_fan(
     first, count = cutlass.Int32(0), cutlass.Int32(1)
     if shape >= 0:
         meta = I.load(Field.shape_geometry)
-        base = I.load(meta + S.faces) + 2 * (
-            I.load(I.load(meta + S.ranges) + 2 * shape) + face
-        )
+        base = I.load(meta + S.faces) + 2 * (I.load(I.load(meta + S.ranges) + 2 * shape) + face)
         first, count = I.load(meta + S.corners) + I.load(base), I.load(base + 1) - 2
     return first, count
 
@@ -1134,13 +1080,7 @@ def polygon_triangle(
     I, F = state.packed
     body = state.shapes.load(shape, 1)
     (frame,) = local_arrays(1, (3, 3))
-    pose_matrix(
-        state.pose,
-        w,
-        body,
-        frame,
-        state.pose_extent,
-    )
+    pose_matrix(state.pose, w, body, frame, state.pose_extent)
     for h in cutlass.range_constexpr(3):
         v = I.load(first + (0 if h == 0 else fan + h))
         base = I.load(I.load(Field.shape_geometry) + S.polygon_points) + 3 * v

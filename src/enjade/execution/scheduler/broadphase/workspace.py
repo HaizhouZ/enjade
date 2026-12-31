@@ -1,13 +1,9 @@
 from __future__ import annotations
 
-from kCuteDSL.core import (
-    SmemWorkspace,
-)
+from kCuteDSL.core import SmemWorkspace
 from kCuteDSL.types import F32, CuteTensorLike
 
-from enjade.execution.scheduler.broadphase.spec import (
-    TileSpec,
-)
+from enjade.execution.scheduler.broadphase.spec import TileSpec
 
 
 class ChangeWorkspace(SmemWorkspace[TileSpec, F32]):

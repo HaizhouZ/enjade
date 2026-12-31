@@ -60,8 +60,7 @@ class JointAlgo(Interaction):
         joints = world.model.joints
         self.data.count = count = len(joints)
         self.data.ids = gpu.tensor(
-            [[j.parent, j.child, KINDS[JointKind(j.kind)]] for j in joints],
-            dtype=gpu.int32,
+            [[j.parent, j.child, KINDS[JointKind(j.kind)]] for j in joints], dtype=gpu.int32
         )
         self.data.frames = gpu.tensor(
             [
@@ -76,8 +75,7 @@ class JointAlgo(Interaction):
             dtype=gpu.float32,
         )
         self.data.params = gpu.tensor(
-            [[[j.length_scale, j.stiffness, j.warmstart] for j in joints]],
-            dtype=gpu.float32,
+            [[[j.length_scale, j.stiffness, j.warmstart] for j in joints]], dtype=gpu.float32
         )
         self.data.control = world.joint_control.view(1, count, 5)
         self.data.values = gpu.empty((1, count, 3))
@@ -90,9 +88,7 @@ class JointAlgo(Interaction):
         self.data.cross = gpu.empty((1, count, dofs, dofs))
         self.data.response = gpu.zeros((1, count, 13))
         self.data.error = gpu.zeros_like(self.data.multiplier)
-        self.data.partial = gpu.zeros(
-            (1, 2 * count, dofs * (dofs + 3) // 2), device="cuda"
-        )
+        self.data.partial = gpu.zeros((1, 2 * count, dofs * (dofs + 3) // 2), device="cuda")
         if affine:
             diagnostic = gpu.zeros((1, 3), dtype="int32")
             self._call_state(JointPhase.INITIALIZE, diagnostic)
@@ -115,9 +111,7 @@ class JointAlgo(Interaction):
 
     def _restore_initial_turns(self, joints: Sequence[JointModel]) -> None:
         # Select the atan2 branch nearest the initial URDF coordinate.
-        references = [
-            (i, j.initial_angle) for i, j in enumerate(joints) if j.initial_angle
-        ]
+        references = [(i, j.initial_angle) for i, j in enumerate(joints) if j.initial_angle]
         if not references:
             return
         with allow_host_comm(
@@ -181,10 +175,7 @@ class JointAlgo(Interaction):
             data.cross.as_cute(3),
         )
         stream = gpu.current_stream().native_handle
-        if self.public_io is not None and phase in (
-            JointPhase.PREPARE,
-            JointPhase.COMMIT,
-        ):
+        if self.public_io is not None and phase in (JointPhase.PREPARE, JointPhase.COMMIT):
             column, row = self.public_io
             kernels.joint_state_io(column, phase.value, self.body_dofs)(
                 *args, row.as_cute(2), stream

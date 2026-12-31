@@ -19,12 +19,7 @@ class ResidentVectorSpec(KernelSpec):
             and type(self.width) is int
             and type(self.precision) is int
         )
-        assert (
-            self.mpm,
-            self.lanes,
-            self.width,
-            self.precision,
-        ) in (
+        assert (self.mpm, self.lanes, self.width, self.precision) in (
             (True, 0, 6, 0),
             (True, 32, 6, 0),
             (True, 32, 12, 0),

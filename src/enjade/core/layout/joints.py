@@ -54,18 +54,10 @@ class JointModel:
             raise ValueError("Joint body IDs must be integers")
         self.parent, self.child = int(self.parent), int(self.child)
         self.kind = JointKind(self.kind)
-        self.parent_position = (
-            np.asarray(self.parent_position, np.float32).reshape(3).copy()
-        )
-        self.child_position = (
-            np.asarray(self.child_position, np.float32).reshape(3).copy()
-        )
-        self.parent_quaternion = (
-            np.asarray(self.parent_quaternion, np.float32).reshape(4).copy()
-        )
-        self.child_quaternion = (
-            np.asarray(self.child_quaternion, np.float32).reshape(4).copy()
-        )
+        self.parent_position = np.asarray(self.parent_position, np.float32).reshape(3).copy()
+        self.child_position = np.asarray(self.child_position, np.float32).reshape(3).copy()
+        self.parent_quaternion = np.asarray(self.parent_quaternion, np.float32).reshape(4).copy()
+        self.child_quaternion = np.asarray(self.child_quaternion, np.float32).reshape(4).copy()
         self.validate()
 
     def validate(self, bodies: Sequence[object] | None = None):
@@ -91,9 +83,7 @@ class JointModel:
                 or not np.isfinite(q).all()
                 or not np.isclose(np.linalg.norm(q), 1, atol=1e-6, rtol=0)
             ):
-                raise ValueError(
-                    "Joint frame needs finite position and unit quaternion"
-                )
+                raise ValueError("Joint frame needs finite position and unit quaternion")
         values = (
             self.length_scale,
             self.stiffness,
@@ -135,8 +125,7 @@ class JointModel:
     def to_dict(self):
         with allow_host_comm(reason="Serialize joint metadata into the model archive"):
             return {
-                k: v.tolist() if isinstance(v, np.ndarray) else v
-                for k, v in asdict(self).items()
+                k: v.tolist() if isinstance(v, np.ndarray) else v for k, v in asdict(self).items()
             }
 
     def joint_geometry(self, poses: np.ndarray):

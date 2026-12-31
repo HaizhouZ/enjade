@@ -89,9 +89,7 @@ class StateRecord(BindingOwner):
     def validate_bindings(self) -> None:
         cls = type(self)
         extra = vars(self).keys() - cls._fields - {"__orig_class__"}
-        missing = {
-            name for name in cls._fields - cls._conditional if not hasattr(self, name)
-        }
+        missing = {name for name in cls._fields - cls._conditional if not hasattr(self, name)}
         if extra or missing:
             raise TypeError(
                 f"{cls.__name__}: unclassified {sorted(extra)}, missing {sorted(missing)}"
@@ -102,9 +100,7 @@ class StateLayout(ManagedState[Snapshot], Protocol[Snapshot]):
     lifetime: ClassVar[Lifetime]
 
 
-def validate_layout[Snapshot](
-    record: StateLayout[Snapshot], lifetime: Lifetime
-) -> None:
+def validate_layout[Snapshot](record: StateLayout[Snapshot], lifetime: Lifetime) -> None:
     if getattr(record, "lifetime", None) is not lifetime:
         raise TypeError(f"{type(record).__name__} must have {lifetime.name} lifetime")
     record.validate_bindings()

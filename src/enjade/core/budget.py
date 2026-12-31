@@ -193,13 +193,7 @@ class MeshBudget:
         return min(self.share, self.topology_blocks(world))
 
     def trial_grid(
-        self,
-        vectors: int,
-        planes: int,
-        vertices: int,
-        adaptive: bool,
-        split: bool,
-        tiles: int,
+        self, vectors: int, planes: int, vertices: int, adaptive: bool, split: bool, tiles: int
     ) -> int:
         """Budget contact workers at the same granularity as plane work.
 
@@ -262,9 +256,7 @@ class MeshBudget:
     def mesh_partitions(self, threads: int) -> int:
         return min(3, self.threads_per_sm // threads)
 
-    def resident_rows(
-        self, nodes: int, grid_nodes: int, static_work: int
-    ) -> tuple[int, int]:
+    def resident_rows(self, nodes: int, grid_nodes: int, static_work: int) -> tuple[int, int]:
         """Return lanes per sparse row and worker demand before PCR splitting."""
         if grid_nodes == nodes:
             return 0, self.workers(nodes)
@@ -291,13 +283,9 @@ class MeshBudget:
         pre: rows >= 0
         post: 1 <= _ <= min(128, self.share)
         """
-        return min(
-            128, max(1, self.sms // self.concurrent), max(1, (rows + 1023) // 1024)
-        )
+        return min(128, max(1, self.sms // self.concurrent), max(1, (rows + 1023) // 1024))
 
-    def joint_resident(
-        self, passes: int, primal: bool, max_threads: int, worlds: int
-    ) -> int:
+    def joint_resident(self, passes: int, primal: bool, max_threads: int, worlds: int) -> int:
         """pre: self.sms > 0 and self.threads_per_sm >= 128 and self.concurrent > 0
         pre: passes >= 0 and worlds > 0
         post: 0 <= _ <= 8
@@ -361,11 +349,7 @@ class MeshBudget:
         per_contact = 16 if parts == 4 else (10 if bodies else 7)
         capacity = min(
             nodes * nodes,
-            27 * size
-            + fem_count
-            + columns
-            + (parts * bodies) ** 2
-            + per_contact**2 * contacts,
+            27 * size + fem_count + columns + (parts * bodies) ** 2 + per_contact**2 * contacts,
         )
         words = (nodes + 31) // 32
         # One 27-node stencil per field, then all non-grid columns.
@@ -420,9 +404,7 @@ class MeshBudget:
         Even a moving face visits each cell at most once per binning pass.
         Keep the requested ceiling and the native overflow diagnostic.
         """
-        grid = tuple(
-            ceil(length / settings.spacing - 1e-7) + 2 for length in settings.box
-        )
+        grid = tuple(ceil(length / settings.spacing - 1e-7) + 2 for length in settings.box)
         cells = prod(grid)
         links = max(1, min(settings.link_capacity, faces * cells))
         tiles = 0
@@ -432,15 +414,7 @@ class MeshBudget:
         # MAC face state uses 27 scalars per cell, triangle links use two
         # indices, and xyz arrays use three scalars per element.
         if (
-            max(
-                27 * cells,
-                cells + particles,
-                3 * particles,
-                2 * links,
-                tiles,
-                order,
-                3 * faces,
-            )
+            max(27 * cells, cells + particles, 3 * particles, 2 * links, tiles, order, 3 * faces)
             >= 2**31
         ):
             raise ValueError("ST-FLIP storage exceeds native int32 indexing")
@@ -526,9 +500,7 @@ class MeshBudget:
             return 0, warps
         # One warp probes up to 32 cells per stripe. Two warps cover
         # even a 4x4x4 window in one probe round for inexpensive rows.
-        return max(64, 1 << (leaves - 1).bit_length()), warps if dense else min(
-            warps, 2
-        )
+        return max(64, 1 << (leaves - 1).bit_length()), warps if dense else min(warps, 2)
 
 
 # These are launch cost crossovers, independent of model identity.
@@ -583,11 +555,6 @@ class RigidSchedule(Enum):
 
 def packing_work(data: PackingInput, blocks: int, concurrent: int, sms: int) -> int:
     """Choose the PCG admission estimate without changing allocated support."""
-    if (
-        data.soft == 0
-        and data.bodies
-        and blocks <= concurrent
-        and concurrent * blocks <= sms
-    ):
+    if data.soft == 0 and data.bodies and blocks <= concurrent and concurrent * blocks <= sms:
         return data.static_work
     return data.support_bound

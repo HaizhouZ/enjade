@@ -32,9 +32,7 @@ def cell_node(cell: int | Integer, n: int | Integer) -> int | Integer:
 
 @common_kernel
 @cute.jit
-def stencil_node(
-    base: int | Integer, n: int | Integer, lane: int | Integer
-) -> int | Integer:
+def stencil_node(base: int | Integer, n: int | Integer, lane: int | Integer) -> int | Integer:
     return cell_node(base, n) + (lane // 9 * n + lane // 3 % 3) * n + lane % 3
 
 
@@ -57,11 +55,7 @@ def shape(r: CuteTensorLike, c: int | Integer) -> float | Float:
 @common_kernel
 @cute.jit
 def lattice(
-    x: CuteTensorLike,
-    n: int | Integer,
-    h: float | Float,
-    shift: float | Float,
-    r: CuteTensorLike,
+    x: CuteTensorLike, n: int | Integer, h: float | Float, shift: float | Float, r: CuteTensorLike
 ) -> tuple[Integer, bool | Boolean]:
     base, valid = cutlass.Int32(0), cutlass.Boolean(True)
     for j in cutlass.range_constexpr(3):
@@ -94,10 +88,7 @@ def warp_sum(value: float | Float, lane: int | Integer) -> float | Float:
 @common_kernel
 @cute.jit
 def fluctuation(
-    value: float | Float,
-    lane: int | Integer,
-    weight: float | Float,
-    coord: CuteTensorLike,
+    value: float | Float, lane: int | Integer, weight: float | Float, coord: CuteTensorLike
 ) -> float | Float:
     # Orthogonal projection in the APIC mass metric. The constant and
     # three linear modes are mutually orthogonal on the tensor grid.

@@ -23,11 +23,7 @@ def packed_read(
     row = b if (reference & 1) != 0 else a
     column = a if (reference & 1) != 0 else b
     low, high = min(a, b), max(a, b)
-    offset = (
-        low * 3 - low * (low + 1) // 2 + high
-        if (reference & 2) != 0
-        else row * 3 + column
-    )
+    offset = low * 3 - low * (low + 1) // 2 + high if (reference & 2) != 0 else row * 3 + column
     return coefficients.load((reference >> 2) + offset)
 
 
@@ -39,9 +35,7 @@ def dot(a: CuteTensorLike | TensorSSA, b: CuteTensorLike | TensorSSA) -> Float:
 
 @common_kernel
 @cute.jit
-def cofactor(
-    matrix: CuteTensorLike, row: int | Integer, column: int | Integer
-) -> Float:
+def cofactor(matrix: CuteTensorLike, row: int | Integer, column: int | Integer) -> Float:
     a, b, c, d = (row + 1) % 3, (row + 2) % 3, (column + 1) % 3, (column + 2) % 3
     return matrix[a, c] * matrix[b, d] - matrix[a, d] * matrix[b, c]
 
@@ -93,10 +87,7 @@ def ldexp(value: Float32, exponent: Int32) -> Float32: ...
 @common_kernel
 @cute.jit
 def jacobi_columns(
-    f: LocalTensor,
-    v: LocalTensor,
-    stretch: CuteTensorLike,
-    tolerance: Constexpr[float] = 1e-07,
+    f: LocalTensor, v: LocalTensor, stretch: CuteTensorLike, tolerance: Constexpr[float] = 1e-07
 ) -> None:
     # One-sided Jacobi. Columns of f retain the left singular vectors
     # multiplied by their respective stretches, including the signed frame.
@@ -115,9 +106,7 @@ def jacobi_columns(
                     g += f[k, p] * f[k, q]
                 if abs(g) > tolerance * cute.math.sqrt(abs(a * b)):
                     u = (b - a) / (2.0 * g)
-                    t = cute.math.copysign(
-                        1.0 / (abs(u) + cute.math.sqrt(1.0 + u * u)), u
-                    )
+                    t = cute.math.copysign(1.0 / (abs(u) + cute.math.sqrt(1.0 + u * u)), u)
                     c = cute.math.rsqrt(1.0 + t * t)
                     s = t * c
                     for k in cutlass.range_constexpr(3):
@@ -133,9 +122,7 @@ def jacobi_columns(
 
 @common_kernel
 @cute.jit
-def block_sum(
-    v: Float64, scratch: CuteTensorLike, log_warps: Constexpr[int] = 3
-) -> Float64:
+def block_sum(v: Float64, scratch: CuteTensorLike, log_warps: Constexpr[int] = 3) -> Float64:
     """Sum one FP64 value per lane using one shared double per warp."""
     for k in cutlass.range_constexpr(5):
         v += cute.arch.shuffle_sync_down(v, 16 >> k)

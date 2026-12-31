@@ -13,9 +13,7 @@ if TYPE_CHECKING:
     from enjade.execution.scheduler.execution import ExecutionSession, ScheduledWorld
 
 
-def advance_frame(
-    sim: ExecutionSession, world: ScheduledWorld, solver: SolidFrame | None
-) -> None:
+def advance_frame(sim: ExecutionSession, world: ScheduledWorld, solver: SolidFrame | None) -> None:
     """One world clock, shared by eager stepping and both graph recorders."""
     if solver is None:
         assert world.flow is not None
@@ -26,9 +24,7 @@ def advance_frame(
         advance_coupled(world.flow, lambda: solver.advance(sim.sweeps), managed=True)
 
 
-def advance_coupled(
-    flow: FluidMotion, solve: Callable[[], object], *, managed: bool
-) -> None:
+def advance_coupled(flow: FluidMotion, solve: Callable[[], object], *, managed: bool) -> None:
     """Replay one complete solid/fluid iteration from each accepted predictor."""
     assert flow.prev is not None and flow.now is not None
     flow.sync_boundary()
@@ -67,10 +63,7 @@ def advance_coupled(
                 if not trial:
                     break
                 residual = flow.last_relative_residual
-                if (
-                    residual is not None
-                    and residual <= flow.settings.coupling_tolerance
-                ):
+                if residual is not None and residual <= flow.settings.coupling_tolerance:
                     break
     # The predictor already consumed the previous guess. Only the
     # unconsumed residual remains to balance total momentum.

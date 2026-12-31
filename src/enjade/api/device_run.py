@@ -98,11 +98,7 @@ class DeviceRunAlgo(BindingOwner):
             raise ValueError("Prepare device execution before advancing the simulation")
         if simulation.device_run is not None:
             raise ValueError("A device run already owns this simulation; reset first")
-        if (
-            isinstance(record, bool)
-            or not matches(record, int)
-            or not 0 <= record < 2**31 - 1
-        ):
+        if isinstance(record, bool) or not matches(record, int) or not 0 <= record < 2**31 - 1:
             raise ValueError("Record capacity must be a nonnegative int32")
         bind_world = controller.bind_world if _world_controller(controller) else None
         bind = controller.bind if _shared_controller(controller) else None
@@ -115,17 +111,10 @@ class DeviceRunAlgo(BindingOwner):
         if (
             joint_io is not None
             and controller is not None
-            and (
-                joint_io != "position"
-                or not isinstance(controller, IndependentJointTrajectories)
-            )
+            and (joint_io != "position" or not isinstance(controller, IndependentJointTrajectories))
         ):
-            raise ValueError(
-                "joint_io controllers require independent position trajectories"
-            )
-        self.joint_io = (
-            JointBuffers(simulation.worlds, joint_io) if joint_io is not None else None
-        )
+            raise ValueError("joint_io controllers require independent position trajectories")
+        self.joint_io = JointBuffers(simulation.worlds, joint_io) if joint_io is not None else None
         self.simulation = simulation
         self.step_graph = simulation.graph
         # None means the last window has not yet been read back.
@@ -170,9 +159,7 @@ class DeviceRunAlgo(BindingOwner):
                 indices = (index,) if self.independent else range(simulation.num_envs)
                 if self.joint_io is None:
                     controls = tuple(
-                        call
-                        for i in indices
-                        for call in bind_world(simulation, i, clock)
+                        call for i in indices for call in bind_world(simulation, i, clock)
                     )
                 else:
                     assert isinstance(controller, IndependentJointTrajectories)
@@ -193,9 +180,7 @@ class DeviceRunAlgo(BindingOwner):
                 batches=batches,
                 advance=advance,
                 controller=controls,
-                worlds=(simulation.worlds[index],)
-                if self.independent
-                else simulation.worlds,
+                worlds=(simulation.worlds[index],) if self.independent else simulation.worlds,
             )
             validate_layout(loop, Lifetime.CAPTURE)
             for recording in loop.records:
@@ -216,9 +201,7 @@ class DeviceRunAlgo(BindingOwner):
                 for i, solver in enumerate(self.simulation.execution.solvers):
                     joint = solver.joint
                     if joint is None:
-                        raise ValueError(
-                            "joint_io requires a joint solver in every world"
-                        )
+                        raise ValueError("joint_io requires a joint solver in every world")
                     joint.public_io = (io.column, io.planes[:, i : i + 1, :])
                     bound_joints.append(joint)
             graph.capture(
@@ -274,9 +257,7 @@ class DeviceRunAlgo(BindingOwner):
                 "Live global CCD switching requires fixed budgets and no mesh queue audit"
             )
         if sim.bound_options.refinement:
-            raise ValueError(
-                "Live truncation requires a healthy, non-refinement solver"
-            )
+            raise ValueError("Live truncation requires a healthy, non-refinement solver")
         with bindings.edit_bindings(sim, *sim.execution.solvers, *sim.worlds):
             sim.using_ccd = enabled
             for owner in sim.execution.solvers:
@@ -316,17 +297,11 @@ class DeviceRunAlgo(BindingOwner):
                 or w.model.analytic_collision
                 or w.contact_sites is not None
             ):
-                raise ValueError(
-                    "Contact reduction requires matching uncompressed mesh bodies"
-                )
+                raise ValueError("Contact reduction requires matching uncompressed mesh bodies")
             owners = w.model.data.vertex_body
             assert isinstance(owners, gpu.Tensor)
             inputs.append(
-                (
-                    w.contact_snapshot(device="cuda", forces_only=True),
-                    owners,
-                    w.position_data,
-                )
+                (w.contact_snapshot(device="cuda", forces_only=True), owners, w.position_data)
             )
         return ContactWrench(self.check_current, bodies, inputs, assignment)
 
@@ -369,9 +344,7 @@ class DeviceRunAlgo(BindingOwner):
         sim = self.simulation
         if self.key != CaptureKey.record(sim):
             raise RuntimeError("Device graph invalidated; reset and capture again")
-        selected = selection(
-            sim.num_envs, sim.worlds[0].position_data.device, env_ids, mask
-        )
+        selected = selection(sim.num_envs, sim.worlds[0].position_data.device, env_ids, mask)
         if not isinstance(selected, gpu.Tensor) and not selected.any():
             return self
         if (
@@ -411,9 +384,7 @@ class DeviceRunAlgo(BindingOwner):
     ) -> Self:
         """Enqueue one common window or one nonnegative length per world."""
         self.check_current()
-        if isinstance(steps, (int, np.integer)) and not isinstance(
-            steps, (bool, np.bool_)
-        ):
+        if isinstance(steps, (int, np.integer)) and not isinstance(steps, (bool, np.bool_)):
             if not 0 < steps < 2**31:
                 raise ValueError("Steps must be a positive int32")
             return self._enqueue(int(steps))
@@ -473,14 +444,10 @@ class DeviceRunAlgo(BindingOwner):
         sim = self.simulation
         sim.publish_frame(completed, states[:, 1] if self.independent else None)
         sim.failed = bool(error)
-        self._clocks_aligned = not self.independent or bool(
-            np.all(states[:, 1] == completed)
-        )
+        self._clocks_aligned = not self.independent or bool(np.all(states[:, 1] == completed))
         if not error and self._clocks_aligned:
             sim.check_confinement(completed)
-        with allow_host_comm(
-            reason="Collect accepted clocks and device errors on result request"
-        ):
+        with allow_host_comm(reason="Collect accepted clocks and device errors on result request"):
             clocks: list[ClockResult] = [
                 {
                     "remaining": int(row[0]),

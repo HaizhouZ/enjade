@@ -110,9 +110,7 @@ def write_box_cost(
             caps.store(cap, j)
             d = cutlass.Float64(soft.load(j))
             packed.store(
-                cutlass.Float32(
-                    d * d / norm * cap if norm != 0.0 else cutlass.Float64(0.0)
-                ),
+                cutlass.Float32(d * d / norm * cap if norm != 0.0 else cutlass.Float64(0.0)),
                 n + 9 + j,
             )
     elif v < ns + nb:
@@ -160,9 +158,9 @@ def endpoint_value(
             if mode >= 3:
                 component = point_modes.load(12 * (v - s.ns) + 4 * axis + mode - 3)
             elif mode == axis:
-                component = cutlass.Float64(
-                    s.trial.load(12 * body + axis)
-                ) - s.anchor.load(12 * body + axis)
+                component = cutlass.Float64(s.trial.load(12 * body + axis)) - s.anchor.load(
+                    12 * body + axis
+                )
             value += cutlass.Float64(normal[axis]) * component
     return (value, col)
 
@@ -228,11 +226,7 @@ def pack_endpoint(
         used[k] = cutlass.Int32(present)
         scaled = value * s.caps.load(cols[k]) if present else cutlass.Float64(0.0)
         coeff[k] = scaled
-        top, mag, scale = (
-            top + max(0.0, scaled),
-            mag + abs(scaled),
-            max(scale, abs(scaled)),
-        )
+        top, mag, scale = (top + max(0.0, scaled), mag + abs(scaled), max(scale, abs(scaled)))
     if scale == 0.0:
         scale = cutlass.Float64(1.0)
     inv = 1.0 / scale
@@ -283,18 +277,7 @@ def write_velocity_endpoints(
             normal[axis] = s.geometry.load(s.stride * pair + axis)
         if left < s.ns and right < s.ns:
             pack_endpoint(
-                s,
-                left,
-                right,
-                normal,
-                bound,
-                row,
-                rows,
-                columns,
-                values,
-                bounds,
-                3,
-                point_modes,
+                s, left, right, normal, bound, row, rows, columns, values, bounds, 3, point_modes
             )
         else:
             pack_endpoint(
@@ -356,19 +339,14 @@ def write_velocity_rows(
     with (
         EndpointValueWorkspace(JointSourceSpec(), planes_scratch) as planes_workspace,
         EndpointValueWorkspace(JointSourceSpec(), scales_scratch) as scales_workspace,
-        EndpointScanWorkspace(
-            JointSourceSpec(), redundant_scratch
-        ) as redundant_workspace,
+        EndpointScanWorkspace(JointSourceSpec(), redundant_scratch) as redundant_workspace,
     ):
         with planes_workspace.produce_stage() as planes:
             if row < base:
                 first, second = (3 * s.ns + 7 * body, 3 * s.ns + 7 * body)
                 if row >= s.boxes:
                     j = row - s.boxes
-                    first, second = (
-                        s.joint_cols.load(14 * j),
-                        s.joint_cols.load(14 * j + 7),
-                    )
+                    first, second = (s.joint_cols.load(14 * j), s.joint_cols.load(14 * j + 7))
                 left, right = (min(first, second), max(first, second))
                 if warp == 0:
                     columns.store(left, 2 * row)
@@ -392,9 +370,9 @@ def write_velocity_rows(
                             source = k if first <= second else k + 7 if k < 7 else k - 7
                             value = s.joint_values.load(14 * j + source)
                         elif k < 7:
-                            value = s.joint_values.load(
-                                14 * j + k
-                            ) + s.joint_values.load(14 * j + k + 7)
+                            value = s.joint_values.load(14 * j + k) + s.joint_values.load(
+                                14 * j + k + 7
+                            )
                     planes.store(
                         cutlass.Float64(0.0)
                         if value == 0.0
@@ -408,11 +386,7 @@ def write_velocity_rows(
                 redundant_workspace.produce_stage() as redundant,
             ):
                 if warp == 0 and row < base:
-                    top, mag, scale = (
-                        cutlass.Float64(0.0),
-                        cutlass.Float64(0.0),
-                        abs(bound),
-                    )
+                    top, mag, scale = (cutlass.Float64(0.0), cutlass.Float64(0.0), abs(bound))
                     for k in cutlass.range_constexpr(14):
                         value = planes_input.as_read_view().load((k, lane))
                         top += max(0.0, value)
@@ -443,9 +417,7 @@ def write_velocity_rows(
                             else planes_input.as_read_view().load((k, lane))
                         )
                         values.store(
-                            value * reciprocal
-                            if cute.math.isfinite(reciprocal)
-                            else value / scale,
+                            value * reciprocal if cute.math.isfinite(reciprocal) else value / scale,
                             k * rows + row,
                         )
 
@@ -462,10 +434,7 @@ def attachment_at(
 ) -> float | Float:
     x = cutlass.Float64(qa.load(offset + axis)) if point else cutlass.Float64(0.0)
     for j in cutlass.range_constexpr(3):
-        x += (
-            cutlass.Float64(qa.load(offset + 3 + 3 * j + axis))
-            * frame[frame_offset + j]
-        )
+        x += cutlass.Float64(qa.load(offset + 3 + 3 * j + axis)) * frame[frame_offset + j]
     return x
 
 
@@ -491,10 +460,7 @@ def motion_at(
             )
     else:
         for j in cutlass.range_constexpr(3):
-            value += (
-                modes.load(modes_offset + 9 * (component - 3) + 3 * axis + j)
-                * r[r_offset + j]
-            )
+            value += modes.load(modes_offset + 9 * (component - 3) + 3 * axis + j) * r[r_offset + j]
     return value
 
 

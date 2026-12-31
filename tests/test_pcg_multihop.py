@@ -221,7 +221,9 @@ def test_multihop_transpose_tail(
     np.testing.assert_array_equal(refs // width, np.arange(nodes))
     cached = a.solution.numpy()
     _history(pcg).zero_()
-    stream = programs().solver.pcg.sparse_solver.kernel.solver_pcg_multihop(6, 0, width)
+    stream = programs().solver.pcg.sparse_solver.kernel.solver_pcg_pcg(
+        6, 0, width, 0, False
+    )
     gpu.BoundLaunch.from_arguments(stream, pcg.solve_arguments)()
     np.testing.assert_array_equal(cached, a.solution.numpy())
 

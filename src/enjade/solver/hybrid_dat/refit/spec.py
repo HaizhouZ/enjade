@@ -21,11 +21,7 @@ class GrowthSpec(KernelSpec):
     analytic: bool
 
     def validate(self) -> None:
-        assert (
-            type(self.kind) is int
-            and type(self.curved) is bool
-            and type(self.analytic) is bool
-        )
+        assert type(self.kind) is int and type(self.curved) is bool and type(self.analytic) is bool
         assert self.kind in (0, 1)
         assert not self.analytic or self.curved
 

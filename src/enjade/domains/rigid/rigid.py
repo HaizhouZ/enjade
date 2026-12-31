@@ -25,8 +25,7 @@ if TYPE_CHECKING:
     from enjade.core.layout.joint_data import JointData
 
     type RigidGeometryCache = dict[
-        int | None,
-        list[tuple[tuple[npt.NDArray[np.generic], ...], gpu.Tensor, gpu.Tensor]],
+        int | None, list[tuple[tuple[npt.NDArray[np.generic], ...], gpu.Tensor, gpu.Tensor]]
     ]
 
     class RigidGeometry(Protocol):
@@ -105,14 +104,8 @@ class RigidBodySystemAlgo:
         self.soft_n, self.geometry_n = model.soft_vertex_count, len(model.rest)
         self.planes = len(model.planes)
         self.analytic = model.analytic_collision
-        mode_ids: dict[str, int] = {
-            BodyMode.DYNAMIC: 0,
-            BodyMode.KINEMATIC: 1,
-            BodyMode.STATIC: 2,
-        }
-        self.data.mode = gpu.tensor(
-            [mode_ids[body.mode] for body in model.bodies], dtype=gpu.int32
-        )
+        mode_ids: dict[str, int] = {BodyMode.DYNAMIC: 0, BodyMode.KINEMATIC: 1, BodyMode.STATIC: 2}
+        self.data.mode = gpu.tensor([mode_ids[body.mode] for body in model.bodies], dtype=gpu.int32)
         self.data.force = self.world.body_force.view(1, self.count, 3)
         self.allocate_surface()
         del self.rigid_geometry_cache
@@ -120,8 +113,7 @@ class RigidBodySystemAlgo:
     def initial_poses(self) -> gpu.Tensor:
         bodies = self.world.model.bodies
         return gpu.tensor(
-            [[np.r_[body.translation, body.quaternion] for body in bodies]],
-            dtype=gpu.float32,
+            [[np.r_[body.translation, body.quaternion] for body in bodies]], dtype=gpu.float32
         )
 
     def allocate_surface(self) -> None:
@@ -132,17 +124,13 @@ class RigidBodySystemAlgo:
         if key in self.rigid_geometry_cache:
             for saved, device_points, device_ranges in self.rigid_geometry_cache[key]:
                 if len(saved) == len(points) and all(
-                    a.shape == b.shape
-                    and a.dtype == b.dtype
-                    and a.tobytes() == b.tobytes()
+                    a.shape == b.shape and a.dtype == b.dtype and a.tobytes() == b.tobytes()
                     for a, b in zip(saved, points)
                 ):
                     cached = device_points, device_ranges
                     break
         if cached is None:
-            device_points = gpu.tensor(
-                np.concatenate(points)[..., None], dtype=gpu.float32
-            )
+            device_points = gpu.tensor(np.concatenate(points)[..., None], dtype=gpu.float32)
             ranges = [0]
             for body in model.bodies:
                 ranges.append(ranges[-1] + body.slot_count)
@@ -165,9 +153,7 @@ class RigidBodySystemAlgo:
                 6 * max(1, self.planes) if model.analytic_collision else 6,
             )
         )
-        self.data.inverse = allocate(
-            (self.count, self.body_dofs, self.body_dofs, self.worlds)
-        )
+        self.data.inverse = allocate((self.count, self.body_dofs, self.body_dofs, self.worlds))
 
     def attach(self) -> None:
         world = self.world
@@ -181,9 +167,7 @@ class RigidBodySystemAlgo:
             self.contact_ranges = self.data.ranges if sites is None else sites.ranges
             self.data.partial = gpu.empty((self.worlds, len(self.data.chunks), 90))
         else:
-            self.data.partial = gpu.zeros(
-                (self.worlds, self.geometry_n - self.soft_n, 27)
-            )
+            self.data.partial = gpu.zeros((self.worlds, self.geometry_n - self.soft_n, 27))
         self.joint_data = None
         if world.body_attached and world.body_dofs == self.body_dofs:
             # A material edit only shifts the rigid geometry offset. Bind the
@@ -316,9 +300,7 @@ class RigidBodySystemAlgo:
                     assert data.points is not None
                     pose = data.trial if phase == SurfacePhase.TRIAL else data.anchor
                     output = (
-                        integration.trial
-                        if phase == SurfacePhase.TRIAL
-                        else integration.anchor
+                        integration.trial if phase == SurfacePhase.TRIAL else integration.anchor
                     )
                     return (
                         data.points.as_cute(2),
@@ -344,11 +326,7 @@ class RigidBodySystemAlgo:
 
             stages = [
                 surface_call(phase)
-                for phase in (
-                    SurfacePhase.TRIAL,
-                    SurfacePhase.ANCHOR,
-                    SurfacePhase.CURVE,
-                )
+                for phase in (SurfacePhase.TRIAL, SurfacePhase.ANCHOR, SurfacePhase.CURVE)
             ]
             self.trial_calls, self.anchor_calls, self.curve_calls = stages
         else:
@@ -372,13 +350,10 @@ class RigidBody6DAlgo(RigidBodySystemAlgo):
         self.data.trial = self.data.committed.clone()
         self.data.anchor = self.data.committed.clone()
         self.data.target = self.data.committed.clone()
-        self.data.velocity = gpu.tensor(
-            np.asarray([[body.velocity for body in bodies]])
-        )
+        self.data.velocity = gpu.tensor(np.asarray([[body.velocity for body in bodies]]))
         self.data.rdot = gpu.empty((W, B, 3, 3))
         self.data.params = gpu.tensor(
-            [[np.r_[body.mass, body.inertia.ravel()] for body in bodies]],
-            dtype=gpu.float32,
+            [[np.r_[body.mass, body.inertia.ravel()] for body in bodies]], dtype=gpu.float32
         )
         self.data.inertia = gpu.zeros((W, B, 12), device="cuda")
         self.data.motion = gpu.zeros((W, B, 6), device="cuda")
@@ -415,11 +390,7 @@ class RigidBody6DAlgo(RigidBodySystemAlgo):
         def joint_args():
             if joint is None:
                 return None, None, None
-            return (
-                joint.offsets.as_cute(0),
-                joint.partial.as_cute(2),
-                joint.entries.as_cute(0),
-            )
+            return (joint.offsets.as_cute(0), joint.partial.as_cute(2), joint.entries.as_cute(0))
 
         def reduce_args():
             return (
@@ -461,9 +432,7 @@ class AffineBodiesAlgo(RigidBodySystemAlgo):
             return
         self.initialize_batch(batch)
         worlds, bodies = self.worlds, self.count
-        self.data.committed = gpu.empty(
-            (worlds, bodies, 12), dtype="float32", device="cuda"
-        )
+        self.data.committed = gpu.empty((worlds, bodies, 12), dtype="float32", device="cuda")
         self.data.prior = gpu.empty_like(self.data.committed)
         self.data.trial = gpu.empty_like(self.data.committed)
         self.data.anchor = gpu.empty_like(self.data.committed)
@@ -472,17 +441,10 @@ class AffineBodiesAlgo(RigidBodySystemAlgo):
         self.data.inertia = gpu.empty_like(self.data.committed)
         self.data.motion = gpu.empty_like(self.data.committed)
         self.data.factor = gpu.empty((worlds, bodies), dtype="float32", device="cuda")
-        self.data.basis = gpu.empty(
-            (worlds, bodies, 12, 12), dtype="float32", device="cuda"
-        )
+        self.data.basis = gpu.empty((worlds, bodies, 12, 12), dtype="float32", device="cuda")
         body_models = batch.worlds[0].model.bodies
         self.data.parameters = gpu.tensor(
-            [
-                [
-                    np.r_[b.mass, b.inertia.ravel(), b.orthogonality_energy]
-                    for b in body_models
-                ]
-            ],
+            [[np.r_[b.mass, b.inertia.ravel(), b.orthogonality_energy] for b in body_models]],
             dtype="float32",
         )
         self.data.diagonal = gpu.empty((worlds, bodies, 4, 4, 3, 3))
@@ -490,8 +452,7 @@ class AffineBodiesAlgo(RigidBodySystemAlgo):
         self.data.direction = gpu.zeros((worlds, bodies, 12))
         self.data.initial_pose = self.initial_poses()
         self.data.initial_twist = gpu.tensor(
-            [[np.r_[b.velocity, b.angular_velocity] for b in body_models]],
-            dtype="float32",
+            [[np.r_[b.velocity, b.angular_velocity] for b in body_models]], dtype="float32"
         )
         d = self.data
         assert d.prior is not None
@@ -544,8 +505,6 @@ class AffineBodiesAlgo(RigidBodySystemAlgo):
                 data.rhs.as_cute(2),
                 data.diagonal.as_cute(5),
                 data.inverse.as_cute(3),
-                self.contact_ranges.as_cute(0),
-                data.partial.as_cute(2),
                 integration.integers.as_cute(1),
                 integration.scalars.as_cute(1),
                 assembly.diagnostic.as_cute(1),

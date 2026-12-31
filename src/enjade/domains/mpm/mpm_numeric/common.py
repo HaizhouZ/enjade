@@ -7,11 +7,7 @@ from kCuteDSL.dsl import cute, cutlass
 from kCuteDSL.types import F32, I32
 
 from enjade.backend.views.common import local_arrays
-from enjade.core.operators.blocks.common import (
-    body_coefficient,
-    find_column,
-    material_pair_sum,
-)
+from enjade.core.operators.blocks.common import body_coefficient, find_column, material_pair_sum
 from enjade.domains.mpm.mpm_state.common import geometry_row
 
 
@@ -50,9 +46,7 @@ def numeric_block(
     diagnostic_flag: GMemWrite[I32],
     status_flag: GMemWrite[I32],
 ) -> None:
-    h = cute.make_rmem_tensor(
-        cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32
-    )
+    h = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
     for a in cutlass.range_constexpr(3):
         for b in cutlass.range_constexpr(3):
             h[a, b] = cutlass.Float32(0)
@@ -69,16 +63,7 @@ def numeric_block(
                 peer_active = pairs.load((task, 1)) == peer
                 if peer_active:
                     material_pair_sum(
-                        factors,
-                        contributions,
-                        sources,
-                        task,
-                        h,
-                        tri_count,
-                        True,
-                        reinforced,
-                        0,
-                        1,
+                        factors, contributions, sources, task, h, tri_count, True, reinforced, 0, 1
                     )
     elif row >= layout.load(1):
         if cutlass.const_expr(width == 12):
@@ -86,9 +71,7 @@ def numeric_block(
             if i // 4 == j // 4:
                 for a in cutlass.range_constexpr(3):
                     for b in cutlass.range_constexpr(3):
-                        h[a, b] = body_diagonal_views[0].load(
-                            (0, i // 4, i % 4, j % 4, a, b)
-                        )
+                        h[a, b] = body_diagonal_views[0].load((0, i // 4, i % 4, j % 4, a, b))
         else:
             i, j = (row - layout.load(1), column - layout.load(1))
             (result,) = local_arrays(1, (1,))

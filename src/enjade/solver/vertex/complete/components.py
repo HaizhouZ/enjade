@@ -9,9 +9,7 @@ from enjade.solver.vertex.complete.spec import CompleteSpec
 
 
 class CompletionCounters(KernelComponent[CompleteSpec]):
-    def __init__(
-        self, spec: CompleteSpec, error: Pointer, counts: Pointer, stride: Int64
-    ) -> None:
+    def __init__(self, spec: CompleteSpec, error: Pointer, counts: Pointer, stride: Int64) -> None:
         super().__init__(spec, error, counts, stride)
         self.error, self.counts, self.stride = error, counts, stride
 
@@ -33,10 +31,7 @@ class CompletionScalars(KernelComponent[CompleteSpec]):
 
 class AnalyticPose(KernelComponent[CompleteSpec]):
     def __init__(
-        self,
-        spec: CompleteSpec,
-        pose: CuteTensorLike | None,
-        prior: CuteTensorLike | None,
+        self, spec: CompleteSpec, pose: CuteTensorLike | None, prior: CuteTensorLike | None
     ) -> None:
         pose_view: GMemRead[F32] | None = None
         prior_view: GMemRead[F32] | None = None
